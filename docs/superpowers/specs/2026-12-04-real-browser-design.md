@@ -194,3 +194,14 @@ Still open:
 - R3: the Files view download works in source (binary, relay, phone share sheet); not yet tried live.
 - R4: does the file picker open in the desktop app and in the phone app?
 - R2, answered 2026-12-04 under a systemd user unit with `KillMode=control-group` on Ubuntu 26.04 (WSL): the stop took 66 ms with no `SIGKILL`; the next start brought every chat's tabs and the login back, also a cookie set right before the stop; two quick restarts left one Chrome and no lock error.
+
+## 10. After the first server install (0.13.0)
+
+The first install on an always-on Linux server produced a backlog (kept outside this repo). Decisions for 0.13.0:
+
+- `config.json` is watched and applied live; only `profile` needs a restart, `chromePath` causes a controlled Chrome restart. A broken file keeps the last good config (`src/config-watch.js`).
+- A refusal by the egress proxy is attributed to a failed navigation only when it happened during that navigation, for the same host and port; the agent then gets an error starting with `blocked:` naming the `allowedOrigins` entry. The panel row covers addresses typed in the address bar only.
+- `status.json` and `service.log` in the data folder make the browser checkable from a shell; both are written only while the single-instance lock is held.
+- The service starts Chrome by itself once it exists and restarts it in a controlled way after a package upgrade replaced the binary.
+- systemd: with `KillMode=control-group` Chrome gets `SIGTERM` directly and a cookie written in the last seconds before a stop can be lost; the docs recommend a drop-in with `KillMode=mixed` (`docs/development.md`). No cookie copy inside the extension.
+- Page-function wrapping stays out (section R5); permission prompts are not detected.
