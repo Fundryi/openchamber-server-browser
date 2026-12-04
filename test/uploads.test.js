@@ -228,11 +228,12 @@ test('downloads expire by age and total size, never while running, keep a checke
 });
 
 test('a finished download that is still over the size limit after older files go is deleted and failed, never shown as done', async (context) => {
+  let downloads = null;
+  context.after(() => downloads?.close());
   const dataDir = tempDir(context);
   const owner = { directory: '/repo', sessionId: 'ses_1' };
   const ownerKey = downloadOwnerKey(owner);
-  const downloads = createDownloads({ dataDir, maxBytes: 100 });
-  context.after(() => downloads.close());
+  downloads = createDownloads({ dataDir, maxBytes: 100 });
   const root = await downloads.root;
   const seen = [];
   downloads.subscribe((item) => { if (item) seen.push(`${item.id}:${item.state}`); });

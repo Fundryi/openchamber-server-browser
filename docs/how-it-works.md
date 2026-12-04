@@ -4,11 +4,13 @@ The details behind the [README](../README.md): what agents can do, how browsers 
 
 ## One browser, shared
 
-The extension provides OpenChamber's browser provider and a shared surface. Its service starts on the first browser action, even with no panel open. Opening the panel alone does not start a browser. Each browser belongs to a project/chat pair: the dock offers **Open for this chat** for the chat you are viewing, and otherwise the chat's first agent action starts it.
+The extension provides OpenChamber's browser provider and a shared surface. Its service starts with OpenChamber and keeps running (`keepRunning` in `package.json`); with the saved profile it starts Chrome at once, and with temporary profiles a chat's Chrome starts on that chat's first browser action or **Open for this chat**. Each browser belongs to a project/chat pair: the dock offers **Open for this chat** for the chat you are viewing, and otherwise the chat's first agent action starts it.
 
 OpenChamber owns the control handoff. Your first click, key, wheel, or paste in the picture takes control and also reaches the page. While you hold control, OpenChamber refuses the agent's browser actions; **Hand back to agent** releases it. The "Click or type to take control" line and that button belong to OpenChamber's panel, not to this extension.
 
 **Waiting for you.** From OpenChamber 2.7.1, an agent that needs you for a step only you can do, like a sign-in or a captcha, can start the `server-browser/handback` wait with the `openchamber` tool's `wait.start`, ask you, and end its turn. OpenChamber wakes the chat with one message once you hand its browser back, or once that browser closes or the service restarts. Agents find the wait through `wait.list`.
+
+**Instructions for agents.** At start the service gives OpenChamber a short text that agents read in every session (`setInstructions`, `src/agent-instructions.js`). It depends on the profile mode: with the saved profile, one browser shared by all chats that keeps logins, so agents must not log out or clear site data; with temporary profiles, a private browser per chat that keeps nothing. In both, agents ask the person to take over for sign-ins, captchas and uploads and wait for the hand-back (with the `server-browser/handback` wait when their tools offer it, otherwise by asking the person to say when done), and point the person to the site button in the address bar for site permissions. The call is best effort: OpenChamber 2.7.0 and newer accept it, and a refusal is ignored.
 
 OpenCode 2 also gives agents its own `browser.*` tools, such as `browser.tabs.open`, for its desktop app. Those calls never reach this extension and fail with `browser.disconnected` on a web host.
 
@@ -27,24 +29,62 @@ The provider implements `browser.open`, `snapshot`, `click`, `type`, `select`, `
 - **Settling.** `browser.open` reports `settled: true` only once the page has loaded and then gone quiet: no new resource and no DOM tree or text change for 500 ms, waiting at most 5 seconds. `browser.capture` waits the same way for at most 3 seconds.
 - **Clicking.** `browser.click` presses and releases the mouse where the element shows, like a user, so pages that ignore script clicks respond and popups open. It waits up to ten frames for the element to stop moving, and fails without clicking when the element is not visible, when something covers it (naming what does, such as a cookie banner), or when it is a native select, which `browser.select` handles.
 - **Page dialogs.** Headless Chrome draws no alert, confirm, or prompt, and the page stops until one is answered. During an agent action, alerts are accepted and confirms and prompts dismissed, and the action's result lists them under `dialogs` with their text and answer. One that opens otherwise, as from your click, waits in the dock with its text and OK and Cancel, and a field for a prompt; an agent action dismisses it if it is still open. Until you answer, the page takes no clicks or keys and keeps its size, taking a new one once answered, and the native-select mode and the Browser inspector refuse with a note to answer first; navigating or reloading closes the dialog, as in Chrome. Leaving a page always goes ahead.
-- **File uploads.** Chrome draws no file chooser either, so the service intercepts it (`Page.setInterceptFileChooserDialog`). A chooser stays open for the viewer, whoever opened it, and shows in the dock as "This page wants a file" with Choose and Cancel. Only the viewer in control can choose; the upload stays bound to that viewer and the view it started in. Choose opens your device's file picker; the panel sends the files to the service in chunks of 45,000 bytes, up to four requests at a time, with a progress line, and the service sets them on the page's input (`DOM.setFileInputFiles`). Files are saved under the extension's data folder (`uploads/`), up to `maxUploadBytes` per upload and four times that across all waiting uploads (see [Configuration](configuration.md)), and deleted when the tab loads another document or closes, after one hour, or when the service stops; a new start removes folders an earlier service left behind. An agent cannot upload: while a chooser is open on the tab it acts on, its action results, `browser.snapshot` included, carry a `fileChooser` note asking it to have you take over. A viewer whose device opens no picker still sees the request.
+- **File uploads.** Chrome draws no file chooser either, so the service intercepts it (`Page.setInterceptFileChooserDialog`). A chooser stays open for the viewer, whoever opened it, and shows in the dock as "This page wants a file" with Choose and Cancel. Only the viewer in control can choose; the upload stays bound to that viewer and the view it started in. Choose opens your device's file picker (not yet tried in the desktop app or the phone app); the panel sends the files to the service in chunks of 45,000 bytes, up to four requests at a time, with a progress line, and the service sets them on the page's input (`DOM.setFileInputFiles`). Files are saved under the extension's data folder (`uploads/`), up to 100 files and `maxUploadBytes` per upload, and at most 400 files and four times `maxUploadBytes` across all waiting uploads (`src/upload-limits.js`, `src/uploads.js`; see [Configuration](configuration.md)). They are deleted when the tab loads another document or closes, after one hour, or when the service stops; a new start removes folders an earlier service left behind. An agent cannot upload: while a chooser is open on the tab it acts on, its action results, `browser.snapshot` included, carry a `fileChooser` note asking it to have you take over. A viewer whose device opens no picker still sees the request.
 - **Native selects.** `browser.snapshot` lists each native select's options, up to 32, and a `selector` scopes its text as well as its elements. `browser.select` picks one option of a native single-value select by exact label or value. It refuses ambiguous, disabled, multiple, and custom controls without changing the page.
 - **Captures** are one pixel per CSS pixel of the viewport, whatever pixel ratio the panel draws at.
 - **Background tabs.** Acting on a background tab does not change what the viewer sees.
 - **Time limits.** OpenChamber replaces a service that misses an action's time limit, and every chat's browser would go with it. So an action the page does not finish in time fails a little earlier instead, after 18 seconds, or 43 for `browser.open`, with "The page did not respond in time".
 
-## Scopes and lifetime
+## Saved profile (default)
 
-Each authoritative `{ directory, sessionId }` pair gets its own Chrome process and temporary profile, with its own cookies, storage, form state, and history. Calls missing either field fail closed instead of reusing another chat's browser.
+With `"profile": "persistent"`, the default, every chat works in one Chrome with one saved profile (`src/shared-browser.js`, `src/persistent-chrome.js`).
+
+- **Always on.** The manifest sets `keepRunning`, so OpenChamber starts the service with itself and restarts it when it fails, and the service starts Chrome at once. Restored tabs are live after a reboot without any action.
+- **Kept.** Cookies, local storage, IndexedDB, cache, history, saved passwords and site permission choices, across idle time, extension and OpenChamber restarts and reboots. The profile is `chrome-profile/` in the extension's data folder.
+- **Not kept.** Session storage and back/forward history of a tab the service had to reopen by address; a person's control of the browser, which belongs to OpenChamber and starts with nobody after a restart; downloads past their age or size limit.
+- **Tabs per chat.** Each `{ directory, sessionId }` pair sees and acts on only its own tabs; a popup belongs to the chat of its opener. Calls missing either field fail closed. The panel can show any tab, including tabs no chat owns, listed under **Browser**. Who owns which tab is saved in `browser-state.json` beside the profile.
+- **Restore.** Chrome restores its own tabs (`--restore-last-session`). After a fresh launch the service polls Chrome's tab list every 400 ms until it stops changing, for at most 5 seconds (`RESTORE_POLL_MS`, `RESTORE_WAIT_MS` in `src/shared-browser.js`).
+- **Ownership after a restart.** When the service reconnects to the same Chrome, tabs go back to their chats by target id. After a fresh launch they are matched by address in saved order; two tabs on the same address can swap chats. A saved tab that matches nothing waits 10 seconds for Chrome to restore it (`RESTORE_WINDOW_MS`), then the service reopens it by address; when Chrome shows only blank tabs or none, it reopens them at once.
+- **Adoption.** When the service process dies without stopping Chrome, the next start takes over the running Chrome only after verifying that it is alive and runs this profile with this service's proxy port. Anything else is left alone.
+- **One service per profile.** The proxy's fixed loopback port, saved in the data folder, is also a lock. A second service that finds a verified live instance of this service on it leaves Chrome alone and fails with "Another instance of the server browser service is running with this browser profile". When some other program holds the port and does not answer, the service fails with a separate error naming the port, and also leaves Chrome, the profile and its state alone.
+- **Graceful stop.** On `SIGTERM` the service has 4 seconds (`SHUTDOWN_DEADLINE_MS`) of OpenChamber's 5. It closes Chrome with `Browser.close`, waits for it to exit, and only then releases the proxy. If it cannot confirm that Chrome exited, it still stops and reports the failure. The next start opens Chrome again with its tabs.
+- **Without the service.** Chrome reaches the network only through the service's proxy, so while no service runs, new requests cannot get out. Pages already loaded, cached content and local pages can still show. The proxy is not a full egress guarantee; the host or container firewall stays the boundary.
+- **Tab limit.** `maxTabs` replaces the four-browser limit and idle expiry. See [Configuration](configuration.md).
+- **Archived and deleted chats** close only that chat's tabs.
+- **Setup problems.** When this Chrome cannot start, the extension's page in **Settings → Extensions** shows "Needs setup" with what to do, until Chrome starts (`src/setup-notice.js`). OpenChamber 2.7.0 and newer show it; the call is best effort.
+
+## Temporary profiles
+
+With `"profile": "temporary"`, upstream's behavior, each authoritative `{ directory, sessionId }` pair gets one disposable Chrome with a temporary profile, with its own cookies, storage, form state, and history. Calls missing either field fail closed instead of reusing another chat's browser. The service still runs all the time (`keepRunning`); only the Chromes are per chat.
 
 - **At most four scopes.** At the limit, the scope unused for longest makes room once it has been idle for a minute. If every scope was active in the last minute, the new chat's action fails with an explanation.
-- **Idle expiry.** A scope closes after five minutes without agent actions, dock commands, input, or a viewer showing it. That removes its profile and sign-ins.
+- **Idle expiry.** A chat's Chrome closes after five minutes without agent actions, dock commands, input, or a viewer showing it. That removes its profile and sign-ins.
 - **Archived and deleted chats.** Archiving or deleting a chat closes its browser at once. OpenChamber sends only those two events, with no chat content.
 - **Crashes.** If Chrome exits unexpectedly, the dock says so and the chat's next action starts a new browser.
-- **Stopping.** Stopping or restarting the service stops every Chrome first and then removes its profiles, within the five seconds OpenChamber waits before killing the service. OpenChamber stops an unattended browser provider after ten minutes without actions; an open panel keeps it running.
-- **Nothing persists.** There is no session restore or persistent profile. State survives a live handoff, not idle expiry or a restart.
+- **Errors.** A Chrome that cannot start fails that chat's action with the reason, as before; there is no "Needs setup" message in this mode.
+- **Stopping.** Stopping or restarting the service stops every Chrome first and then removes its profiles.
+- **Nothing persists.** Downloads go to a temporary store and permission choices live in memory. State survives a live handoff, not idle expiry or a restart.
 
 The first scope becomes visible automatically, and when the visible scope closes, expires, or crashes, the one used most recently takes its place. After that, the dock follows the chat you open in OpenChamber when that chat has a browser, and its session picker, shown once there are two or more, picks any live scope. Agent work in another chat continues in that chat's browser without moving the viewer.
+
+## Downloads
+
+Chrome saves every download into the service's downloads folder: `downloads/` in the data folder with the saved profile, a temporary folder with temporary profiles (`Browser.setDownloadBehavior` on the service's own connection, set again after every reconnect; `src/downloads.js`).
+
+- **In the panel.** The downloads button in the toolbar lists the chat's downloads with progress, and a running one can be cancelled.
+- **To your device.** A panel cannot save files to the viewer's device, so **Save to project** copies the file into the chat's project folder `downloads/`, adding ` (1)`, ` (2)` and so on before the extension when the name is taken. Then get it from OpenChamber's Files view with **Download**. That last step is not yet tried on the desktop app or a phone.
+- **For the agent.** An action that started a download lists it under `downloadsStarted`, and `browser.snapshot` lists up to 10 recent ones under `downloads`. Each entry has the name, state and bytes received so far; once the download is complete, also the total size and the path on the server (`src/browser-runtime.js`, `agentDownloadNote`).
+- **Limits.** Kept for `downloadsMaxAgeDays` and up to `downloadsMaxBytes` in total ([Configuration](configuration.md)). Downloads still running when Chrome or the service stops are marked interrupted.
+
+## Site permissions
+
+Headless Chrome shows no permission prompt: a site asking for location, notifications, camera, microphone or clipboard reading is refused. Clipboard writing is allowed by default. Grants made through the DevTools Protocol last only as long as the connection that set them. So the service keeps the choices (`permissions.json` in the data folder with the saved profile, in memory with temporary profiles; `src/permissions.js`), applies them with `Browser.setPermission`, and applies them again every time it reconnects to Chrome.
+
+- **Setting them.** The site button in the address bar opens the shown site's permissions: notifications, location, camera, microphone, clipboard, each Ask, Allow or Block. A change applies after the page reloads, and the sheet offers **Reload**.
+- **Ask** leaves Chrome's default: refused, except clipboard writing, which stays allowed.
+- **Origins** are http(s) origins: scheme, host and port, without path, query or fragment.
+- **Defaults** per origin come from `permissions` in `config.json`.
+- **No prompt row.** The panel does not show "this site wants…": noticing the request would mean wrapping page functions, which sites' bot checks can see. When a page needs a permission, set it from the site button and reload.
 
 ## The panel
 
@@ -122,7 +162,7 @@ A chat's **Work Status** panel has a Server Browser section. OpenChamber draws i
   - the page's error or warning count;
   - its memory, when there is more than one browser;
   - a tooltip with the address, tab count, and chat.
-- **Close**: stops that browser after a second, confirming click, even in the middle of an agent action, which then fails. Its tabs, cookies, and sign-ins go with it.
+- **Close**: stops that browser after a second, confirming click, even in the middle of an agent action, which then fails. With temporary profiles its tabs, cookies, and sign-ins go with it; with the saved profile the button reads **Close tabs** and closes only that chat's tabs.
 
 How it behaves:
 - **Project, not chat.** OpenChamber tells the section which project the chat is in, not which chat, so the section lists every browser in the project.
@@ -130,7 +170,7 @@ How it behaves:
   - On macOS the service reads the physical footprint Activity Monitor shows, with `top`. That costs about half a second of CPU, so it samples every 30 seconds, and again when a browser opens or closes.
   - On Linux it reads each process's proportional size from `/proc`, which needs kernel 4.14 or newer.
   - Elsewhere the Chrome line is left out.
-- **Lifetimes.** Reading the section never keeps a browser alive: browsers still close after five minutes unused. A read does start the service process when it is not running, without starting Chrome, and that process stays up while Work Status is on screen.
+- **Lifetimes.** The service runs all the time (`keepRunning`), so reading the section starts nothing. Reading it never keeps a temporary browser alive: those still close after five minutes unused.
 
 ## Sidebar marks
 

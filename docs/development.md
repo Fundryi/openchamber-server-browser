@@ -32,6 +32,9 @@ The bundles are committed, because Git installations use them as they are. Rebui
 | `src/surface.js` | Screencast frames and viewer input |
 | `src/browser-actions.js` | The agent's `browser.*` actions |
 | `src/chrome-process.js` | Launching Chrome: executable, profile, User-Agent |
+| `src/shared-browser.js`, `src/persistent-chrome.js` | The saved-profile Chrome: start, adoption, lock, restore, graceful stop |
+| `src/downloads.js`, `src/uploads.js`, `src/permissions.js` | Downloads, uploads from the viewer, site permissions |
+| `src/setup-notice.js`, `src/agent-instructions.js` | The "Needs setup" message on the extension's page, the text agents read |
 | `src/context-menu.js` | The viewer menu drawn inside pages |
 | `src/devtools.js` | The DevTools relay and frontend target |
 | `src/devtools-policy.js` | What DevTools may send and receive |
@@ -51,22 +54,25 @@ The automated suite runs real Chrome where it can.
 | The service | Authentication and protocol validation, private-address policy, origin grants and discovery, and cancellation. |
 | Browser actions and shared input | Every action and shared input against real pages: keyboard layouts, dragging, multi-click selection, trusted and covered clicks, page dialogs, copying, the viewer menu, tabs and popups, loading state, viewports at the viewer's pixel ratio, and crash recovery. |
 | Scopes and guards | Temporary-profile cleanup, scope isolation, fail-closed unknown context, stale-frame and generation guards, and the scope bound. |
+| Saved profile | Logins and tabs kept across service and Chrome restarts, adoption, the single-instance lock, the tab limit, downloads and permission choices kept across restarts, and uploads from the viewer. |
 | Inspection | The inspector, and DevTools through their relay and policy. |
 
-Each [release](https://github.com/JosueGalRe/openchamber-server-browser/releases) records the automated and manual checks behind it. Those include the hosts, platforms, and Chrome versions used, and what was not run.
+Each [release](https://github.com/Fundryi/openchamber-server-browser/releases) records the automated and manual checks behind it. Those include the hosts, platforms, and Chrome versions used, and what was not run.
 
-**Runs so far:**
-- Linux and macOS web hosts.
-- The macOS desktop app.
-- The OpenChamber Android app on a Pixel 9 Pro XL, and the mobile web UI with touch emulation.
+**Runs so far** (each a manual run on one setup, not a guarantee):
+- Upstream, with temporary profiles: Linux and macOS web hosts, and the macOS desktop app.
+- This fork, Windows 11 host running elevated, as the OpenChamber desktop app can: the full suite, after which no test Chrome was left running, and an isolated OpenChamber web host with the saved profile (keepRunning install, adoption after the host killed the service, downloads with **Save to project**, uploads from the panel, permission choices kept across a host restart).
+- This fork, Linux under a systemd unit with `KillMode=control-group`, where stopping OpenChamber sends `SIGTERM` to Chrome too, since it runs in the unit's cgroup: a graceful stop without `SIGKILL`, tabs and login back after a restart, a cookie set in the last second kept. Run as a user unit in WSL, not yet on a server.
+- Upstream: the OpenChamber Android app on a Pixel 9 Pro XL, and the mobile web UI with touch emulation.
 
 **Never run:**
-- Windows, Safari and Firefox as hosts, private relay, iOS, and tablets.
+- The Windows desktop app as host, Safari and Firefox as hosts, private relay, iOS, and tablets.
+- This fork on a phone, in the desktop app, or on a Linux server with Google Chrome; the file picker in the desktop and phone apps; downloading a saved file from the Files view.
 
 No cross-platform or long-running stability claim is made.
 
 For manual checks, use an isolated OpenChamber host with its own data directory, rather than a host you use day to day. From an OpenChamber checkout, after `bun run build:web`, run `HOME=<dir> OPENCHAMBER_DATA_DIR=<dir>/data node packages/web/bin/cli.js serve --port <port> --foreground` in `packages/web`, then install the ZIP with `curl --data-binary @<zip> -H 'content-type: application/octet-stream' 'http://127.0.0.1:<port>/api/guests/upload?replace=true'`.
-- Replacing the package asks for approval again and removes `config.json`.
+- Replacing the package asks for approval again and removes a `config.json` in the installed folder. One in the extension's data folder (`<data dir>/guest-data/<extension id>/config.json`) stays.
 - Disabling the extension sets the browser provider back to the built-in browser.
 
 **Every request must answer within OpenChamber's timeout,** which is 20 seconds, and less for the picture's requests. On a timeout OpenChamber marks the service failed and starts a new one, which closes every browser. A page with an open dialog runs no script and takes no new size, so a request that waits on it must return or fail first.

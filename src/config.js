@@ -110,8 +110,16 @@ export const parseConfig = (value) => {
   });
 };
 
-export const loadConfig = ({ entryUrl = import.meta.url, configPath } = {}) => {
-  const resolvedPath = configPath ?? path.join(extensionRootFrom(entryUrl), 'config.json');
+export const resolveConfigPath = ({ entryUrl = import.meta.url, dataDir = null } = {}) => {
+  const extensionPath = path.join(extensionRootFrom(entryUrl), 'config.json');
+  if (!dataDir) return extensionPath;
+  const dataPath = path.join(dataDir, 'config.json');
+  if (fs.existsSync(dataPath) || !fs.existsSync(extensionPath)) return dataPath;
+  return extensionPath;
+};
+
+export const loadConfig = ({ entryUrl = import.meta.url, configPath, dataDir = null } = {}) => {
+  const resolvedPath = configPath ?? resolveConfigPath({ entryUrl, dataDir });
   let value = {};
   try {
     value = JSON.parse(fs.readFileSync(resolvedPath, 'utf8'));

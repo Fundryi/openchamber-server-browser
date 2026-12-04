@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { windowsChromeMajor } from '../src/chrome-process.js';
+import { resolveChromePath, windowsChromeMajor } from '../src/chrome-process.js';
+import { createSetupNotice, setupMessage } from '../src/setup-notice.js';
 
 // A VS_VERSIONINFO resource as chrome.exe carries it: lengths and type, the key,
 // padding to a 32-bit boundary, then VS_FIXEDFILEINFO.
@@ -28,4 +29,37 @@ test('reads Chrome\'s major version from a Windows executable', () => {
   assert.equal(windowsChromeMajor(image), 156);
   assert.equal(windowsChromeMajor(Buffer.alloc(256)), null);
   assert.equal(windowsChromeMajor(versionResource(156, 0, 8078, 73).subarray(0, 50)), null);
+});
+
+test('turns Chrome setup failures into one Needs setup sentence, and leaves other failures alone', async () => {
+  const configPath = '~/data/config.json';
+  const missing = (() => { try { resolveChromePath('/nonexistent/chrome'); } catch (error) { return error; } })();
+  assert.match(setupMessage(missing, configPath), /^chromePath in ~\/data\/config\.json does not point to Chrome\./);
+  assert.match(setupMessage(new Error('Chrome or Chromium was not found. Set chromePath in config.json.'), configPath), /^Chrome was not found\. Install Google Chrome, or set chromePath in ~\/data\/config\.json\.$/);
+  assert.match(setupMessage(new Error('Chrome 120+ is required, but HeadlessChrome/110.0.0.0 was found'), configPath), /^HeadlessChrome\/110\.0\.0\.0 is too old\. Install Chrome 120 or newer/);
+  assert.match(setupMessage(new Error('Chrome exited during startup (code 1, signal none)'), configPath), /^Chrome did not start \(Chrome exited during startup \(code 1, signal none\)\)\. /);
+  assert.match(setupMessage(new Error('config.maxTabs must be an integer from 1 to 500'), configPath), /^Fix ~\/data\/config\.json: config\.maxTabs/);
+  assert.match(setupMessage(new Error('Invalid JSON in ~/data/config.json: Unexpected token'), configPath), /^Fix ~\/data\/config\.json: invalid JSON, Unexpected token$/);
+  assert.equal(setupMessage(new Error('The browser is shutting down'), configPath), null);
+  const longPath = `~/${'deep/'.repeat(40)}config.json`;
+  const short = setupMessage(new Error('Chrome or Chromium was not found.'), longPath);
+  assert.ok(short.length <= 200);
+  assert.match(short, /set chromePath in the extension's config\.json\.$/);
+
+  const calls = [];
+  const notice = createSetupNotice({
+    host: {
+      needsConfiguration: async (message) => {
+        await new Promise((resolve) => setTimeout(resolve, message === null ? 0 : 20));
+        calls.push(message);
+      },
+    },
+    configPath,
+  });
+  notice.report(missing);
+  await new Promise((resolve) => setImmediate(resolve));
+  notice.report(missing);
+  notice.clear();
+  await notice.clear();
+  assert.deepEqual(calls.map((message) => message === null ? null : 'shown'), ['shown', null]);
 });

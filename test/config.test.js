@@ -1,6 +1,34 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { networkGrants, originGrants, parseConfig } from '../src/config.js';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { loadConfig, networkGrants, originGrants, parseConfig } from '../src/config.js';
+
+test('reads config.json from the data folder before the extension folder, and names the data folder for a new file', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'openchamber-server-browser-config-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const extension = path.join(root, 'extension');
+  const dataDir = path.join(root, 'data');
+  fs.mkdirSync(path.join(extension, 'service'), { recursive: true });
+  fs.mkdirSync(dataDir);
+  const entryUrl = pathToFileURL(path.join(extension, 'service', 'main.js')).href;
+  const extensionPath = path.join(extension, 'config.json');
+  const dataPath = path.join(dataDir, 'config.json');
+
+  assert.equal(loadConfig({ entryUrl }).configPath, extensionPath);
+  assert.equal(loadConfig({ entryUrl, dataDir }).configPath, dataPath);
+
+  fs.writeFileSync(extensionPath, JSON.stringify({ maxTabs: 3 }));
+  assert.equal(loadConfig({ entryUrl, dataDir }).maxTabs, 3);
+  assert.equal(loadConfig({ entryUrl, dataDir }).configPath, extensionPath);
+
+  fs.writeFileSync(dataPath, JSON.stringify({ maxTabs: 4 }));
+  assert.equal(loadConfig({ entryUrl, dataDir }).maxTabs, 4);
+  assert.equal(loadConfig({ entryUrl, dataDir }).configPath, dataPath);
+  assert.equal(loadConfig({ entryUrl }).maxTabs, 3);
+});
 
 test('defaults to no private origin grants', () => {
   const config = parseConfig({});

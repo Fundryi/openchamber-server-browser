@@ -1,10 +1,26 @@
 # Configuration
 
-Configuration lives in `config.json` in the extension's installed folder. When the shared browser blocks an address, the page it shows gives that file's exact path. Copy `config.example.json` to start.
+Configuration lives in one `config.json`. Copy `config.example.json` to start. The service reads the first of these that exists (`src/config.js`, `resolveConfigPath`):
 
-- **Restart after editing.** Changes apply when the extension restarts.
-- **Back it up.** The file is excluded from Git and from the package, so keep a copy before reinstalling or updating.
+1. **The extension's data folder**, `config.json` in the folder OpenChamber passes as `OPENCHAMBER_SERVICE_DATA_DIR`, normally `<OpenChamber data folder>/guest-data/<extension id>/`. It survives updates and reinstalls of the package and is deleted when the extension is uninstalled. Put your file here.
+2. **The extension's installed folder.** Replacing the package removes this file ([Development](development.md)), so it suits folder installs and runs outside OpenChamber.
+
+When neither exists, the service names the data-folder path wherever it mentions the file: the blocked-address page and, with the saved profile, the "Needs setup" message on the extension's page give the path to create. That message holds at most 200 characters (`SERVICE_STATUS_MESSAGE_MAX` in the OpenChamber SDK), so a longer one names "the extension's config.json" instead of the path.
+
+- **Restart after editing.** The file is read once at start; changes apply when the extension restarts. Nothing watches it.
+- **Mistakes stop the service.** A file that is not valid JSON or has an invalid value stops it with the reason. The service also reports it as "Needs setup" on the extension's page, best effort, from OpenChamber 2.7.0 (not yet tried in a running OpenChamber).
 - **Folder installs.** For a folder installation, clone this repository, configure it, and install its absolute path through OpenChamber's extension settings.
+
+| Key | Default | What it does |
+| --- | --- | --- |
+| `profile` | `"persistent"` | One shared Chrome with a saved profile, or `"temporary"` for one disposable Chrome per chat |
+| `maxTabs` | `20` | Tab limit for the shared Chrome, 1 to 500 |
+| `maxUploadBytes` | 52,428,800 (50 MiB) | Largest upload from the viewer's device, all its files together |
+| `downloadsMaxAgeDays` | `7` | Days a finished download is kept |
+| `downloadsMaxBytes` | 2 GiB | Total size of kept downloads |
+| `permissions` | none | Site permissions allowed by default, per origin |
+| `allowedOrigins`, `allowedNetworks`, `discoverDevServers` | none, none, `false` | Private and loopback addresses pages may reach |
+| `chromePath` | found automatically | Which Chrome or Chromium to run |
 
 ## Saved profile and tab limit
 
@@ -18,11 +34,11 @@ By default every chat shares one Chrome with a saved profile, so sign-ins, cooki
 ```
 
 - **Where it lives.** The profile is `chrome-profile` in the extension's service data folder, which OpenChamber passes as `OPENCHAMBER_SERVICE_DATA_DIR`; `browser-state.json` beside it records which chat owns which tab. Uninstalling the extension deletes both.
-- **Lifetime.** When the service stops normally, it closes Chrome first, so no page browses while nobody enforces the address rules; the next start opens Chrome again with its tabs. If the service is killed, Chrome keeps running and the next start takes it over. If Chrome stops, the service starts it again. Tabs come back under the chat that owned them; tabs Chrome does not restore itself, as after a crash, the service reopens by address.
-- **One service per profile.** A second copy of the service on the same data folder leaves Chrome alone and its requests fail with a message saying another instance is running.
+- **Lifetime.** When the service stops normally, it closes Chrome before releasing its proxy; the next start opens Chrome again with its tabs. If the service is killed, Chrome keeps running without network access for new requests, and the next start takes it over after verifying it. If Chrome stops, the service starts it again. Tabs come back under the chat that owned them; tabs Chrome does not restore itself, as after a crash, the service reopens by address. Details in [How it works](how-it-works.md).
+- **One service per profile.** A second copy of the service on the same data folder leaves Chrome alone and its requests fail with a message saying another instance is running. If an unrelated program holds the saved proxy port, the service fails with a message naming the port.
 - **Tabs.** Each chat sees only its own tabs; a popup belongs to the chat of the page that opened it. Tabs no chat owns show under **Browser** in the panel's picker. Archiving or deleting a chat, or **Close tabs** in Work Status, closes only that chat's tabs.
 - **Tab limit.** `maxTabs` (1 to 500) counts every tab in the browser. At the limit, a chat's new tab first closes that chat's own least recently used tab that is not shown, not in use, and has no open dialog; if it has none, the new tab is refused. Other chats' tabs and unassigned tabs are never closed for it.
-- **Temporary mode.** `"profile": "temporary"` gives each chat its own throwaway Chrome, removed when the chat's browser closes, as upstream does.
+- **Temporary mode.** `"profile": "temporary"` gives each chat one disposable Chrome, removed when the chat's browser closes or after five minutes unused, as upstream does. Downloads then go to a temporary store and permission choices stay in memory; the service still runs all the time.
 
 ## Local development servers
 
@@ -52,11 +68,12 @@ For several machines or many ports, list a private IPv4 block in `allowedNetwork
 ```json
 {
   "allowedNetworks": [
-    { "cidr": "192.168.1.0/24", "ports": [3000, "5173-5199", 8080] }
+    { "cidr": "PRIVATE_NETWORK/24", "ports": [3000, "5173-5199", 8080] }
   ]
 }
 ```
 
+- Replace `PRIVATE_NETWORK` with your network's base address, for example one inside `10.0.0.0/8`. Documentation ranges such as `192.0.2.0/24` are refused, because only private and loopback blocks are allowed.
 - Ports are required, and a `"first-last"` string covers a range.
 - A block applies to HTTP, HTTPS, and WebSocket traffic.
 - A block must be private or loopback, and no broader than /8.
@@ -84,9 +101,41 @@ A blocked plain-HTTP address opens a page that:
 
 HTTPS navigations to a blocked address end in Chrome's own `ERR_TUNNEL_CONNECTION_FAILED`.
 
+## Downloads
+
+Files a page downloads are kept for 7 days and up to 2 GiB together. Change either limit:
+
+```json
+{
+  "downloadsMaxAgeDays": 3,
+  "downloadsMaxBytes": 1073741824
+}
+```
+
+- **Age.** `downloadsMaxAgeDays` is a positive number of days, fractions allowed. The service checks once an hour (`src/downloads.js`).
+- **Size.** `downloadsMaxBytes` is a whole number of bytes. Past it, the oldest finished downloads are removed first; a download that alone would exceed it is cancelled and marked "over the downloads size limit".
+- **Where.** `downloads/` in the extension's data folder for the saved profile; a temporary folder in temporary mode.
+
+## Site permissions
+
+Each site's permissions are set from the site button in the panel's address bar, and the choice is kept. To allow some from the start, list them per origin:
+
+```json
+{
+  "permissions": {
+    "https://maps.example": ["geolocation"],
+    "http://localhost:3000": ["clipboard", "notifications"]
+  }
+}
+```
+
+- **Names.** `notifications`, `geolocation`, `camera`, `microphone`, `clipboard` (`src/permissions.js`).
+- **Origins.** An http(s) origin: scheme, host and port, without path, query, fragment or credentials.
+- **Precedence.** A listed permission starts as Allow. A choice made in the panel replaces it and is kept, including setting it back to Ask.
+
 ## Uploads
 
-Files you upload from the dock into a page are limited to 50 MB per upload, all chosen files together, and all uploads waiting in the browser together to four times that. To change the limit, set it in bytes:
+Uploads from the dock into a page are limited per upload to 100 files and 52,428,800 bytes (50 MiB) together. All uploads waiting in the browser together are limited to 400 files and four times `maxUploadBytes` (`src/upload-limits.js`, `src/uploads.js`). To change the byte limit, set it in bytes:
 
 ```json
 {
@@ -105,3 +154,5 @@ The service looks for Chrome or Chromium 109 or newer in standard locations. If 
 ```
 
 Use a full Chrome or Chromium build. `chrome-headless-shell` lacks the DevTools frontend.
+
+With the saved profile, when Chrome cannot start (none found, a wrong `chromePath`, a version below 109, or Chrome exiting at startup), the extension's page in **Settings → Extensions** shows "Needs setup" with what to do and this file's path, until Chrome starts (`src/setup-notice.js`; OpenChamber 2.7.0 and newer, best effort). With temporary profiles the error fails the chat's browser action instead, as before.

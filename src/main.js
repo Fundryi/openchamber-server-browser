@@ -3,7 +3,10 @@ import { fileURLToPath } from 'node:url';
 import { OPENCHAMBER_HOST_CALLBACK_URL_ENV, createServiceHost } from '@openchamber/sdk';
 import { createBrowserManager } from './browser-manager.js';
 import { createBrowserRuntime } from './browser-runtime.js';
-import { loadConfig } from './config.js';
+import { agentInstructions } from './agent-instructions.js';
+import { loadConfig, resolveConfigPath } from './config.js';
+import { launchPersistentChrome } from './persistent-chrome.js';
+import { createSetupNotice } from './setup-notice.js';
 import { createDevServerScanner } from './dev-servers.js';
 import { connectSharedDownloads, createDownloads } from './downloads.js';
 import { createPermissionStore } from './permissions.js';
@@ -51,19 +54,37 @@ export const startService = async ({
   if (typeof token !== 'string' || token.length === 0) {
     throw new Error('OPENCHAMBER_SERVICE_TOKEN is required');
   }
-  const config = loadConfig({ entryUrl: import.meta.url, configPath });
+  const dataDir = env.OPENCHAMBER_SERVICE_DATA_DIR || null;
+  // Outside OpenChamber, as in tests, there is no host to call back.
+  const host = env[OPENCHAMBER_HOST_CALLBACK_URL_ENV] ? createServiceHost({ env }) : null;
+  const resolvedConfigPath = configPath ?? resolveConfigPath({ entryUrl: import.meta.url, dataDir });
+  const notice = host ? createSetupNotice({ host, configPath: resolvedConfigPath }) : null;
+  let config;
+  try {
+    config = loadConfig({ entryUrl: import.meta.url, configPath: resolvedConfigPath });
+  } catch (error) {
+    notice?.report(error);
+    throw error;
+  }
+  if (host) void Promise.resolve().then(() => host.setInstructions(null, agentInstructions(config.profile))).catch(() => {});
   // One scanner serves every scope; it caches the listener table briefly.
   const devServers = config.discoverDevServers ? createDevServerScanner() : null;
-  // Outside OpenChamber, as in tests, there is no host to call back.
-  const marks = env[OPENCHAMBER_HOST_CALLBACK_URL_ENV] ? createSessionMarks({ host: createServiceHost({ env }) }) : null;
-  const dataDir = env.OPENCHAMBER_SERVICE_DATA_DIR || null;
+  const marks = host ? createSessionMarks({ host }) : null;
   const persistent = !runtime && config.profile === 'persistent';
   const permissionStore = persistent && dataDir
     ? createPermissionStore({ filePath: path.join(dataDir, 'permissions.json'), defaults: config.permissions, deferred: true })
     : null;
   const { shared, downloads } = persistent
-    ? createSharedWithDownloads({ ...config, devServers, dataDir: env.OPENCHAMBER_SERVICE_DATA_DIR, permissionStore })
+    ? createSharedWithDownloads({
+      ...config,
+      devServers,
+      dataDir: env.OPENCHAMBER_SERVICE_DATA_DIR,
+      permissionStore,
+      ...(notice ? { launch: (options) => launchPersistentChrome(options).catch((error) => { notice.report(error); throw error; }) } : {}),
+    })
     : { shared: null, downloads: null };
+  if (notice && shared) shared.subscribe((event) => { if (event.type === 'ready') notice.clear(); });
+  else notice?.clear();
   if (dataDir && !runtime && !shared) await sweepUploads(dataDir);
   const uploads = runtime ? null : createUploads({ dataDir, maxBytes: config.maxUploadBytes });
   const browserRuntime = runtime ?? createBrowserManager({

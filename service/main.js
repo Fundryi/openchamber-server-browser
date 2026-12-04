@@ -3797,6 +3797,7 @@ var readSessionEventRequest = (body) => {
 // node_modules/@openchamber/sdk/dist/service-host.js
 var SERVICE_HOST_PATH = "/service/call";
 var OPENCHAMBER_HOST_CALLBACK_URL_ENV = "OPENCHAMBER_HOST_CALLBACK_URL";
+var SERVICE_STATUS_MESSAGE_MAX = 200;
 var SERVICE_HOST_TIMEOUT_MS = 3e4;
 var SERVICE_SCHEDULE_IDLE_MS = 10 * 6e4;
 var MENTIONS_IDLE_MS = 10 * 6e4;
@@ -7846,8 +7847,15 @@ var parseConfig = (value) => {
     permissions: parsePermissionDefaults(value.permissions)
   });
 };
-var loadConfig = ({ entryUrl = import.meta.url, configPath } = {}) => {
-  const resolvedPath = configPath ?? path3.join(extensionRootFrom(entryUrl), "config.json");
+var resolveConfigPath = ({ entryUrl = import.meta.url, dataDir = null } = {}) => {
+  const extensionPath = path3.join(extensionRootFrom(entryUrl), "config.json");
+  if (!dataDir) return extensionPath;
+  const dataPath = path3.join(dataDir, "config.json");
+  if (fs3.existsSync(dataPath) || !fs3.existsSync(extensionPath)) return dataPath;
+  return extensionPath;
+};
+var loadConfig = ({ entryUrl = import.meta.url, configPath, dataDir = null } = {}) => {
+  const resolvedPath = configPath ?? resolveConfigPath({ entryUrl, dataDir });
   let value = {};
   try {
     value = JSON.parse(fs3.readFileSync(resolvedPath, "utf8"));
@@ -11054,6 +11062,75 @@ var createBrowserRuntime = ({
   return runtime;
 };
 
+// src/agent-instructions.js
+var BROWSER = {
+  persistent: "Server Browser is one Chrome on the OpenChamber host, shared by all chats. It keeps logins, cookies and site data, so never log out, clear site data or change browser settings.",
+  temporary: "Server Browser gives this chat its own private Chrome on the OpenChamber host. Nothing is kept: logins and site data go when it closes."
+};
+var agentInstructions = (profile) => [
+  BROWSER[profile] ?? BROWSER.persistent,
+  "For a sign-in, a captcha or a file upload, ask the person to take over in the Server Browser panel and wait until they hand it back: use the server-browser/handback wait if your tools offer it, otherwise ask them to say when they are done.",
+  "If a page needs a site permission, ask the person to set it with the site button in the panel's address bar.",
+  "Downloads are listed in the action result and in the panel, where the person can save them into the project.",
+  "Private network addresses are blocked unless the extension's config.json allows them; when a page is blocked, tell the person."
+].join("\n");
+
+// src/setup-notice.js
+var SHORT_CONFIG = "the extension's config.json";
+var describe = (text2, where) => {
+  if (/^Chrome or Chromium was not found/.test(text2)) {
+    return `Chrome was not found. Install Google Chrome, or set chromePath in ${where}.`;
+  }
+  if (/^config\.chromePath is not an executable/.test(text2)) {
+    return `chromePath in ${where} does not point to Chrome. Fix it, or remove it to use the installed Chrome.`;
+  }
+  const tooOld = /^Chrome (\d+)\+ is required, but (.+) was found/.exec(text2);
+  if (tooOld) {
+    return `${tooOld[2]} is too old. Install Chrome ${tooOld[1]} or newer, or set chromePath in ${where}.`;
+  }
+  if (/^(Chrome failed to spawn|Chrome exited during startup|Timed out waiting for Chrome DevTools readiness)/.test(text2)) {
+    return `Chrome did not start (${text2.replace(/;.*$/, "")}). Start it once by hand to see why, or set chromePath in ${where}.`;
+  }
+  if (/^(Invalid JSON in |config\.)/.test(text2)) return `Fix ${where}: ${text2.replace(/^Invalid JSON in .*?\.json: /, "invalid JSON, ")}`;
+  return null;
+};
+var setupMessage = (error, configPath) => {
+  const text2 = error instanceof Error ? error.message : String(error);
+  const full = describe(text2, configPath);
+  if (full === null || full.length <= SERVICE_STATUS_MESSAGE_MAX) return full;
+  return describe(text2, SHORT_CONFIG).slice(0, SERVICE_STATUS_MESSAGE_MAX);
+};
+var createSetupNotice = ({ host, configPath }) => {
+  let wanted;
+  let sent;
+  let queue = Promise.resolve();
+  const sync = async () => {
+    while (wanted !== void 0 && wanted !== sent) {
+      const message = wanted;
+      try {
+        await host.needsConfiguration(message);
+      } catch {
+        return;
+      }
+      sent = message;
+    }
+  };
+  const show = (message) => {
+    wanted = message;
+    queue = queue.then(sync);
+    return queue;
+  };
+  return {
+    report(error) {
+      const message = setupMessage(error, configPath);
+      return message ? show(message) : queue;
+    },
+    clear() {
+      return show(null);
+    }
+  };
+};
+
 // src/dev-servers.js
 import { spawn as spawnProcess } from "node:child_process";
 import fs8 from "node:fs/promises";
@@ -12080,13 +12157,37 @@ var startService = async ({
   if (typeof token !== "string" || token.length === 0) {
     throw new Error("OPENCHAMBER_SERVICE_TOKEN is required");
   }
-  const config = loadConfig({ entryUrl: import.meta.url, configPath });
-  const devServers = config.discoverDevServers ? createDevServerScanner() : null;
-  const marks = env[OPENCHAMBER_HOST_CALLBACK_URL_ENV] ? createSessionMarks({ host: createServiceHost({ env }) }) : null;
   const dataDir = env.OPENCHAMBER_SERVICE_DATA_DIR || null;
+  const host = env[OPENCHAMBER_HOST_CALLBACK_URL_ENV] ? createServiceHost({ env }) : null;
+  const resolvedConfigPath = configPath ?? resolveConfigPath({ entryUrl: import.meta.url, dataDir });
+  const notice = host ? createSetupNotice({ host, configPath: resolvedConfigPath }) : null;
+  let config;
+  try {
+    config = loadConfig({ entryUrl: import.meta.url, configPath: resolvedConfigPath });
+  } catch (error) {
+    notice?.report(error);
+    throw error;
+  }
+  if (host) void Promise.resolve().then(() => host.setInstructions(null, agentInstructions(config.profile))).catch(() => {
+  });
+  const devServers = config.discoverDevServers ? createDevServerScanner() : null;
+  const marks = host ? createSessionMarks({ host }) : null;
   const persistent = !runtime && config.profile === "persistent";
   const permissionStore = persistent && dataDir ? createPermissionStore({ filePath: path8.join(dataDir, "permissions.json"), defaults: config.permissions, deferred: true }) : null;
-  const { shared, downloads } = persistent ? createSharedWithDownloads({ ...config, devServers, dataDir: env.OPENCHAMBER_SERVICE_DATA_DIR, permissionStore }) : { shared: null, downloads: null };
+  const { shared, downloads } = persistent ? createSharedWithDownloads({
+    ...config,
+    devServers,
+    dataDir: env.OPENCHAMBER_SERVICE_DATA_DIR,
+    permissionStore,
+    ...notice ? { launch: (options) => launchPersistentChrome(options).catch((error) => {
+      notice.report(error);
+      throw error;
+    }) } : {}
+  }) : { shared: null, downloads: null };
+  if (notice && shared) shared.subscribe((event) => {
+    if (event.type === "ready") notice.clear();
+  });
+  else notice?.clear();
   if (dataDir && !runtime && !shared) await sweepUploads(dataDir);
   const uploads = runtime ? null : createUploads({ dataDir, maxBytes: config.maxUploadBytes });
   const browserRuntime = runtime ?? createBrowserManager({
