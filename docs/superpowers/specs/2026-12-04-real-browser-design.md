@@ -47,6 +47,13 @@ Source: OpenChamber SDK `packages/sdk/GUEST_SERVICES.md` (https://github.com/ope
 - Control states: nobody, agent (30 s after each provider action), user. While the user holds control the host refuses provider actions with a message telling the agent to wait.
 - If the selected provider extension is paused, removed or unusable, OpenChamber falls back to its built-in browser and shows a toast.
 - Surface frames are JPEG or PNG up to 8 MB; input arrives as `pointer`, `wheel`, `key` and `text` events; clipboard reads are separate.
+- Stopping a service sends `SIGTERM` to the service process only, then `SIGKILL` after 5 s; child processes are not signalled (`packages/web/server/lib/guests/service.ts` lines 290 to 324). A connected viewer prevents the idle stop. `keepRunning: true` in the service manifest keeps an approved service running and restarts it when it fails (from 2.7.0; `service-lifetime.ts` lines 86 to 137).
+- `OPENCHAMBER_SERVICE_DATA_DIR` is `<OpenChamber data root>/guest-data/<guest id>`, kept across host restarts and extension updates, deleted on uninstall (`packages/web/server/lib/guests/persist.ts` lines 125 to 131, `install.ts` lines 430 to 440).
+- Panels and pages run in `sandbox="allow-scripts"` with no `allow` attribute, on desktop, web and phone (`packages/ui/src/components/layout/PluginPane.tsx` lines 1155 to 1170). A clicked `<input type=file>` works there; `<a download>` and popups do not. The guest bridge has no save-to-device call; `host.openUrl` opens a separately reachable http(s) URL.
+- `host.serviceRequest` (panel to service): request body up to 64,000 characters (under 48,000 raw bytes as base64), response up to 8,000,000 bytes of UTF-8 text, 20 s, no streaming (`packages/web/server/lib/guests/routes.ts` lines 776 to 805). `host.toast` shows a message outside the panel but returns no decision.
+- While a person holds control the host answers provider actions with HTTP 409 itself. A new surface session starts with nobody in control (`packages/web/server/lib/browser-control/provider.ts` lines 92 to 101).
+
+All paths in this section are in https://github.com/openchamber/openchamber (main, 2026-12-04).
 
 ## 4. Base facts the changes touch
 
@@ -88,29 +95,33 @@ Each requirement lists what "done" means. Tests extend the existing suites (`tes
 
 ### R2. It stays on, and chats get their own tabs
 
-- In persistent mode Chrome is not closed by idle expiry. The service may stop (OpenChamber stops providers after 10 minutes); Chrome keeps running and the service reconnects to it through `DevToolsActivePort` when it starts again. If Chrome is gone, the service starts it with the same profile.
-- Open tabs come back after a Chrome or host restart (Chrome's own session restore, or the service restoring a saved list).
-- Each chat (`{ directory, sessionId }` scope) owns the tabs it opened, as upstream tracks today, but inside the one browser. The viewer can see and switch to any tab. Closing or archiving a chat closes only that chat's tabs.
+- The service manifest sets `keepRunning: true`, so the service and its egress proxy stay up without a viewer. In persistent mode the service starts or adopts Chrome as soon as it starts, so restored tabs are live after a reboot without any action.
+- Chrome is never closed by idle expiry. A graceful service stop (`SIGTERM`) closes Chrome with `Browser.close`, waits for it to exit, and only then releases the egress proxy, all within the host's 5 s; the next start brings the tabs back through Chrome's restore. Chrome is started detached, so it outlives only an abrupt service death (`SIGKILL`, crash). The next start then adopts it through `DevToolsActivePort`, after checking that `/json/version` reports the same browser path and that the browser process runs with this profile and this proxy port; anything else is closed and started fresh. If Chrome is gone, the service starts it with the same profile.
+- The egress proxy listens on a fixed loopback port saved in the data directory, so a surviving Chrome finds it again. Binding that port is also the service's single-instance lock: a second service process that finds the port held by a live instance (identified by a random token in the state file) touches nothing. While no service runs, Chrome has no network (fails closed); a foreign process holding the port makes the service close Chrome and start it with a new port.
+- Open tabs come back after a Chrome or host restart through Chrome's own restore: `--restore-last-session` brings back the tabs and their session cookies in headless mode (verified on Windows, Chrome 158; writing `session.restore_on_startup` into `Preferences` did not). The service closes Chrome with `Browser.close` and waits for it to exit whenever it stops it itself, because a hard kill can lose up to 30 s of cookie writes. After a hard kill of Chrome and the host together, Chrome restored no tabs in the 2026-12-04 host check (the login stayed); so when the restore window ends, saved tabs that no restored tab matched are reopened by the service by URL for their chats (their history and session storage are lost).
+- Each chat (`{ directory, sessionId }` scope) owns the tabs it opened, as upstream tracks today, but inside the one browser. Popups belong to their opener's chat. The ownership list (browser identity, target id, chat) is saved in the data directory: after a service restart tabs are matched by target id; after a Chrome restart restored tabs are matched by URL in order, also when Chrome restores them late (for 30 s after the launch), and tabs that match nothing stay unassigned. Two restored tabs on the same URL can swap chats; that is accepted. Tabs that Chrome itself closes while shutting down (within 3 s before it stops) stay in the list, since Chrome restores them. At launch only the blank `chrome://newtab/` tab nobody owns is closed. In persistent mode the DevTools cookie and storage panels act on the shared profile; only the viewer uses DevTools. The viewer can see and switch to any tab, unassigned ones included; agents see only their chat's tabs. Closing or archiving a chat closes only that chat's tabs.
 - The four-scope limit and the five-minute wipe do not apply in persistent mode. A memory guard replaces them: a configurable tab limit, closing the least recently used background tabs first, with Work Status showing the total.
 - Done when: two chats work in parallel in one Chrome with shared logins and separate tabs; stopping the service for longer than 10 minutes and starting it again reconnects to the same Chrome and tabs.
 
 ### R3. Downloads
 
-- Downloads are saved to a downloads folder in the extension's data directory (`Browser.setDownloadBehavior` with `allowAndName` or `allow`, plus download progress events).
-- The panel shows recent downloads and offers each one to the viewer, who saves it to their own device. Files expire after a configurable time and size cap.
+- Downloads are saved to a downloads folder in the extension's data directory (`Browser.setDownloadBehavior` with `allowAndName`, so files get Chrome's download id as name and the suggested name is kept separately, plus download progress events). The behavior belongs to the DevTools connection that set it and is cleared when that connection closes, so the service's own browser-level connection sets it and sets it again after every reconnect.
+- The panel shows recent downloads. Files expire after a configurable time and size cap.
+- Getting a file to the viewer's device: the panel cannot save files (no `allow-downloads`, no host save call, section 3), and `host.openUrl` carries neither the viewer's sign-in nor the relay. OpenChamber's own Files view can: its Download action handles binary files, goes through the relay, and uses the phone's share sheet (evidence in `local/` research, to be cited in `docs/` when built). So the panel's "Save to project" copies the download into the chat's project folder (`<project>/downloads/`), shows the relative path, and the viewer downloads it from the Files view; the agent can use the file too. An upstream OpenChamber change for a direct download from a guest panel is a later option.
 - The agent's action result notes a download that its action started (file name, size, server path).
 - Done when: clicking a download link in the panel saves the file on the server and the viewer can save it locally from the panel, on the desktop app and on a phone.
 
 ### R4. Uploads from the viewer's device
 
 - When a page opens a file chooser while the person holds control, the panel offers a file picker on the viewer's device, sends the file to the service, and the service sets it on the input (`Page.setInterceptFileChooserDialog`, `DOM.setFileInputFiles`).
-- To verify first: whether the panel's sandboxed page may open a file picker, and the largest body `host.serviceRequest` carries. If the panel cannot, document the limit.
+- The sandbox allows a clicked file input (section 3); still to try on the desktop app and a phone. Bodies are at most 64,000 characters, so the panel sends the file in base64 chunks of about 45 KB and the service assembles it in its data directory. A size cap applies (configurable).
 - Agents cannot upload through the provider (the host refuses `browser.upload`); that stays a documented limit.
 - Done when: a person uploads a file from a phone and from the desktop app into a test page's file input.
 
 ### R5. Site permissions
 
-- Headless Chrome answers permission requests on its own. In this mode, a request (notifications, geolocation, clipboard, camera, microphone and the like) shows in the dock as "site wants X: Allow / Block", and the answer is stored per origin (`Browser.setPermission`) in the saved profile.
+- Headless Chrome denies every permission prompt itself and the DevTools Protocol reports no prompt (`components/permissions/permission_request_manager.cc` lines 221 to 237 in Chromium). Grants set through `Browser.setPermission` live in memory and are dropped when the connection that set them closes (`content/browser/devtools/protocol/browser_handler.cc` lines 94 to 112).
+- So the service keeps the decisions itself: a file in the data directory, per origin and permission, applied with `Browser.setPermission` on its browser-level connection at every connect. The dock has per-site Allow / Block controls for the shown page. A page script notices calls such as `Notification.requestPermission`, geolocation, `getUserMedia` and clipboard reads, holds the call, and shows "site wants X: Allow / Block" in the dock; the answer is stored and the call continues. This notice is best effort (frames, workers); the per-site controls always work.
 - A configuration list of default grants per origin is allowed (for example clipboard for one internal site).
 - Done when: a test page asking for geolocation and notifications gets the person's answer, and the answer holds after a restart.
 
@@ -166,8 +177,16 @@ Then, with the owner's go: install Chrome, install the extension from its Git UR
 
 ## 9. Open questions
 
-- R4: can the panel open a file picker, and how large a body does `host.serviceRequest` carry?
-- R2: does Chrome's own session restore work in headless mode, or does the service need to save and reopen the tab list?
-- R1: which proxy bypass rules reproduce `<-loopback>` for a browser-wide `--proxy-server`?
-- R5: which permission requests can headless Chrome surface through the DevTools Protocol before it answers them itself?
-- Does persistent mode need its own handling when the host stops the service while a person holds control?
+Answered on 2026-12-04 (evidence in sections 3 and 6):
+
+- R4: the panel may open a file picker (sandbox `allow-scripts`; to try on desktop and phone); bodies carry 64,000 characters.
+- R2: Chrome's own restore works headless with `--restore-last-session`.
+- R1: `--proxy-bypass-list=<-loopback>` with `--proxy-server` sends loopback through the proxy, as the created contexts do today (https://github.com/chromium/chromium/blob/main/net/docs/proxy.md, lines 500 to 556). A proxy setting is not a full egress guarantee (WebRTC UDP is limited by the existing `--webrtc-ip-handling-policy`); the host or container firewall stays the real boundary.
+- R5: none; headless denies prompts without an event (R5 above).
+- Service stopped while a person holds control: control belongs to the host's surface session and is not kept; after a restart nobody holds control, so the panel only needs to refresh its state.
+
+Still open:
+
+- R3: the Files view download works in source (binary, relay, phone share sheet); not yet tried live.
+- R4: does the file picker open in the desktop app and in the phone app?
+- R7: does Chrome's sandbox start in the server's container?
