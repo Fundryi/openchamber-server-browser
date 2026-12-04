@@ -51,3 +51,43 @@ test('refuses a chat without a browser and wakes a chat whose browser closed or 
   assert.deepEqual(check(manager, started.state), closed);
   await manager.close();
 });
+
+test('with a saved browser, keeps waiting across a service restart and wakes on the hand-back after it', async () => {
+  // Given a saved browser whose hand-back counts live in its state file, shared by two service processes in turn.
+  const counts = {};
+  const savedShared = (owned) => ({
+    identity: 'profile-token',
+    ready: true,
+    owners: () => ({ owners: owned ? [{ directory: '/repo', sessionId: 'ses_one', tabs: 1 }] : [], unassigned: 0 }),
+    owns: () => owned,
+    ensure: async () => ({}),
+    status: () => ({ pid: 1, tabs: 1, maxTabs: 20, profileBytes: null, error: null }),
+    subscribe: () => () => {},
+    protect: () => () => {},
+    handbacks: (key) => counts[key] ?? 0,
+    async addHandback(key) { counts[key] = (counts[key] ?? 0) + 1; },
+    async close() {},
+  });
+  const first = createBrowserManager({ createRuntime, shared: savedShared(true) });
+  await first.perform('browser.open', { url: 'https://login.test' }, undefined, { directory: '/repo', sessionId: 'ses_one' });
+  const started = start(first);
+  await first.close();
+
+  // When a new service process starts on the same profile, then the wait keeps waiting.
+  const second = createBrowserManager({ createRuntime, shared: savedShared(true) });
+  await second.start();
+  assert.deepEqual(check(second, started.state), { id: 'wait-1', fired: false });
+
+  // When the user hands the chat's browser back, then the wait fires.
+  await second.surfaceInput([{ type: 'text', text: 'x' }], { viewer: 'viewer-1' });
+  await second.surfaceControl('none');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(check(second, started.state).fired, true);
+  assert.match(check(second, started.state).summary, /handed the server browser back/);
+
+  // When the chat's tabs are gone from the saved browser, then the wait reports it closed.
+  const third = createBrowserManager({ createRuntime, shared: savedShared(false) });
+  assert.match(check(third, started.state).summary, /closed before the user handed it back/);
+  await second.close();
+  await third.close();
+});

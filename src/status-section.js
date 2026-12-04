@@ -4,6 +4,7 @@ import { spawn as spawnProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import { runCommand } from './dev-servers.js';
+import { scopeLabel } from './scope-label.js';
 
 // Memory is sampled every 30 seconds, since `top` costs about half a second of
 // CPU, and at once when a browser opens or closes. The chart keeps half an hour.
@@ -107,7 +108,24 @@ export const statusView = (state, { directory = null, memory = null, history = [
   const rows = [];
   const scopes = state.scopes;
   const bytesOf = (scope) => memory?.get(scope.chromePid);
-  if (memory) {
+  const browser = state.browser ?? null;
+  if (browser) {
+    const bytes = memory?.get(browser.pid);
+    rows.push({
+      kind: 'line',
+      id: 'chrome',
+      label: 'Chrome',
+      dot: browser.error ? 'error' : browser.pid ? 'success' : 'muted',
+      ...(bytes === undefined ? {} : { content: { kind: 'chart', values: history, unit: 'bytes', step: STEP_SECONDS } }),
+      value: bytes === undefined ? `${browser.tabs} ${browser.tabs === 1 ? 'tab' : 'tabs'}` : formatBytes(bytes),
+      tooltip: clip([
+        browser.pid ? `PID ${browser.pid}` : 'Not running',
+        `${browser.tabs} of ${browser.maxTabs} tabs, all chats`,
+        browser.profileBytes === null ? null : `profile ${formatBytes(browser.profileBytes)}`,
+        browser.error,
+      ].filter(Boolean).join(' · '), TEXT_MAX),
+    });
+  } else if (memory) {
     const total = scopes.reduce((sum, scope) => sum + (bytesOf(scope) ?? 0), 0);
     rows.push({
       kind: 'line',
@@ -125,13 +143,13 @@ export const statusView = (state, { directory = null, memory = null, history = [
     const activity = scope.agentActive ? 'Agent working' : inControl ? 'You have control' : 'Idle';
     const { errors = 0, warnings = 0 } = scope.problems ?? {};
     const tabs = scope.tabs?.length ?? 0;
-    const bytes = scopes.length > 1 ? bytesOf(scope) : undefined;
+    const bytes = !browser && scopes.length > 1 ? bytesOf(scope) : undefined;
     rows.push({
       kind: 'line',
       id: `browser-${key}`,
-      label: clip(scope.title || pageHost(scope.url) || 'New tab', LABEL_MAX),
+      label: clip(browser ? scopeLabel(scope) : scope.title || pageHost(scope.url) || 'New tab', LABEL_MAX),
       dot: scope.agentActive ? 'warning' : inControl ? 'accent' : 'success',
-      value: bytes === undefined ? undefined : formatBytes(bytes),
+      value: browser ? `${tabs} ${tabs === 1 ? 'tab' : 'tabs'}` : bytes === undefined ? undefined : formatBytes(bytes),
       valueTone: bytes === undefined ? undefined : 'muted',
       badge: errors > 0 ? { label: `✕ ${errors}`, tone: 'error' } : warnings > 0 ? { label: `⚠ ${warnings}`, tone: 'warning' } : undefined,
       tooltip: clip([
@@ -143,10 +161,10 @@ export const statusView = (state, { directory = null, memory = null, history = [
       actions: [{
         kind: 'button',
         id: `close-${key}`,
-        label: 'Close',
+        label: browser ? 'Close tabs' : 'Close',
         variant: 'outline',
         // The host shows this in the button itself.
-        confirm: 'Close it?',
+        confirm: browser ? 'Close this chat\'s tabs?' : 'Close it?',
       }],
     });
   }
@@ -193,7 +211,8 @@ export const createStatusSection = ({ runtime, readMemory = createMemoryReader()
 
   return {
     async view(directory) {
-      await sample(runtime.state().scopes.map((scope) => scope.chromePid).filter(Number.isInteger));
+      const state = runtime.state();
+      await sample((state.browser ? [state.browser.pid] : state.scopes.map((scope) => scope.chromePid)).filter(Number.isInteger));
       return statusView(runtime.state(), { directory, memory, history });
     },
     async act(id) {

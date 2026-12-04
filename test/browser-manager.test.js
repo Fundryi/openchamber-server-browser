@@ -763,3 +763,75 @@ test('closes browsers at once on shutdown instead of waiting behind a stuck acti
   assert.equal(runtime.calls.some(([kind]) => kind === 'close'), true);
   await stuck;
 });
+test('with a saved browser, brings back every chat that owns tabs, keeps unassigned tabs from providers, and has no chat limit', async () => {
+  // Given a saved browser whose tabs belong to two chats, plus one tab no chat owns.
+  const { factory, runtimes } = createRuntimeFactory();
+  const closes = [];
+  const shared = {
+    pid: 10,
+    listeners: new Set(),
+    owners: () => ({ owners: [{ ...context('/a', 'ses_a'), tabs: 1 }, { ...context('/b', 'ses_b'), tabs: 2 }], unassigned: 1 }),
+    ensure: async () => ({}),
+    status: () => ({ pid: 10, tabs: 4, maxTabs: 20, profileBytes: null, error: null }),
+    subscribe(listener) { shared.listeners.add(listener); return () => shared.listeners.delete(listener); },
+    protect: () => () => {},
+    handbacks: () => 0,
+    async close() { closes.push('shared'); },
+  };
+  const manager = createBrowserManager({
+    maxScopes: 1,
+    shared,
+    createRuntime: (owner) => {
+      const runtime = factory(owner ?? context('', ''));
+      runtime.close = async (options) => { closes.push([owner?.sessionId ?? '', options?.closeTabs === true]); };
+      return runtime;
+    },
+  });
+
+  // When the service starts, then each owner gets its chat back and the unassigned tab shows as "Browser".
+  await manager.start();
+  const state = manager.state();
+  assert.deepEqual(state.scopes.map((scope) => [scope.sessionId, scope.label ?? null]), [['ses_a', null], ['ses_b', null], ['', 'Browser']]);
+  assert.equal(state.browser.tabs, 4);
+
+  // When providers name a third chat, then it opens beyond maxScopes, and the unassigned entry stays out of reach.
+  await manager.perform('browser.open', { url: 'https://example.com/' }, undefined, context('/c', 'ses_c'));
+  assert.equal(manager.state().scopes.length, 4);
+  await assert.rejects(manager.perform('browser.snapshot', {}, undefined, context('', '')), /require both project and chat context/);
+
+  // When a chat closes from Work Status, then its tabs close; when the service stops, every tab stays.
+  await manager.closeScope(state.scopes[1].id);
+  await manager.close();
+  assert.deepEqual(closes, [['ses_b', true], ['ses_a', false], ['', false], ['ses_c', false], 'shared']);
+  assert.ok(runtimes.has('ses_c'));
+});
+
+test('with a saved browser, an archived chat closes by its saved owner once the registry is ready, even without a browser of its own yet', async () => {
+  // Given a saved browser still starting, whose registry holds tabs of a chat that has no runtime yet.
+  const { factory } = createRuntimeFactory();
+  const calls = [];
+  let ready;
+  const started = new Promise((resolve) => { ready = resolve; });
+  const shared = {
+    owners: () => ({ owners: [], unassigned: 0 }),
+    ensure: async () => { calls.push('ensure'); await started; return {}; },
+    status: () => ({ pid: null, tabs: 0, maxTabs: 20, profileBytes: null, error: null }),
+    subscribe: () => () => {},
+    protect: () => () => {},
+    handbacks: () => 0,
+    async closeSession(sessionId) { calls.push(['closeSession', sessionId]); },
+    async close() {},
+  };
+  const manager = createBrowserManager({ shared, createRuntime: factory });
+
+  // When the chat is archived before the registry is ready, then nothing closes until it is.
+  const closing = manager.closeSession('ses_archived');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls, ['ensure']);
+
+  // When the registry is ready, then the chat's saved tabs close by owner.
+  ready();
+  await closing;
+  assert.deepEqual(calls, ['ensure', ['closeSession', 'ses_archived']]);
+  await manager.close();
+});

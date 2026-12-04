@@ -1,5 +1,6 @@
 import { connectHost } from '@openchamber/sdk';
 import { applyHostReady } from '@openchamber/sdk/ui';
+import { scopeLabel } from './scope-label.js';
 
 const host = connectHost();
 const root = document.querySelector('#root');
@@ -459,13 +460,6 @@ const parseState = (body) => {
   if (!value || typeof value !== 'object' || !Array.isArray(value.scopes)) throw new Error('Invalid browser state');
   if (!Number.isInteger(value.generation) || value.generation < 0) throw new Error('Invalid browser generation');
   return value;
-};
-
-const scopeLabel = (scope) => {
-  const parts = String(scope.directory ?? '').split(/[\\/]/).filter(Boolean);
-  const directory = parts.at(-1) ?? 'project';
-  const session = String(scope.sessionId ?? 'unknown');
-  return `${directory} · ${session.length > 12 ? `${session.slice(0, 12)}…` : session}`;
 };
 
 const errorFromBody = (body) => {

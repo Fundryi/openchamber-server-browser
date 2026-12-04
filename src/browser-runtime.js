@@ -9,6 +9,7 @@ import { createInspector } from './inspector.js';
 import { networkGrants, originGrants } from './config.js';
 import { createNativeSelectCompatibility } from './native-select-compatibility.js';
 import { createPolicyProxy } from './policy-proxy.js';
+import { ownerKey } from './shared-browser.js';
 import { createSurface } from './surface.js';
 import { applyViewport, presetViewport, viewerScale } from './viewports.js';
 
@@ -45,13 +46,17 @@ export const createBrowserRuntime = ({
   allowedNetworks = [],
   configPath = null,
   devServers = null,
+  shared = null,
+  owner = null,
 } = {}) => {
-  const chrome = createChromeProcess({ chromePath });
-  const proxy = createPolicyProxy({
+  const chrome = shared ? null : createChromeProcess({ chromePath });
+  const proxy = shared ? null : createPolicyProxy({
     grants: [...originGrants(allowedOrigins), ...networkGrants(allowedNetworks)],
     configPath,
     devServerGrants: devServers ? () => devServers.grants() : null,
   });
+  const key = ownerKey(owner);
+  let sharedCleanup = [];
   const shutdownController = new AbortController();
   const tabs = new Map();
   const sessions = new Map();
@@ -60,6 +65,7 @@ export const createBrowserRuntime = ({
   // Tabs browser.open opened for the agent, oldest first; browser.close may close only these.
   const agentTargets = new Set();
   let lastUsedTargetId = null;
+  let servingTargetId = null;
   let targetCreation = Promise.resolve();
   const tabListeners = new Set();
   let activeTargetId = null;
@@ -92,11 +98,13 @@ export const createBrowserRuntime = ({
 
   const markDead = () => {
     if (closed || dead) return;
-    dead = new Error('Chrome for this chat stopped unexpectedly; retry the action to start a new browser');
+    dead = new Error(shared
+      ? 'The connection to Chrome closed; retry the action'
+      : 'Chrome for this chat stopped unexpectedly; retry the action to start a new browser');
     shutdownController.abort(dead);
     for (const listener of deathListeners) listener(dead);
   };
-  chrome.onExit(markDead);
+  chrome?.onExit(markDead);
 
   const activeTab = () => tabs.get(activeTargetId) ?? null;
 
@@ -111,7 +119,10 @@ export const createBrowserRuntime = ({
     controller: 'none',
     agentActive: false,
     get chromePid() {
-      return chrome.pid;
+      return shared ? shared.pid : chrome.pid;
+    },
+    get activeTargetId() {
+      return activeTargetId;
     },
     get url() {
       return activeTab()?.url ?? 'about:blank';
@@ -229,6 +240,7 @@ export const createBrowserRuntime = ({
     // following it; reopen them there if switching tabs while inspecting is common.
     if (devtools?.targetId) void devtools.close();
     activeTargetId = current.targetId;
+    shared?.touch(current.targetId);
     activations += 1;
     current.lastActive = activations;
     void contextMenu.close();
@@ -293,7 +305,7 @@ export const createBrowserRuntime = ({
   const handleTargetEvent = (event) => {
     const info = event.params.targetInfo;
     if (event.method === 'Target.targetCreated') devtools?.targetCreated(info);
-    if (event.method === 'Target.targetCreated' && isScopePage(info, contextId)) {
+    if (event.method === 'Target.targetCreated' && !shared && isScopePage(info, contextId)) {
       // Pages the site opens (popups, target=_blank) come to the front like in a
       // browser; a tab the agent opened in the background stays behind.
       void attachTab(info.targetId, info.openerId ?? null)
@@ -401,7 +413,71 @@ export const createBrowserRuntime = ({
     }
   };
 
+  const latestTab = () => [...tabs.values()].reduce((best, candidate) => (!best || candidate.lastActive > best.lastActive ? candidate : best), null);
+
+  const startShared = async () => {
+    let nextCdp = null;
+    try {
+      const info = await shared.ensure();
+      if (closed) throw new Error('Browser runtime is closed');
+      nextCdp = await connectCdp(info.endpoint);
+      if (closed) throw new Error('Browser runtime is closed');
+      cdp = nextCdp;
+      contextId = info.defaultContextId;
+      devtools = createDevTools({
+        cdp,
+        endpoint: info.endpoint,
+        proxyAddress: info.proxyAddress,
+        scopeContextId: contextId,
+        onCopy: (text) => offerCopy(text, { devtools: true }),
+      });
+      cdp.onClose(markDead);
+      eventCleanup = cdp.onEvent(handleEvent);
+      sharedCleanup.push(shared.subscribe((event) => {
+        if (event.key !== key || !cdp?.isOpen) return;
+        if (event.type === 'removed') {
+          const current = tabs.get(event.targetId);
+          if (!current) return;
+          removeTab(event.targetId);
+          void cdp.send('Target.detachFromTarget', { sessionId: current.sessionId }).catch(() => {});
+          return;
+        }
+        if (event.type !== 'assigned') return;
+        void attachTab(event.targetId, event.openerId)
+          .then(async (current) => {
+            await targetCreation;
+            if (event.restored) {
+              if (event.agentOpened) agentTargets.add(current.targetId);
+              activations += 1;
+              current.lastActive = activations;
+              return null;
+            }
+            return activate(current);
+          })
+          .catch(() => {});
+      }));
+      sharedCleanup.push(shared.protect(() => [...tabs.values()]
+        .filter((current) => current.dialog || current.targetId === servingTargetId)
+        .map((current) => current.targetId)));
+      await cdp.send('Target.setDiscoverTargets', { discover: true });
+      for (const { targetId, agentOpened } of shared.targetsOf(key)) {
+        const current = await attachTab(targetId).catch(() => null);
+        if (!current) continue;
+        activations += 1;
+        current.lastActive = activations;
+        if (agentOpened) agentTargets.add(targetId);
+      }
+      await applyScale();
+    } catch (error) {
+      for (const cleanup of sharedCleanup.splice(0)) cleanup();
+      if (cdp === nextCdp) cdp = null;
+      nextCdp?.close();
+      throw error;
+    }
+  };
+
   const start = async () => {
+    if (shared) return startShared();
     let nextCdp = null;
     let nextContextId = null;
     try {
@@ -454,10 +530,12 @@ export const createBrowserRuntime = ({
     // before it could bring the tab forward. Each tab gets its own window:
     // Chrome stops painting a tab that sits behind another in its window, and
     // a capture of it can then wait for a frame that never comes.
-    const creation = cdp.send('Target.createTarget', { url: 'about:blank', browserContextId: contextId, newWindow: true, background })
+    const creation = (shared
+      ? shared.createTarget(owner, { background }).then((targetId) => ({ targetId }))
+      : cdp.send('Target.createTarget', { url: 'about:blank', browserContextId: contextId, newWindow: true, background }))
       .then((target) => {
         if (typeof target.targetId !== 'string') throw new Error('Chrome returned no page target id');
-        if (background) backgroundTargets.add(target.targetId);
+        if (background && !shared) backgroundTargets.add(target.targetId);
         return target;
       });
     targetCreation = creation.catch(() => {});
@@ -469,6 +547,11 @@ export const createBrowserRuntime = ({
 
   runtime.ensurePage = async () => {
     if (dead) throw dead;
+    if (shared && !activeTab()) {
+      await ensureStarted();
+      const latest = latestTab();
+      if (latest) await activate(latest);
+    }
     const current = activeTab();
     if (current) return pageOf(current);
     if (!pagePromise) pagePromise = openTab().finally(() => { pagePromise = null; });
@@ -480,6 +563,7 @@ export const createBrowserRuntime = ({
   // as OpenChamber's tool tells agents. An id this browser did not issue is
   // refused, never replaced by another tab.
   const agentTab = async (tabId) => {
+    if (shared) await ensureStarted();
     if (tabId === undefined) {
       const own = tabs.get(lastUsedTargetId) ?? tabs.get([...agentTargets].at(-1));
       if (own) return own;
@@ -492,6 +576,8 @@ export const createBrowserRuntime = ({
   };
   const useTab = (current) => {
     lastUsedTargetId = current.targetId;
+    if (runtime.agentActive) servingTargetId = current.targetId;
+    shared?.touch(current.targetId);
     return pageOf(current);
   };
   runtime.agentPage = async (tabId) => useTab(await agentTab(tabId));
@@ -512,6 +598,7 @@ export const createBrowserRuntime = ({
     const opened = untouched ? current : await openTab({ background: true });
     agentTargets.delete(opened.targetId);
     agentTargets.add(opened.targetId);
+    shared?.markAgentOpened(opened.targetId);
     return useTab(opened);
   };
 
@@ -743,6 +830,7 @@ export const createBrowserRuntime = ({
         return dialogs.length > 0 ? { ...data, dialogs } : data;
       } finally {
         runtime.agentActive = false;
+        servingTargetId = null;
         actionDialogs = null;
       }
     });
@@ -778,15 +866,24 @@ export const createBrowserRuntime = ({
     tabListeners.add(listener);
     return () => tabListeners.delete(listener);
   };
-  runtime.close = async () => {
+  runtime.connect = ensureStarted;
+  runtime.close = async ({ closeTabs = false } = {}) => {
     if (closed) return;
+    let closeTabsError = null;
     closed = true;
     shutdownController.abort(new DOMException('Browser runtime stopped', 'AbortError'));
-    // This Chrome serves this runtime alone, so nothing in it needs undoing.
-    // Stopping it first keeps it from outliving a service the host is about to
-    // kill, and fails the CDP calls that the work below may still wait on.
-    await chrome.close();
-    cdp?.close();
+    if (shared) {
+      for (const cleanup of sharedCleanup.splice(0)) cleanup();
+      await Promise.race([devtools?.dispose(), new Promise((resolve) => setTimeout(resolve, 2_000).unref?.())]);
+      cdp?.close();
+      if (closeTabs) closeTabsError = await shared.closeOwnerTabs(key).then(() => null, (error) => error);
+    } else {
+      // This Chrome serves this runtime alone, so nothing in it needs undoing.
+      // Stopping it first keeps it from outliving a service the host is about to
+      // kill, and fails the CDP calls that the work below may still wait on.
+      await chrome.close();
+      cdp?.close();
+    }
     await devtools?.dispose();
     await surface.close();
     inspector.close();
@@ -794,11 +891,12 @@ export const createBrowserRuntime = ({
     await actionQueue.catch(() => {});
     eventCleanup?.();
     for (const current of tabs.values()) clearTimeout(current.navigationTimer);
-    await proxy.close();
+    await proxy?.close();
     contextId = null;
     tabs.clear();
     sessions.clear();
     activeTargetId = null;
+    if (closeTabsError) throw closeTabsError;
   };
 
   return runtime;

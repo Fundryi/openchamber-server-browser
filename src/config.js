@@ -5,6 +5,8 @@ import { fileURLToPath } from 'node:url';
 import { isPrivateAddress } from './policy-proxy.js';
 
 const HTTP_PROTOCOLS = new Set(['http:', 'https:']);
+const PROFILE_MODES = new Set(['persistent', 'temporary']);
+const DEFAULT_MAX_TABS = 20;
 
 const parseAllowedOrigin = (value, index) => {
   if (typeof value !== 'string' || value.trim() !== value || value.length === 0) {
@@ -66,12 +68,20 @@ export const parseConfig = (value) => {
   if (value.discoverDevServers !== undefined && typeof value.discoverDevServers !== 'boolean') {
     throw new Error('config.discoverDevServers must be true or false');
   }
+  if (value.profile !== undefined && !PROFILE_MODES.has(value.profile)) {
+    throw new Error('config.profile must be "persistent" or "temporary"');
+  }
+  if (value.maxTabs !== undefined && (!Number.isInteger(value.maxTabs) || value.maxTabs < 1 || value.maxTabs > 500)) {
+    throw new Error('config.maxTabs must be an integer from 1 to 500');
+  }
   const allowedOrigins = (value.allowedOrigins ?? []).map(parseAllowedOrigin);
   return Object.freeze({
     chromePath: chromePath?.trim() ?? null,
     allowedOrigins: Object.freeze([...new Set(allowedOrigins)]),
     allowedNetworks: Object.freeze((value.allowedNetworks ?? []).map(parseAllowedNetwork)),
     discoverDevServers: value.discoverDevServers === true,
+    profile: value.profile ?? 'persistent',
+    maxTabs: value.maxTabs ?? DEFAULT_MAX_TABS,
   });
 };
 

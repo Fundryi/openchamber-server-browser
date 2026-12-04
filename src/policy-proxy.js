@@ -207,6 +207,9 @@ const denySocket = (socket, reason, status = '403 Forbidden') => {
   socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\nForbidden: ${reason}\n`);
 };
 
+export const PROXY_IDENTITY_PATH = '/.openchamber-server-browser/identity';
+export const PROXY_IDENTITY_HEADER = 'x-openchamber-server-browser-identity';
+
 export const createPolicyProxy = (policy = {}) => {
   const downstreamSockets = new Set();
   const upstreamSockets = new Set();
@@ -221,6 +224,12 @@ export const createPolicyProxy = (policy = {}) => {
   };
 
   const server = http.createServer((request, response) => {
+    if (request.url === PROXY_IDENTITY_PATH) {
+      const known = typeof policy.identity === 'string' && request.headers[PROXY_IDENTITY_HEADER] === policy.identity;
+      response.writeHead(known ? 204 : 404, { connection: 'close' });
+      response.end();
+      return;
+    }
     void (async () => {
       let upstream = null;
       let downstreamClosed = request.aborted || response.destroyed;
@@ -338,12 +347,21 @@ export const createPolicyProxy = (policy = {}) => {
       const value = server.address();
       return value && typeof value === 'object' ? `127.0.0.1:${value.port}` : null;
     },
-    async listen() {
+    async listen(port = 0) {
       if (listening) return this.address;
       if (closed) throw new Error('Browser proxy is closed');
       await new Promise((resolve, reject) => {
-        server.once('error', reject);
-        server.listen(0, '127.0.0.1', resolve);
+        const done = () => {
+          server.off('error', fail);
+          resolve();
+        };
+        const fail = (error) => {
+          server.off('listening', done);
+          reject(error);
+        };
+        server.once('error', fail);
+        server.once('listening', done);
+        server.listen(port, '127.0.0.1');
       });
       listening = true;
       return this.address;

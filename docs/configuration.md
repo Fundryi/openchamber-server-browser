@@ -6,6 +6,24 @@ Configuration lives in `config.json` in the extension's installed folder. When t
 - **Back it up.** The file is excluded from Git and from the package, so keep a copy before reinstalling or updating.
 - **Folder installs.** For a folder installation, clone this repository, configure it, and install its absolute path through OpenChamber's extension settings.
 
+## Saved profile and tab limit
+
+By default every chat shares one Chrome with a saved profile, so sign-ins, cookies and site data stay across restarts:
+
+```json
+{
+  "profile": "persistent",
+  "maxTabs": 20
+}
+```
+
+- **Where it lives.** The profile is `chrome-profile` in the extension's service data folder, which OpenChamber passes as `OPENCHAMBER_SERVICE_DATA_DIR`; `browser-state.json` beside it records which chat owns which tab. Uninstalling the extension deletes both.
+- **Lifetime.** When the service stops normally, it closes Chrome first, so no page browses while nobody enforces the address rules; the next start opens Chrome again with its tabs. If the service is killed, Chrome keeps running and the next start takes it over. If Chrome stops, the service starts it again. Tabs come back under the chat that owned them; tabs Chrome does not restore itself, as after a crash, the service reopens by address.
+- **One service per profile.** A second copy of the service on the same data folder leaves Chrome alone and its requests fail with a message saying another instance is running.
+- **Tabs.** Each chat sees only its own tabs; a popup belongs to the chat of the page that opened it. Tabs no chat owns show under **Browser** in the panel's picker. Archiving or deleting a chat, or **Close tabs** in Work Status, closes only that chat's tabs.
+- **Tab limit.** `maxTabs` (1 to 500) counts every tab in the browser. At the limit, a chat's new tab first closes that chat's own least recently used tab that is not shown, not in use, and has no open dialog; if it has none, the new tab is refused. Other chats' tabs and unassigned tabs are never closed for it.
+- **Temporary mode.** `"profile": "temporary"` gives each chat its own throwaway Chrome, removed when the chat's browser closes, as upstream does.
+
 ## Local development servers
 
 Private and loopback destinations are blocked unless you allow them. List the exact origins you need:

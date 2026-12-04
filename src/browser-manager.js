@@ -8,6 +8,7 @@ const IDLE_SWEEP_INTERVAL_MS = 60_000;
 const EVICTABLE_AFTER_MS = 60_000;
 
 const scopeId = ({ directory, sessionId }) => JSON.stringify([directory, sessionId]);
+const UNASSIGNED_ID = scopeId({ directory: '', sessionId: '' });
 
 const knownScope = (context) => (
   context
@@ -26,6 +27,7 @@ export const createBrowserManager = ({
   clearTimer = clearTimeout,
   // Called with the chats that have a browser whenever one opens or closes.
   onSessionsChanged = () => {},
+  shared = null,
 }) => {
   if (typeof createRuntime !== 'function') throw new Error('createBrowserManager requires a runtime factory');
   if (!Number.isInteger(maxScopes) || maxScopes < 1) throw new Error('maxScopes must be a positive integer');
@@ -103,9 +105,9 @@ export const createBrowserManager = ({
     for (const waiter of selectionWaiters) finishSelectionWaiter(waiter);
   };
 
-  const reportSessions = () => onSessionsChanged(Array.from(scopes.values(), (entry) => entry.sessionId));
+  const reportSessions = () => onSessionsChanged(Array.from(scopes.values(), (entry) => entry.sessionId).filter(Boolean));
 
-  const removeScope = (entry) => {
+  const removeScope = (entry, closeTabs = false) => {
     scopes.delete(entry.id);
     reportSessions();
     if (selectedScopeId === entry.id) {
@@ -114,7 +116,7 @@ export const createBrowserManager = ({
       frameState = null;
       viewGeneration += 1;
     }
-    return entry.runtime.close();
+    return entry.runtime.close({ closeTabs });
   };
 
   // With the visible browser closed, the one used last comes forward instead
@@ -131,12 +133,15 @@ export const createBrowserManager = ({
     if (!knownScope(context)) {
       throw new Error('Browser actions require both project and chat context; this host did not provide them');
     }
-    const id = scopeId(context);
+    return addScope(scopeId(context), context);
+  };
+
+  const addScope = async (id, context, label = null) => {
     const existing = scopes.get(id);
     if (existing) {
       return existing;
     }
-    if (scopes.size >= maxScopes) {
+    if (!shared && scopes.size >= maxScopes) {
       const oldest = [...scopes.values()]
         .filter((candidate) => now() - candidate.lastActivityAt >= EVICTABLE_AFTER_MS)
         .reduce((best, candidate) => (!best || candidate.lastActivityAt < best.lastActivityAt ? candidate : best), null);
@@ -151,7 +156,8 @@ export const createBrowserManager = ({
       id,
       directory: context.directory,
       sessionId: context.sessionId,
-      runtime: createRuntime(context),
+      label,
+      runtime: createRuntime(label ? null : context),
       lastActivityAt: now(),
       // Times the user handed this browser back; the handback wait compares them.
       handbacks: 0,
@@ -164,10 +170,13 @@ export const createBrowserManager = ({
       notice = {
         directory: entry.directory,
         sessionId: entry.sessionId,
-        message: 'Chrome stopped unexpectedly. The next browser action in this chat starts a new browser.',
+        message: shared
+          ? 'The connection to Chrome closed. It reconnects, or starts Chrome again with this chat\'s tabs.'
+          : 'Chrome stopped unexpectedly. The next browser action in this chat starts a new browser.',
       };
       await removeScope(entry);
       await selectLatest();
+      if (shared) void shared.ensure().then(syncScopes, () => {});
     }).catch(() => {}));
     // A tab switch changes what the dock commands act on, like a scope switch.
     entry.runtime.onTabsChanged(() => {
@@ -224,6 +233,31 @@ export const createBrowserManager = ({
     await entry.runtime.command(name, parameters);
   });
 
+  const syncScopes = () => enqueue(async () => {
+    if (closed || !shared) return;
+    const { owners, unassigned } = shared.owners();
+    const added = [];
+    for (const owner of owners) {
+      if (!scopes.has(scopeId(owner))) added.push(await addScope(scopeId(owner), owner));
+    }
+    if (unassigned > 0 && !scopes.has(UNASSIGNED_ID)) {
+      added.push(await addScope(UNASSIGNED_ID, { directory: '', sessionId: '' }, 'Browser'));
+    } else if (unassigned === 0 && scopes.has(UNASSIGNED_ID)) {
+      await removeScope(scopes.get(UNASSIGNED_ID));
+      await selectLatest();
+    }
+    for (const entry of added) void entry.runtime.connect?.().catch(() => {});
+  });
+  if (shared) {
+    shared.subscribe((event) => {
+      if (event.type === 'ready' || (event.type === 'removed' && event.key === null)) void syncScopes().catch(() => {});
+      if (event.type !== 'assigned') return;
+      const id = event.key ?? UNASSIGNED_ID;
+      if (!scopes.has(id)) void syncScopes().catch(() => {});
+    });
+    shared.protect(() => [selected()?.runtime.activeTargetId]);
+  }
+
   let sweepTimer = null;
   const sweepIdleScopes = () => enqueue(async () => {
     const cutoff = now() - idleMs;
@@ -231,7 +265,7 @@ export const createBrowserManager = ({
     await selectLatest();
   });
   const scheduleSweep = () => {
-    if (closed) return;
+    if (closed || shared) return;
     sweepTimer = setTimer(() => {
       sweepTimer = null;
       void sweepIdleScopes().catch(() => {}).finally(scheduleSweep);
@@ -267,6 +301,7 @@ export const createBrowserManager = ({
         selectedScopeId,
         generation: viewGeneration,
         notice: notice ? { ...notice } : null,
+        ...(shared ? { browser: shared.status() } : {}),
         copy: selected()?.runtime.copyRequest ?? null,
         // The visible tab's errors and warnings, only for a dock whose console is open.
         ...(problems ? { consoleProblems: selected()?.runtime.consoleProblems?.() ?? [] } : {}),
@@ -274,6 +309,7 @@ export const createBrowserManager = ({
           id: entry.id,
           directory: entry.directory,
           sessionId: entry.sessionId,
+          ...(entry.label ? { label: entry.label } : {}),
           selected: entry.id === selectedScopeId,
           url: entry.runtime.url ?? 'about:blank',
           title: entry.runtime.title ?? '',
@@ -288,7 +324,7 @@ export const createBrowserManager = ({
           problems: entry.runtime.problemCounts ?? { errors: 0, warnings: 0 },
           agentActive: entry.runtime.agentActive === true,
           chromePid: entry.runtime.chromePid ?? null,
-          handbacks: entry.handbacks,
+          handbacks: shared ? shared.handbacks(entry.id) : entry.handbacks,
           dialog: entry.runtime.dialog ?? null,
         })),
       };
@@ -298,7 +334,30 @@ export const createBrowserManager = ({
     closeScope(id) {
       const entry = scopes.get(id);
       if (!entry) return Promise.reject(new Error('This browser is already closed'));
-      return Promise.all([removeScope(entry), selectLatest()]);
+      return Promise.all([removeScope(entry, true), selectLatest()]);
+    },
+    start() {
+      if (!shared) return Promise.resolve();
+      return shared.ensure().then(syncScopes);
+    },
+    get identity() {
+      return shared?.identity ?? null;
+    },
+    handbackScope(id) {
+      if (!shared) return null;
+      if (!scopes.has(id) && shared.ready && !shared.owns(id)) return null;
+      return { id, handbacks: shared.handbacks(id) };
+    },
+    closeSession(sessionId) {
+      if (!shared) {
+        return Promise.all([...scopes.values()].filter((entry) => entry.sessionId === sessionId).map((entry) => this.closeScope(entry.id)));
+      }
+      return enqueue(async () => {
+        await shared.ensure().catch(() => {});
+        await Promise.all([...scopes.values()].filter((entry) => entry.sessionId === sessionId).map((entry) => removeScope(entry, true)));
+        await selectLatest();
+        await shared.closeSession(sessionId);
+      });
     },
     // A viewer opens the browser of the chat it is looking at, before any agent
     // action. The dock reports that chat; the host does not attest it per request.
@@ -492,7 +551,8 @@ export const createBrowserManager = ({
       return enqueue(() => {
         if (controller === 'user' && nextController !== 'user') {
           const entry = selected();
-          if (entry) entry.handbacks += 1;
+          if (entry && shared) void shared.addHandback(entry.id).catch(() => {});
+          else if (entry) entry.handbacks += 1;
         }
         controller = nextController;
         controllingViewer = nextController === 'user' ? viewer ?? controllingViewer : null;
@@ -547,12 +607,14 @@ export const createBrowserManager = ({
       // what is still waiting on it, and the host kills the service a few
       // seconds after asking it to stop.
       const closing = Promise.allSettled(Array.from(scopes.values(), (entry) => entry.runtime.close()));
-      return enqueue(async () => {
+      const sharedClosing = shared ? shared.close() : Promise.resolve();
+      const cleared = enqueue(async () => {
         await closing;
         scopes.clear();
         selectedScopeId = null;
         frameState = null;
       });
+      return Promise.all([cleared, sharedClosing]).then(() => {});
     },
   };
 };

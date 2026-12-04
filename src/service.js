@@ -239,7 +239,9 @@ export const createService = ({ runtime, token, port = 0 }) => {
       const parsed = readSessionEventRequest(await readBody(request));
       if (!parsed) return text(response, 400, 'Invalid session event\n');
       const { type, session } = parsed.event;
-      if (type === 'session-archived' || type === 'session-deleted') {
+      if ((type === 'session-archived' || type === 'session-deleted') && runtime.closeSession) {
+        void runtime.closeSession(session.id).catch(() => {});
+      } else if (type === 'session-archived' || type === 'session-deleted') {
         for (const scope of runtime.state().scopes.filter((candidate) => candidate.sessionId === session.id)) {
           void runtime.closeScope(scope.id).catch(() => {});
         }
@@ -551,13 +553,14 @@ export const createService = ({ runtime, token, port = 0 }) => {
         for (const controller of activeRequests) {
           controller.abort(new DOMException('Service stopped', 'AbortError'));
         }
-        await runtime.close();
+        const failure = await runtime.close().then(() => null, (error) => error);
         if (listening) {
           const closed = new Promise((resolve) => server.close(resolve));
           server.closeAllConnections?.();
           await closed;
         }
         listening = false;
+        if (failure) throw failure;
       })();
       return closePromise;
     },

@@ -5,8 +5,15 @@ import { networkGrants, originGrants, parseConfig } from '../src/config.js';
 test('defaults to no private origin grants', () => {
   const config = parseConfig({});
 
-  assert.deepEqual(config, { chromePath: null, allowedOrigins: [], allowedNetworks: [], discoverDevServers: false });
+  assert.deepEqual(config, { chromePath: null, allowedOrigins: [], allowedNetworks: [], discoverDevServers: false, profile: 'persistent', maxTabs: 20 });
   assert.deepEqual(originGrants(config.allowedOrigins), []);
+});
+
+test('takes a temporary or persistent profile and a bounded tab limit', () => {
+  assert.equal(parseConfig({ profile: 'temporary' }).profile, 'temporary');
+  assert.equal(parseConfig({ maxTabs: 5 }).maxTabs, 5);
+  assert.throws(() => parseConfig({ profile: 'shared' }), /config\.profile must be/);
+  for (const maxTabs of [0, 1.5, '5', 501]) assert.throws(() => parseConfig({ maxTabs }), /config\.maxTabs must be/);
 });
 
 test('normalizes explicit origins into exact host and port grants', () => {

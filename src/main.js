@@ -7,6 +7,7 @@ import { loadConfig } from './config.js';
 import { createDevServerScanner } from './dev-servers.js';
 import { createService } from './service.js';
 import { createSessionMarks } from './session-marks.js';
+import { createSharedBrowser } from './shared-browser.js';
 
 const readPort = (value) => {
   const port = Number(value);
@@ -32,9 +33,15 @@ export const startService = async ({
   const devServers = config.discoverDevServers ? createDevServerScanner() : null;
   // Outside OpenChamber, as in tests, there is no host to call back.
   const marks = env[OPENCHAMBER_HOST_CALLBACK_URL_ENV] ? createSessionMarks({ host: createServiceHost({ env }) }) : null;
+  const shared = !runtime && config.profile === 'persistent'
+    ? createSharedBrowser({ ...config, devServers, dataDir: env.OPENCHAMBER_SERVICE_DATA_DIR })
+    : null;
   const browserRuntime = runtime ?? createBrowserManager({
-    createRuntime: () => createBrowserRuntime({ ...config, devServers }),
+    createRuntime: shared
+      ? (owner) => createBrowserRuntime({ ...config, devServers, shared, owner })
+      : () => createBrowserRuntime({ ...config, devServers }),
     ...(marks ? { onSessionsChanged: marks.sync } : {}),
+    shared,
   });
   const service = createService({
     runtime: browserRuntime,
@@ -42,6 +49,7 @@ export const startService = async ({
     port: readPort(env.OPENCHAMBER_SERVICE_PORT),
   });
   await service.listen();
+  void browserRuntime.start?.().catch(() => {});
   return service;
 };
 
@@ -53,7 +61,12 @@ if (isMain) {
     const stop = () => {
       if (stopping) return;
       stopping = true;
-      void service.close().finally(() => process.exit(0));
+      void service.close()
+        .then(() => 0, (error) => {
+          console.error(error instanceof Error ? error.message : String(error));
+          return 1;
+        })
+        .then((code) => process.exit(code));
     };
     process.once('SIGINT', stop);
     process.once('SIGTERM', stop);

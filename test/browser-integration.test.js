@@ -3,11 +3,15 @@ import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import { WebSocket } from 'ws';
 import { createBrowserManager } from '../src/browser-manager.js';
 import { createBrowserRuntime } from '../src/browser-runtime.js';
 import { createChromeProcess, resolveChromePath } from '../src/chrome-process.js';
+import { adoptChrome, isProcessAlive } from '../src/persistent-chrome.js';
+import { createSharedBrowser } from '../src/shared-browser.js';
 import { createStatusSection, treeBytes } from '../src/status-section.js';
 
 const modifiers = Object.freeze({ alt: false, ctrl: false, meta: false, shift: false });
@@ -1184,4 +1188,268 @@ test('shows Chrome DevTools for the visible tab, reaching it only through the re
   // When another tab comes forward while DevTools are open, then they close.
   await runtime.command('tab-new');
   assert.equal(runtime.devtoolsOpen, false);
+});
+const startLoginFixture = async () => {
+  const server = http.createServer((request, response) => {
+    response.setHeader('content-type', 'text/html; charset=utf-8');
+    const sid = /sid=(\w+)/.exec(request.headers.cookie ?? '')?.[1] ?? 'none';
+    if (request.url === '/login') {
+      response.setHeader('set-cookie', 'sid=alice; Max-Age=3600; Path=/');
+      response.end('<title>Login</title><script>localStorage.setItem("user", "alice")</script>');
+      return;
+    }
+    if (request.url === '/popup') {
+      response.end('<title>Popup</title><button id="open" style="width:300px;height:200px" onclick="window.open(\'/child\')">Open</button>');
+      return;
+    }
+    response.end(`<title>pending</title><script>document.title = "sid=${sid} user=" + localStorage.getItem("user")</script>`);
+  });
+  const port = await listen(server);
+  return { server, origin: `http://127.0.0.1:${port}` };
+};
+
+test('keeps one saved Chrome for every chat, each with its own tabs, across service and Chrome restarts', { skip: chromePath ? false : 'Chrome is unavailable', timeout: 240_000 }, async (context) => {
+  // Given a site that signs in with a cookie and localStorage, a site nobody granted, and a saved profile in a data dir.
+  const web = await startLoginFixture();
+  context.after(() => close(web.server));
+  let foreignHits = 0;
+  const foreign = http.createServer((request, response) => {
+    foreignHits += 1;
+    response.end('<title>Secret</title>');
+  });
+  const foreignPort = await listen(foreign);
+  context.after(() => close(foreign));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openchamber-server-browser-'));
+  const profileDir = path.join(dataDir, 'chrome-profile');
+  let manager = null;
+  context.after(async () => {
+    await manager?.close();
+    await adoptChrome({ profileDir, proxyServer: null });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  });
+  const runtimes = new Map();
+  let shared = null;
+  const startManager = () => {
+    shared = createSharedBrowser({ chromePath, dataDir, allowedOrigins: [web.origin] });
+    manager = createBrowserManager({
+      shared,
+      createRuntime: (owner) => {
+        const runtime = createBrowserRuntime({ chromePath, allowedOrigins: [web.origin], shared, owner });
+        runtimes.set(owner?.sessionId ?? '', runtime);
+        return runtime;
+      },
+    });
+  };
+  const chatA = { directory: '/repo-a', sessionId: 'ses_a' };
+  const chatB = { directory: '/repo-b', sessionId: 'ses_b' };
+  const open = (chat, url) => manager.perform('browser.open', { url: `${web.origin}${url}` }, undefined, chat);
+  const urlsOf = (chat) => (manager.state().scopes.find((scope) => scope.sessionId === chat.sessionId)?.tabs ?? []).map((tab) => tab.url.replace(web.origin, '')).sort();
+  const idsOf = (chat) => (manager.state().scopes.find((scope) => scope.sessionId === chat.sessionId)?.tabs ?? []).map((tab) => tab.id).sort();
+  startManager();
+
+  // When chat A signs in and both chats open the site in parallel.
+  await open(chatA, '/login');
+  const [pageA, pageB] = await Promise.all([open(chatA, '/a'), open(chatB, '/b')]);
+
+  // Then both share the sign-in in one Chrome, and each sees only its own tabs.
+  assert.equal(pageA.title, 'sid=alice user=alice');
+  assert.equal(pageB.title, 'sid=alice user=alice');
+  assert.deepEqual(urlsOf(chatA), ['/a', '/login']);
+  assert.deepEqual(urlsOf(chatB), ['/b']);
+  await assert.rejects(manager.perform('browser.snapshot', { tabId: pageA.tabId }, undefined, chatB), /has no tab/);
+  const pid = shared.pid;
+  assert.ok(Number.isInteger(pid));
+  assert.deepEqual([...new Set(manager.state().scopes.map((scope) => scope.chromePid))], [pid]);
+
+  // When a page in chat B opens a popup, then the popup belongs to chat B.
+  await open(chatB, '/popup');
+  await manager.perform('browser.click', { selector: '#open' }, undefined, chatB);
+  await waitFor(() => urlsOf(chatB).includes('/child'), 10_000);
+  assert.deepEqual(urlsOf(chatB), ['/b', '/child', '/popup']);
+  assert.deepEqual(urlsOf(chatA), ['/a', '/login']);
+
+  // When an ungranted loopback site opens, then it goes through the policy proxy and is blocked.
+  const blocked = await manager.perform('browser.open', { url: `http://127.0.0.1:${foreignPort}/` }, undefined, chatA).catch((error) => error);
+  assert.notEqual(blocked.title, 'Secret');
+  assert.equal(foreignHits, 0);
+  await manager.perform('browser.close', {}, undefined, chatA);
+
+  // When the service dies abruptly and starts again, then it adopts the same Chrome with the same tabs and owners.
+  const before = { a: idsOf(chatA), b: idsOf(chatB) };
+  await shared.close({ stopBrowser: false });
+  await manager.close();
+  assert.ok(isProcessAlive(pid));
+  startManager();
+  await manager.start();
+  assert.equal(shared.pid, pid);
+  await waitFor(() => idsOf(chatA).length === 2 && idsOf(chatB).length === 3, 10_000);
+  assert.deepEqual({ a: idsOf(chatA), b: idsOf(chatB) }, before);
+
+  // When the service stops gracefully, then Chrome closes with it; the next start brings every tab back under its chat, still signed in.
+  await manager.close();
+  assert.equal(isProcessAlive(pid), false);
+  startManager();
+  await manager.start();
+  await waitFor(() => JSON.stringify([urlsOf(chatA), urlsOf(chatB)]) === JSON.stringify([['/a', '/login'], ['/b', '/child', '/popup']]), 30_000);
+  assert.notEqual(shared.pid, pid);
+  assert.deepEqual(urlsOf(chatA), ['/a', '/login']);
+  assert.deepEqual(urlsOf(chatB), ['/b', '/child', '/popup']);
+  assert.equal((await open(chatA, '/check')).title, 'sid=alice user=alice');
+  const status = manager.state().browser;
+  assert.equal(status.pid, shared.pid);
+  assert.equal(status.tabs, 6);
+
+  // When chat B closes, then only its tabs close.
+  await manager.closeScope(manager.state().scopes.find((scope) => scope.sessionId === chatB.sessionId).id);
+  assert.deepEqual(shared.owners().owners.map((owner) => [owner.sessionId, owner.tabs]), [['ses_a', 3]]);
+  assert.deepEqual(urlsOf(chatA), ['/a', '/check', '/login']);
+});
+
+const createSavedBrowser = async (context, web) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openchamber-server-browser-'));
+  const profileDir = path.join(dataDir, 'chrome-profile');
+  const saved = { dataDir, profileDir, statePath: path.join(dataDir, 'browser-state.json'), shared: null, manager: null };
+  context.after(async () => {
+    await saved.manager?.close();
+    await adoptChrome({ profileDir, proxyServer: null });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  });
+  saved.start = async (options = {}) => {
+    saved.shared = createSharedBrowser({ chromePath, dataDir, allowedOrigins: [web.origin], ...options });
+    saved.manager = createBrowserManager({ shared: saved.shared, createRuntime: (owner) => createBrowserRuntime({ chromePath, shared: saved.shared, owner }) });
+    await saved.manager.start();
+  };
+  saved.scope = (sessionId) => saved.manager.state().scopes.find((candidate) => candidate.sessionId === sessionId);
+  saved.urls = (sessionId) => (saved.scope(sessionId)?.tabs ?? []).map((tab) => tab.url.replace(web.origin, '')).sort();
+  saved.open = (sessionId, url) => saved.manager.perform('browser.open', { url: `${web.origin}${url}` }, undefined, { directory: '/repo', sessionId });
+  return saved;
+};
+
+test('at the tab limit, a chat closes only its own least recently used hidden tab, and is refused when it has none', { skip: chromePath ? false : 'Chrome is unavailable', timeout: 120_000 }, async (context) => {
+  // Given a saved browser limited to three tabs, where chat A has one tab and chat B two.
+  const web = await startLoginFixture();
+  context.after(() => close(web.server));
+  const saved = await createSavedBrowser(context, web);
+  await saved.start({ maxTabs: 3 });
+  await saved.open('ses_a', '/a');
+  await saved.open('ses_b', '/b1');
+  await saved.open('ses_b', '/b2');
+
+  // When chat B opens another tab, then its own oldest hidden tab closes for it and chat A keeps its tab.
+  await saved.open('ses_b', '/b3');
+  assert.deepEqual(saved.urls('ses_a'), ['/a']);
+  assert.deepEqual(saved.urls('ses_b'), ['/b2', '/b3']);
+
+  // When chat A, whose only tab the viewer shows, opens another, then it is refused and nobody's tab closes.
+  await saved.manager.selectScope(saved.scope('ses_a').id, saved.manager.state().generation);
+  await saved.manager.selectTab(saved.scope('ses_a').tabs[0].id, saved.manager.state().generation);
+  await assert.rejects(saved.open('ses_a', '/a2'), /tab limit \(3\) is reached; close tabs in this chat or ask the person/);
+  assert.deepEqual(saved.urls('ses_a'), ['/a']);
+  assert.deepEqual(saved.urls('ses_b'), ['/b2', '/b3']);
+  assert.equal(saved.manager.state().browser.tabs, 3);
+});
+
+test('lets one service own the saved browser, and brings tabs back after a hard kill or when another program holds its port', { skip: chromePath ? false : 'Chrome is unavailable', timeout: 180_000 }, async (context) => {
+  // Given a saved browser with a signed-in chat.
+  const web = await startLoginFixture();
+  context.after(() => close(web.server));
+  const saved = await createSavedBrowser(context, web);
+  await saved.start({ restoreWindowMs: 1_500 });
+  await saved.open('ses_a', '/login');
+  await saved.open('ses_a', '/a');
+  const firstPid = saved.shared.pid;
+
+  // When a second service starts on the same profile, then it reports the other instance and touches neither Chrome nor the state file.
+  const stateBefore = fs.readFileSync(saved.statePath, 'utf8');
+  const second = createSharedBrowser({ chromePath, dataDir: saved.dataDir, lockRetryMs: 500 });
+  await assert.rejects(second.ensure(), /Another instance of the server browser service is running/);
+  await second.close();
+  assert.equal(fs.readFileSync(saved.statePath, 'utf8'), stateBefore);
+  assert.equal(saved.shared.pid, firstPid);
+  assert.ok(isProcessAlive(firstPid));
+
+  // When the service and Chrome are killed hard together, then the next start brings the chat's tabs back, still signed in.
+  await saved.shared.close({ stopBrowser: false });
+  await saved.manager.close();
+  if (process.platform === 'win32') {
+    try { execFileSync('taskkill', ['/F', '/T', '/PID', String(firstPid)], { stdio: 'ignore' }); } catch {}
+  }
+  else process.kill(firstPid, 'SIGKILL');
+  await waitFor(() => !isProcessAlive(firstPid), 10_000);
+  await saved.start({ restoreWindowMs: 1_500 });
+  await waitFor(() => JSON.stringify(saved.urls('ses_a')) === JSON.stringify(['/a', '/login']), 20_000);
+  assert.equal((await saved.open('ses_a', '/check')).title, 'sid=alice user=alice');
+
+  // When another program holds the saved proxy port after an abrupt stop, then the service moves to a new port and replaces that Chrome.
+  const heldPid = saved.shared.pid;
+  const heldPort = JSON.parse(fs.readFileSync(saved.statePath, 'utf8')).proxyPort;
+  await saved.shared.close({ stopBrowser: false });
+  await saved.manager.close();
+  const squatter = http.createServer((request, response) => response.end('not us'));
+  await new Promise((resolve, reject) => {
+    squatter.once('error', reject);
+    squatter.listen(heldPort, '127.0.0.1', resolve);
+  });
+  context.after(() => close(squatter));
+  await saved.start({ lockRetryMs: 300, restoreWindowMs: 1_500 });
+  assert.notEqual(JSON.parse(fs.readFileSync(saved.statePath, 'utf8')).proxyPort, heldPort);
+  assert.notEqual(saved.shared.pid, heldPid);
+  assert.equal(isProcessAlive(heldPid), false);
+  await waitFor(() => JSON.stringify(saved.urls('ses_a')) === JSON.stringify(['/a', '/check', '/login']), 20_000);
+});
+
+test('two first starts on an empty data folder leave one owner and one Chrome; archiving a chat cancels its pending reopen; a graceful stop confirms within the deadline', { skip: chromePath ? false : 'Chrome is unavailable', timeout: 120_000 }, async (context) => {
+  // Given an empty data folder that two services start on at the same moment.
+  const web = await startLoginFixture();
+  context.after(() => close(web.server));
+  const saved = await createSavedBrowser(context, web);
+  const first = createSharedBrowser({ chromePath, dataDir: saved.dataDir, lockRetryMs: 500 });
+  const second = createSharedBrowser({ chromePath, dataDir: saved.dataDir, lockRetryMs: 500 });
+  const results = await Promise.allSettled([first.ensure(), second.ensure()]);
+
+  // Then exactly one owns the browser and the other reports the other instance.
+  assert.deepEqual(results.map((result) => result.status).sort(), ['fulfilled', 'rejected']);
+  assert.match(results.find((result) => result.status === 'rejected').reason.message, /Another instance of the server browser service is running/);
+  await second.close();
+  await first.close();
+
+  // Given saved tabs of two chats that this fresh profile cannot restore.
+  const state = JSON.parse(fs.readFileSync(saved.statePath, 'utf8'));
+  const owned = (sessionId, url) => ({ targetId: `old-${sessionId}-${url}`, owner: { directory: '/repo', sessionId }, agentOpened: true, url: `${web.origin}${url}`, lastUsed: 1 });
+  fs.writeFileSync(saved.statePath, JSON.stringify({ ...state, tabs: [owned('ses_x', '/x1'), owned('ses_x', '/x2'), owned('ses_y', '/y1'), owned('ses_y', '/y2')] }));
+
+  // When the service starts and the archive of chat X arrives at once, then only chat Y's tabs come back.
+  const shared = createSharedBrowser({ chromePath, dataDir: saved.dataDir, allowedOrigins: [web.origin] });
+  await Promise.all([shared.ensure(), shared.closeSession('ses_x')]);
+  await waitFor(() => shared.owners().owners.some((owner) => owner.sessionId === 'ses_y' && owner.tabs === 2), 10_000);
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  assert.deepEqual(shared.owners().owners.map((owner) => [owner.sessionId, owner.tabs]), [['ses_y', 2]]);
+  const after = JSON.parse(fs.readFileSync(saved.statePath, 'utf8'));
+  assert.deepEqual(after.tabs.map((entry) => entry.owner.sessionId), ['ses_y', 'ses_y']);
+  assert.deepEqual(after.closing, []);
+
+  // When the service stops gracefully, then Chrome is confirmed gone within the shutdown deadline.
+  const pid = shared.pid;
+  const stopping = Date.now();
+  await shared.close();
+  assert.ok(Date.now() - stopping < 4_500, `stop took ${Date.now() - stopping} ms`);
+  assert.equal(isProcessAlive(pid), false);
+});
+
+test('keeps a tab opened while the saved browser is still starting under the chat that opened it', { skip: chromePath ? false : 'Chrome is unavailable', timeout: 60_000 }, async (context) => {
+  // Given a saved browser that is still settling the tabs of its launch.
+  const web = await startLoginFixture();
+  context.after(() => close(web.server));
+  const saved = await createSavedBrowser(context, web);
+  const shared = createSharedBrowser({ chromePath, dataDir: saved.dataDir, allowedOrigins: [web.origin] });
+  context.after(() => shared.close());
+  const starting = shared.ensure();
+  await waitFor(() => shared.pid !== null, 15_000);
+
+  // When a chat opens a tab in that moment, then the tab still belongs to the chat once the start finishes, on disk too.
+  await shared.createTarget({ directory: '/repo', sessionId: 'ses_early' });
+  await starting;
+  assert.deepEqual(shared.owners().owners.map((owner) => [owner.sessionId, owner.tabs]), [['ses_early', 1]]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(saved.statePath, 'utf8')).tabs.map((entry) => entry.owner.sessionId), ['ses_early']);
+  await shared.close();
 });

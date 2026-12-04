@@ -457,3 +457,5 @@ export const createChromeProcess = ({ chromePath = null, startupTimeoutMs = 15_0
     },
   };
 };
+
+export { userAgentArgs };

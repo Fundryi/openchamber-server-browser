@@ -130,6 +130,7 @@ export const createDevTools = ({ cdp, endpoint, proxyAddress, scopeContextId, on
     contextStart ??= cdp.send('Target.createBrowserContext', {
       proxyServer: proxyAddress,
       proxyBypassList: `<-loopback>;127.0.0.1:${relayPort}`,
+      disposeOnDetach: true,
     }).then((context) => {
       if (typeof context.browserContextId !== 'string') throw new Error('Chrome returned no browser context id');
       contextId = context.browserContextId;
@@ -223,6 +224,7 @@ export const createDevTools = ({ cdp, endpoint, proxyAddress, scopeContextId, on
       await close();
       for (const client of relay?.clients ?? []) client.terminate();
       await new Promise((resolve) => (relay ? relay.close(() => resolve()) : resolve()));
+      if (contextId && cdp.isOpen) await cdp.send('Target.disposeBrowserContext', { browserContextId: contextId }).catch(() => {});
     },
   };
 };

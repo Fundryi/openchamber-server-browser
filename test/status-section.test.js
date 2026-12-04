@@ -190,3 +190,24 @@ test('closes the browser a Close button names, and refuses one that is gone', as
   assert.deepEqual(closed, [scopes[1].id]);
   await assert.rejects(section.act('close-0000000000000000'), /already closed/);
 });
+
+test('shows the one saved Chrome once, and each chat by its picker label with its tab count and a Close tabs button', () => {
+  // Given two chats in one saved Chrome with PID 10.
+  const state = {
+    controller: 'none',
+    browser: { pid: 10, tabs: 3, maxTabs: 20, profileBytes: 300 * MIB, error: null },
+    scopes: [scope('ses_a', { chromePid: 10, tabs: [{ id: 't1' }, { id: 't2' }] }), scope('ses_b', { chromePid: 10 })],
+  };
+
+  // When the section is drawn with that Chrome's memory, then one Chrome line carries the memory, PID, tabs, and profile size.
+  const view = statusView(state, { directory: '/repo', memory: new Map([[10, 500 * MIB]]), history: [500 * MIB] });
+  assertValid(view);
+  const [chrome, first, second] = view.rows;
+  assert.equal(chrome.value, '500 MB');
+  assert.equal(chrome.tooltip, 'PID 10 · 3 of 20 tabs, all chats · profile 300 MB');
+  assert.deepEqual([first.label, first.value, second.label, second.value], ['repo · ses_a', '2 tabs', 'repo · ses_b', '1 tab']);
+  assert.deepEqual([first.actions[0].label, first.actions[0].confirm], ['Close tabs', 'Close this chat\'s tabs?']);
+
+  // When there is no memory figure, as on Windows, then the Chrome line shows the tab count instead.
+  assert.equal(statusView(state, { directory: '/repo' }).rows[0].value, '3 tabs');
+});

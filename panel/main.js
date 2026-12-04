@@ -1978,6 +1978,15 @@ ${GUEST_SCROLLBAR_CSS}
 ${UI_SIZE_CSS}
 ${GUEST_UI_LOOK_CSS}`;
 
+  // src/scope-label.js
+  var scopeLabel = (scope) => {
+    if (typeof scope.label === "string" && scope.label) return scope.label;
+    const parts = String(scope.directory ?? "").split(/[\\/]/).filter(Boolean);
+    const directory = parts.at(-1) ?? "project";
+    const session = String(scope.sessionId ?? "unknown");
+    return `${directory} \xB7 ${session.length > 12 ? `${session.slice(0, 12)}\u2026` : session}`;
+  };
+
   // src/panel.js
   var host = connectHost();
   var root = document.querySelector("#root");
@@ -2375,12 +2384,6 @@ ${tab.url}`;
     if (!value || typeof value !== "object" || !Array.isArray(value.scopes)) throw new Error("Invalid browser state");
     if (!Number.isInteger(value.generation) || value.generation < 0) throw new Error("Invalid browser generation");
     return value;
-  };
-  var scopeLabel = (scope) => {
-    const parts = String(scope.directory ?? "").split(/[\\/]/).filter(Boolean);
-    const directory = parts.at(-1) ?? "project";
-    const session = String(scope.sessionId ?? "unknown");
-    return `${directory} \xB7 ${session.length > 12 ? `${session.slice(0, 12)}\u2026` : session}`;
   };
   var errorFromBody = (body) => {
     try {
