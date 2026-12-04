@@ -16,6 +16,7 @@ const STATES = new Set(['in_progress', 'done', 'failed', 'canceled']);
 const SAVED_PATH = /^downloads\/[^/\\]+$/;
 const INTERRUPTED = 'interrupted';
 const OVER_LIMIT = 'over the downloads size limit';
+export const FINAL_FLUSH_RESERVE_MS = 500;
 
 export const downloadOwnerKey = (owner) => JSON.stringify([owner?.directory ?? '', owner?.sessionId ?? '']);
 
@@ -92,6 +93,10 @@ export const createDownloads = ({
   let sweepTimer = null;
   let opened = false;
   let closed = false;
+  let stopped = false;
+  let sealed = false;
+  let finalizing = null;
+  const settling = new Set();
 
   const keyOf = (item) => downloadOwnerKey(item.owner);
 
@@ -105,7 +110,7 @@ export const createDownloads = ({
   const filePath = async (id) => path.join(await root(), id);
 
   const save = () => {
-    if (!indexPath || closed || !opened) return saving;
+    if (!indexPath || closed || sealed || !opened) return saving;
     const contents = JSON.stringify({ version: INDEX_VERSION, items: [...items.values()] });
     saving = saving.catch(() => {}).then(async () => {
       await fs.mkdir(fixedRoot, { recursive: true });
@@ -176,18 +181,34 @@ export const createDownloads = ({
   };
 
   const complete = async (item) => {
+    let size = null;
     try {
       const stat = await fs.lstat(await filePath(item.id));
       if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('not a file');
-      item.state = 'done';
-      item.receivedBytes = stat.size;
-      item.totalBytes = stat.size;
-    } catch {
-      item.state = 'failed';
-      item.error = 'Chrome reported the file finished, but it is not in the downloads folder';
+      size = stat.size;
+    } catch {}
+    if (item.state !== 'in_progress') return;
+    if (size === null) {
+      fail(item, 'Chrome reported the file finished, but it is not in the downloads folder');
+    } else {
+      item.receivedBytes = size;
+      item.totalBytes = size;
+      evictFinished(item);
+      if (usedBytes() > maxBytes) {
+        fail(item, OVER_LIMIT);
+        await removeFile(item.id);
+      } else {
+        item.state = 'done';
+        item.finishedAt = now();
+      }
     }
-    item.finishedAt = now();
     changed(item);
+  };
+
+  const track = (promise) => {
+    settling.add(promise);
+    void promise.finally(() => settling.delete(promise));
+    return promise;
   };
 
   const usedBytes = () => [...items.values()].reduce((sum, item) => {
@@ -196,7 +217,7 @@ export const createDownloads = ({
     return sum;
   }, 0);
 
-  const enforceLimit = (item) => {
+  const evictFinished = (item) => {
     if (usedBytes() <= maxBytes) return;
     const finished = [...items.values()]
       .filter((candidate) => candidate.state === 'done' && candidate !== item)
@@ -206,6 +227,10 @@ export const createDownloads = ({
       items.delete(candidate.id);
       void removeFile(candidate.id);
     }
+  };
+
+  const enforceLimit = (item) => {
+    evictFinished(item);
     if (usedBytes() <= maxBytes || item.state !== 'in_progress') return;
     const cancel = cancelers.get(item.id);
     fail(item, OVER_LIMIT);
@@ -274,7 +299,7 @@ export const createDownloads = ({
     },
     open,
     begin({ guid, url, suggestedFilename }, owner, cancel = null) {
-      if (closed || !opened || typeof guid !== 'string' || !GUID.test(guid) || items.has(guid)) return;
+      if (closed || stopped || !opened || typeof guid !== 'string' || !GUID.test(guid) || items.has(guid)) return;
       const item = {
         id: guid,
         owner: ownerOf(owner),
@@ -294,15 +319,16 @@ export const createDownloads = ({
     },
     progress({ guid, totalBytes, receivedBytes, state }) {
       const item = items.get(guid);
-      if (!item || item.state !== 'in_progress') return;
+      if (stopped || !item) return;
+      if (item.state !== 'in_progress') {
+        if (state === 'completed' && item.error === OVER_LIMIT) void removeFile(guid);
+        return;
+      }
       if (count(receivedBytes)) item.receivedBytes = receivedBytes;
       if (count(totalBytes) && totalBytes > 0) item.totalBytes = totalBytes;
       if (state === 'completed') {
         cancelers.delete(guid);
-        void complete(item).then(() => {
-          enforceLimit(item);
-          changed(item);
-        });
+        void track(complete(item).catch(() => {}));
         return;
       }
       if (state === 'canceled') {
@@ -435,10 +461,28 @@ export const createDownloads = ({
       await save().catch(() => {});
       await saving.catch(() => {});
     },
-    async close() {
+    finalize({ deadline = Infinity } = {}) {
+      finalizing ??= (async () => {
+        stopped = true;
+        clearInterval(sweepTimer);
+        sweepTimer = null;
+        const pending = Promise.allSettled([...settling]);
+        if (Number.isFinite(deadline)) {
+          let timer = null;
+          await Promise.race([pending, new Promise((resolve) => { timer = setTimeout(resolve, Math.max(0, deadline - FINAL_FLUSH_RESERVE_MS - Date.now())); })]);
+          clearTimeout(timer);
+        } else {
+          await pending;
+        }
+        if (opened) interruptRunning();
+        await this.flush();
+        sealed = true;
+      })();
+      return finalizing;
+    },
+    async close(options) {
       if (closed) return;
-      clearInterval(sweepTimer);
-      await this.flush();
+      await this.finalize(options);
       closed = true;
       if (ownRoot) await fs.rm(ownRoot, { recursive: true, force: true }).catch(() => {});
     },

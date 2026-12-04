@@ -13,6 +13,9 @@ test('lets DevTools use the page\'s domains but not the browser, other targets, 
   assert.equal(command(policy, 'Target.attachToTarget', { targetId: 'page-1', flatten: true }).ok, true);
   for (const [method, params] of [
     ['Browser.close', {}],
+    ['Browser.setPermission', { permission: { name: 'geolocation' }, setting: 'granted' }],
+    ['Browser.grantPermissions', { permissions: ['geolocation'] }],
+    ['Browser.resetPermissions', {}],
     ['Target.createTarget', { url: 'about:blank' }],
     ['Target.attachToTarget', { targetId: 'page-2', flatten: true }],
     ['Page.setDownloadBehavior', { behavior: 'allow', downloadPath: '/tmp' }],

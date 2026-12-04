@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { SURFACE_VIEWER_HEADER } from '@openchamber/sdk';
 import { InspectorError } from '../src/inspector.js';
 import { createService } from '../src/service.js';
 
@@ -65,6 +66,19 @@ const createRuntime = () => {
     async surfaceControl(controller) { calls.push(['control', controller]); },
     async surfaceResize(size) { calls.push(['resize', size]); return size; },
     async surfaceClipboard() { calls.push(['clipboard']); return 'copied'; },
+    permissions(origin) {
+      calls.push(['permissions', origin]);
+      if (origin === 'https://starting.test') throw Object.assign(new Error('The browser is starting or another instance owns it'), { code: 'NOT_READY' });
+      return { origin, items: [] };
+    },
+    async setPermission(origin, name, setting, viewer) {
+      calls.push(['set-permission', origin, name, setting, viewer]);
+      if (name === 'camera') throw new Error('Another viewer controls the browser');
+      if (setting === 'ask') throw Object.assign(new Error('The browser is starting or another instance owns it'), { code: 'NOT_READY' });
+      if (name === 'microphone') throw Object.assign(new Error('Chrome refused the change, so nothing was saved: refused'), { code: 'CHROME_REFUSED' });
+      if (name === 'clipboard') throw Object.assign(new Error('The change could not be saved (disk full), so Chrome was put back'), { code: 'SAVE_FAILED' });
+      return { origin, items: [] };
+    },
     async close() { calls.push(['close']); },
   };
 };
@@ -152,6 +166,45 @@ test('answers the page\'s dialog from the dock, an empty prompt answer included'
 
   assert.deepEqual(statuses, [200, 200, 400, 400]);
   assert.deepEqual(fixture.runtime.calls, [['dialog', true, '', 1], ['dialog', false, undefined, 1]]);
+});
+
+test('validates site permission routes and hands them the asking viewer', async (context) => {
+  const fixture = await startFixture();
+  context.after(() => fixture.service.close());
+  const get = (origin) => fetch(`${fixture.origin}/browser/permissions?origin=${encodeURIComponent(origin)}`, { headers: authorization });
+  const post = (body, viewer = 'viewer-1') => fetch(`${fixture.origin}/browser/permissions`, {
+    method: 'POST',
+    headers: { ...authorization, ...(viewer ? { [SURFACE_VIEWER_HEADER]: viewer } : {}) },
+    body: JSON.stringify(body),
+  });
+  const site = 'http://192.0.2.1:8080';
+
+  const statuses = [
+    (await get('https://Example.test:443/')).status,
+    (await get('file:///etc')).status,
+    (await get('https://example.test/path')).status,
+    (await post({ origin: site, name: 'geolocation', setting: 'block' })).status,
+    (await post({ origin: site, name: 'midi', setting: 'block' })).status,
+    (await post({ origin: site, name: 'notifications', setting: 'granted' })).status,
+    (await post({ origin: site, name: 'geolocation', setting: 'allow' }, null)).status,
+    (await post({ origin: site, name: 'camera', setting: 'allow' })).status,
+    (await post({ origin: site, name: 'microphone', setting: 'allow' })).status,
+    (await post({ origin: site, name: 'clipboard', setting: 'allow' })).status,
+    (await get('https://starting.test')).status,
+    (await post({ origin: site, name: 'notifications', setting: 'ask' })).status,
+    (await fetch(`${fixture.origin}/browser/permission-prompt`, { method: 'POST', headers: { ...authorization, [SURFACE_VIEWER_HEADER]: 'viewer-1' }, body: '{}' })).status,
+  ];
+
+  assert.deepEqual(statuses, [200, 400, 400, 200, 400, 400, 403, 409, 502, 500, 503, 503, 404]);
+  assert.deepEqual(fixture.runtime.calls, [
+    ['permissions', 'https://example.test'],
+    ['set-permission', site, 'geolocation', 'block', 'viewer-1'],
+    ['set-permission', site, 'camera', 'allow', 'viewer-1'],
+    ['set-permission', site, 'microphone', 'allow', 'viewer-1'],
+    ['set-permission', site, 'clipboard', 'allow', 'viewer-1'],
+    ['permissions', 'https://starting.test'],
+    ['set-permission', site, 'notifications', 'ask', 'viewer-1'],
+  ]);
 });
 
 test('takes upload chunks only in the shape the dock sends them', async (context) => {

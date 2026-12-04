@@ -226,3 +226,50 @@ test('downloads expire by age and total size, never while running, keep a checke
   await deferred.close();
   assert.equal(fs.existsSync(path.join(root, 'big-newer')), true);
 });
+
+test('a finished download that is still over the size limit after older files go is deleted and failed, never shown as done', async (context) => {
+  const dataDir = tempDir(context);
+  const owner = { directory: '/repo', sessionId: 'ses_1' };
+  const ownerKey = downloadOwnerKey(owner);
+  const downloads = createDownloads({ dataDir, maxBytes: 100 });
+  context.after(() => downloads.close());
+  const root = await downloads.root;
+  const seen = [];
+  downloads.subscribe((item) => { if (item) seen.push(`${item.id}:${item.state}`); });
+  downloads.begin({ guid: 'small', url: 'https://example.test/a.bin', suggestedFilename: 'a.bin' }, owner);
+  fs.writeFileSync(path.join(root, 'small'), Buffer.alloc(30));
+  downloads.progress({ guid: 'small', state: 'completed', receivedBytes: 30, totalBytes: 30 });
+  await settled(() => downloads.list(ownerKey)[0]?.state === 'done');
+  downloads.begin({ guid: 'huge', url: 'https://example.test/b.bin', suggestedFilename: 'b.bin' }, owner);
+  downloads.progress({ guid: 'huge', state: 'inProgress', receivedBytes: 40, totalBytes: 40 });
+  fs.writeFileSync(path.join(root, 'huge'), Buffer.alloc(150));
+  downloads.progress({ guid: 'huge', state: 'completed', receivedBytes: 40, totalBytes: 40 });
+  await settled(() => downloads.list(ownerKey).find((item) => item.id === 'huge')?.state === 'failed');
+  assert.deepEqual(downloads.list(ownerKey).map((item) => [item.id, item.state, item.error]), [['huge', 'failed', 'over the downloads size limit']]);
+  assert.equal(seen.includes('huge:done'), false);
+  assert.deepEqual(fs.readdirSync(root).filter((name) => name !== 'index.json'), []);
+});
+
+test('finalizing stops new events, settles a queued completion first, and saves every running transfer as interrupted', async (context) => {
+  const dataDir = tempDir(context);
+  const owner = { directory: '/repo', sessionId: 'ses_1' };
+  const ownerKey = downloadOwnerKey(owner);
+  const downloads = createDownloads({ dataDir, deferred: true });
+  downloads.open();
+  const root = await downloads.root;
+  downloads.begin({ guid: 'running', url: 'https://example.test/a.bin', suggestedFilename: 'a.bin' }, owner, async () => {});
+  downloads.begin({ guid: 'ending', url: 'https://example.test/b.bin', suggestedFilename: 'b.bin' }, owner, async () => {});
+  fs.writeFileSync(path.join(root, 'ending'), Buffer.alloc(5));
+  downloads.progress({ guid: 'ending', state: 'completed', receivedBytes: 5, totalBytes: 5 });
+  const finalizing = downloads.finalize({ deadline: Date.now() + 2_000 });
+  downloads.begin({ guid: 'late', url: 'https://example.test/c.bin', suggestedFilename: 'c.bin' }, owner);
+  downloads.progress({ guid: 'running', state: 'completed', receivedBytes: 1, totalBytes: 1 });
+  await finalizing;
+  const states = Object.fromEntries(downloads.list(ownerKey).map((item) => [item.id, `${item.state}:${item.error}`]));
+  assert.equal(states.running, 'failed:interrupted');
+  assert.equal(states.ending, 'done:null');
+  assert.equal(states.late, undefined);
+  const saved = JSON.parse(fs.readFileSync(path.join(root, 'index.json'), 'utf8')).items;
+  assert.deepEqual(Object.fromEntries(saved.map((item) => [item.id, `${item.state}:${item.error}`])), states);
+  await downloads.close();
+});

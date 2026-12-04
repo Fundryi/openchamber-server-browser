@@ -5,7 +5,7 @@ import { networkGrants, originGrants, parseConfig } from '../src/config.js';
 test('defaults to no private origin grants', () => {
   const config = parseConfig({});
 
-  assert.deepEqual(config, { chromePath: null, allowedOrigins: [], allowedNetworks: [], discoverDevServers: false, profile: 'persistent', maxTabs: 20, maxUploadBytes: 50 * 1024 * 1024, downloadsMaxAgeDays: 7, downloadsMaxBytes: 2 * 1024 ** 3 });
+  assert.deepEqual(config, { chromePath: null, allowedOrigins: [], allowedNetworks: [], discoverDevServers: false, profile: 'persistent', maxTabs: 20, maxUploadBytes: 50 * 1024 * 1024, downloadsMaxAgeDays: 7, downloadsMaxBytes: 2 * 1024 ** 3, permissions: {} });
   assert.deepEqual(originGrants(config.allowedOrigins), []);
   assert.equal(parseConfig({ maxUploadBytes: 1_000 }).maxUploadBytes, 1_000);
   assert.throws(() => parseConfig({ maxUploadBytes: 0 }), /maxUploadBytes/);
@@ -70,4 +70,10 @@ test('rejects network blocks that are public, too broad, or missing explicit por
 test('turns development-server discovery on only with an explicit boolean', () => {
   assert.equal(parseConfig({ discoverDevServers: true }).discoverDevServers, true);
   assert.throws(() => parseConfig({ discoverDevServers: 'yes' }), /discoverDevServers must be true or false/);
+});
+test('takes default site permissions per normalized origin and rejects unknown names or origins', () => {
+  assert.deepEqual(parseConfig({ permissions: { 'https://Intranet.test:443/': ['clipboard', 'notifications'] } }).permissions, { 'https://intranet.test': ['clipboard', 'notifications'] });
+  assert.throws(() => parseConfig({ permissions: { 'https://intranet.test': ['midi'] } }), /must list permissions/);
+  assert.throws(() => parseConfig({ permissions: { 'file:///srv': ['clipboard'] } }), /http\(s\) origin/);
+  assert.throws(() => parseConfig({ permissions: ['https://intranet.test'] }), /must be an object/);
 });

@@ -6,6 +6,7 @@ import { createBrowserRuntime } from './browser-runtime.js';
 import { loadConfig } from './config.js';
 import { createDevServerScanner } from './dev-servers.js';
 import { connectSharedDownloads, createDownloads } from './downloads.js';
+import { createPermissionStore } from './permissions.js';
 import { createService } from './service.js';
 import { createSessionMarks } from './session-marks.js';
 import { SHUTDOWN_DEADLINE_MS, createSharedBrowser } from './shared-browser.js';
@@ -31,8 +32,11 @@ const createSharedWithDownloads = (options) => {
   const shared = createSharedBrowser({
     ...options,
     downloadPath: options.dataDir ? path.join(options.dataDir, 'downloads') : null,
-    onLocked: () => downloads.open(),
-    beforeUnlock: () => downloads.flush(),
+    onLocked: () => {
+      options.permissionStore?.open();
+      downloads.open();
+    },
+    beforeUnlock: (finalization) => downloads.finalize(finalization),
   });
   connectSharedDownloads(shared, downloads);
   return { shared, downloads };
@@ -53,17 +57,22 @@ export const startService = async ({
   // Outside OpenChamber, as in tests, there is no host to call back.
   const marks = env[OPENCHAMBER_HOST_CALLBACK_URL_ENV] ? createSessionMarks({ host: createServiceHost({ env }) }) : null;
   const dataDir = env.OPENCHAMBER_SERVICE_DATA_DIR || null;
-  const { shared, downloads } = !runtime && config.profile === 'persistent'
-    ? createSharedWithDownloads({ ...config, devServers, dataDir: env.OPENCHAMBER_SERVICE_DATA_DIR })
+  const persistent = !runtime && config.profile === 'persistent';
+  const permissionStore = persistent && dataDir
+    ? createPermissionStore({ filePath: path.join(dataDir, 'permissions.json'), defaults: config.permissions, deferred: true })
+    : null;
+  const { shared, downloads } = persistent
+    ? createSharedWithDownloads({ ...config, devServers, dataDir: env.OPENCHAMBER_SERVICE_DATA_DIR, permissionStore })
     : { shared: null, downloads: null };
   if (dataDir && !runtime && !shared) await sweepUploads(dataDir);
   const uploads = runtime ? null : createUploads({ dataDir, maxBytes: config.maxUploadBytes });
   const browserRuntime = runtime ?? createBrowserManager({
     createRuntime: shared
-      ? (owner) => createBrowserRuntime({ ...config, devServers, uploads, shared, owner, downloads })
+      ? (owner) => createBrowserRuntime({ ...config, devServers, uploads, shared, owner, downloads, permissionStore })
       : (owner) => createBrowserRuntime({ ...config, devServers, uploads, owner }),
     ...(marks ? { onSessionsChanged: marks.sync } : {}),
     shared,
+    permissionStore,
   });
   const service = createService({
     runtime: browserRuntime,
@@ -77,8 +86,12 @@ export const startService = async ({
   service.close = async () => {
     const deadline = Date.now() + SHUTDOWN_DEADLINE_MS;
     uploads?.stop();
-    await Promise.all([closeService(), downloads?.close().catch(() => {})]);
-    await uploads?.close({ timeoutMs: deadline - Date.now() }).catch(() => {});
+    const [closing] = await Promise.allSettled([closeService({ deadline })]);
+    await Promise.allSettled([
+      downloads?.close({ deadline }),
+      uploads?.close({ timeoutMs: Math.max(0, deadline - Date.now()) }),
+    ]);
+    if (closing.status === 'rejected') throw closing.reason;
   };
   return service;
 };

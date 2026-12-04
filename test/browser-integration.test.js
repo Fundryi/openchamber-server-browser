@@ -18,6 +18,7 @@ import { connectSharedDownloads, createDownloads, downloadOwnerKey } from '../sr
 import { createService } from '../src/service.js';
 import { createSharedBrowser } from '../src/shared-browser.js';
 import { createStatusSection, treeBytes } from '../src/status-section.js';
+import { createPermissionStore } from '../src/permissions.js';
 import { createUploads } from '../src/uploads.js';
 
 const modifiers = Object.freeze({ alt: false, ctrl: false, meta: false, shift: false });
@@ -49,6 +50,7 @@ body { margin: 0; font-family: sans-serif; min-height: 2400px; }
 
 const DOWNLOAD_BYTES = Buffer.from('%PDF fixture bytes for the download test\n');
 const slowResponses = new Set();
+const heldStreams = new Map();
 
 const startWebFixture = async () => {
   const server = http.createServer((request, response) => {
@@ -232,9 +234,11 @@ const startWebFixture = async () => {
       response.end(html('<iframe id="frame" src="/downloads" width="400" height="200"></iframe>', 'Framed'));
       return;
     }
-    const stream = /^\/stream\/([a-z]+)\.bin\?size=(\d+)&known=([01])$/.exec(request.url);
+    const stream = /^\/stream\/([a-z]+)\.bin\?size=(\d+)&known=([01])(?:&hold=(\d+))?$/.exec(request.url);
     if (stream) {
       const total = Number(stream[2]);
+      let hold = stream[4] ? Number(stream[4]) : Infinity;
+      heldStreams.set(stream[1], () => { hold = Infinity; });
       response.writeHead(200, {
         'content-type': 'application/octet-stream',
         'content-disposition': `attachment; filename="${stream[1]}.bin"`,
@@ -242,7 +246,8 @@ const startWebFixture = async () => {
       });
       let sent = 0;
       const timer = setInterval(() => {
-        const size = Math.min(32_768, total - sent);
+        if (sent >= hold) return;
+        const size = Math.min(32_768, total - sent, hold - sent);
         sent += size;
         response.write(Buffer.alloc(size, 3));
         if (sent >= total) {
@@ -602,6 +607,10 @@ test('downloads a link into the runtime\'s own folder, notes it for the agent, a
   const stale = await call('POST', '/browser/downloads/save', { scopeId, id, generation: manager.state().generation + 1 });
   assert.equal(stale.status, 409);
   assert.equal((await call('POST', '/browser/downloads/remove', { scopeId: 'not-shown', id })).status, 409);
+  await manager.surfaceControl('user', 'viewer-b');
+  assert.equal((await call('POST', '/browser/downloads/save', { scopeId, id })).status, 409);
+  assert.equal((await call('POST', '/browser/downloads/remove', { scopeId, id })).status, 409);
+  await manager.surfaceControl('none');
   assert.equal(fs.existsSync(path.join(project, 'downloads')), false);
   const first = await call('POST', '/browser/downloads/save', { scopeId, id });
   const second = await call('POST', '/browser/downloads/save', { scopeId, id });
@@ -646,11 +655,14 @@ test('caps the downloads folder: drops the oldest finished files, then cancels t
   await runtime.perform('browser.click', { selector: '#surface' });
   await waitFor(() => byName('report.pdf')?.state === 'done', 10_000);
   const page = await runtime.ensurePage();
-  const start = (name, size, known) => page.cdp.sendSession(page.sessionId, 'Runtime.evaluate', {
-    expression: `(() => { const a = document.createElement('a'); a.href = '/stream/${name}.bin?size=${size}&known=${known}'; a.download = ''; document.body.append(a); a.click(); })()`,
+  const start = (name, size, known, hold = null) => page.cdp.sendSession(page.sessionId, 'Runtime.evaluate', {
+    expression: `(() => { const a = document.createElement('a'); a.href = '/stream/${name}.bin?size=${size}&known=${known}${hold === null ? '' : `&hold=${hold}`}'; a.download = ''; document.body.append(a); a.click(); })()`,
   });
-  await start('first', 300_000, 1);
+  await start('first', 300_000, 1, 250_000);
+  await waitFor(() => (byName('first.bin')?.receivedBytes ?? 0) >= 200_000, 20_000);
   await start('second', 300_000, 1);
+  await waitFor(() => ['first.bin', 'second.bin'].some((name) => byName(name)?.state === 'failed'), 20_000);
+  heldStreams.get('first')?.();
   await waitFor(() => ['first.bin', 'second.bin'].every((name) => byName(name) && byName(name).state !== 'in_progress'), 20_000);
   const pair = ['first.bin', 'second.bin'].map(byName);
   assert.deepEqual(pair.map((item) => item.state).sort(), ['done', 'failed']);
@@ -686,7 +698,7 @@ test('downloads in the saved browser belong to the chat whose tab or frame start
     downloads = createDownloads({ dataDir, deferred: true });
     shared = createSharedBrowser({
       chromePath, dataDir, allowedOrigins: [web.origin], downloadPath: path.join(dataDir, 'downloads'),
-      onLocked: () => downloads.open(), beforeUnlock: () => downloads.flush(),
+      onLocked: () => downloads.open(), beforeUnlock: (finalization) => downloads.finalize(finalization),
     });
     connectSharedDownloads(shared, downloads);
     manager = createBrowserManager({ shared, createRuntime: (owner) => createBrowserRuntime({ chromePath, shared, owner, downloads }) });
@@ -732,6 +744,16 @@ test('downloads in the saved browser belong to the chat whose tab or frame start
   await start();
   await manager.perform('browser.snapshot', {}, undefined, chatB);
   assert.deepEqual(listOf(chatB).map(({ name, state }) => [name, state]), [['slow.bin', 'failed'], ['report.pdf', 'done']]);
+
+  await manager.perform('browser.open', { url: `${web.origin}/downloads` }, undefined, chatA);
+  await manager.perform('browser.click', { selector: '#mark' }, undefined, chatA);
+  await waitFor(() => listOf(chatA).some((entry) => entry.name === 'slow.bin' && entry.state === 'in_progress'), 10_000);
+  await manager.close();
+  const saved = JSON.parse(fs.readFileSync(path.join(dataDir, 'downloads', 'index.json'), 'utf8')).items;
+  assert.deepEqual(saved.filter((entry) => entry.owner.sessionId === chatA.sessionId).map(({ state, error }) => [state, error]), [['failed', 'interrupted']]);
+  await downloads.close();
+  await start();
+  assert.deepEqual(listOf(chatA).map(({ name, state, error }) => [name, state, error]), [['slow.bin', 'failed', 'interrupted']]);
 });
 
 test('removes the temporary Chrome profile on shutdown', { skip: chromePath ? false : 'Chrome is unavailable' }, async () => {
@@ -1832,4 +1854,138 @@ test('keeps a tab opened while the saved browser is still starting under the cha
   assert.deepEqual(shared.owners().owners.map((owner) => [owner.sessionId, owner.tabs]), [['ses_early', 1]]);
   assert.deepEqual(JSON.parse(fs.readFileSync(saved.statePath, 'utf8')).tabs.map((entry) => entry.owner.sessionId), ['ses_early']);
   await shared.close();
+});
+
+test('keeps the viewer\'s site permissions across reloads, service and Chrome restarts, and injects nothing into pages', { skip: chromePath ? false : 'Chrome is unavailable', timeout: 180_000 }, async (context) => {
+  // Given a page that reads its notification permission and its location, and a saved browser whose config allows the clipboard there.
+  const server = http.createServer((request, response) => {
+    response.setHeader('content-type', 'text/html; charset=utf-8');
+    response.end(`<title>Permissions</title><script>
+window.results = { notifications: Notification.permission, location: null };
+navigator.geolocation.getCurrentPosition((position) => { results.location = 'at ' + position.coords.latitude; }, (error) => { results.location = 'error ' + error.code; });
+</script>`);
+  });
+  const origin = `http://127.0.0.1:${await listen(server)}`;
+  context.after(() => close(server));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openchamber-server-browser-'));
+  const profileDir = path.join(dataDir, 'chrome-profile');
+  let manager = null;
+  let shared = null;
+  const runtimes = new Map();
+  context.after(async () => {
+    await manager?.close();
+    await adoptChrome({ profileDir, proxyServer: null });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  });
+  const start = async () => {
+    const permissionStore = createPermissionStore({ filePath: path.join(dataDir, 'permissions.json'), defaults: { [origin]: ['clipboard'] }, deferred: true });
+    shared = createSharedBrowser({ chromePath, dataDir, allowedOrigins: [origin], permissionStore, onLocked: () => permissionStore.open() });
+    manager = createBrowserManager({
+      shared,
+      permissionStore,
+      createRuntime: (owner) => {
+        const runtime = createBrowserRuntime({ chromePath, shared, owner, permissionStore });
+        runtimes.set(owner?.sessionId ?? '', runtime);
+        return runtime;
+      },
+    });
+    assert.throws(() => manager.permissions(origin), (error) => error.code === 'NOT_READY');
+    await manager.start();
+  };
+  const chat = { directory: '/repo', sessionId: 'ses_permissions' };
+  const viewer = 'viewer-1';
+  const scope = () => manager.state().scopes.find((candidate) => candidate.sessionId === chat.sessionId);
+  const evaluate = async (expression) => {
+    const page = await runtimes.get(chat.sessionId).ensurePage();
+    return (await page.cdp.sendSession(page.sessionId, 'Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true })).result.value;
+  };
+  const reloadAndRead = async () => {
+    const page = await runtimes.get(chat.sessionId).ensurePage();
+    await page.cdp.sendSession(page.sessionId, 'Emulation.setGeolocationOverride', { latitude: 48.1, longitude: 11.5, accuracy: 10 });
+    await evaluate('window.results = null; 0');
+    await page.cdp.sendSession(page.sessionId, 'Page.reload');
+    let read = null;
+    await waitFor(async () => {
+      read = await evaluate('window.results && results.location !== null ? results.notifications + " " + results.location : null').catch(() => null);
+      return read !== null;
+    }, 10_000);
+    return read;
+  };
+  const settings = () => manager.permissions(origin).items.map(({ name, setting, applied }) => `${name}:${setting}:${applied}`).join(' ');
+  const clipboardState = () => evaluate("navigator.permissions.query({ name: 'clipboard-read' }).then((status) => status.state)");
+  await start();
+  await manager.perform('browser.open', { url: `${origin}/` }, undefined, chat);
+  assert.equal(scope().siteOrigin, origin);
+
+  // Then the page is exactly what a clean Chrome of the same build shows: nothing injected.
+  const fingerprint = `(() => {
+    const apis = [[Notification, 'requestPermission'], [Geolocation.prototype, 'getCurrentPosition'], [MediaDevices.prototype, 'getUserMedia'], [Clipboard.prototype, 'readText'], [Function.prototype, 'toString'], [Permissions.prototype, 'query']];
+    return JSON.stringify({
+      apis: apis.map(([owner, key]) => {
+        const descriptor = Object.getOwnPropertyDescriptor(owner, key);
+        return [key, descriptor.writable, descriptor.enumerable, descriptor.configurable, Function.prototype.toString.call(descriptor.value)];
+      }),
+      windowNames: Object.getOwnPropertyNames(window).length,
+      functionPrototypeNames: Object.getOwnPropertyNames(Function.prototype).length,
+      navigatorNames: Object.getOwnPropertyNames(Object.getPrototypeOf(navigator)).length,
+    });
+  })()`;
+  const clean = createChromeProcess({ chromePath });
+  context.after(() => clean.close());
+  const cleanCdp = await connectCdp((await clean.ensure()).endpoint);
+  const { targetId: cleanTarget } = await cleanCdp.send('Target.createTarget', { url: 'about:blank' });
+  const cleanSession = await cleanCdp.attach(cleanTarget);
+  await cleanCdp.sendSession(cleanSession, 'Page.enable');
+  await cleanCdp.sendSession(cleanSession, 'Page.navigate', { url: `${origin}/` });
+  await waitFor(async () => (await cleanCdp.sendSession(cleanSession, 'Runtime.evaluate', { expression: 'document.readyState', returnByValue: true })).result.value === 'complete');
+  const cleanPrint = (await cleanCdp.sendSession(cleanSession, 'Runtime.evaluate', { expression: fingerprint, returnByValue: true })).result.value;
+  cleanCdp.close();
+  await clean.close();
+  assert.equal(await evaluate(fingerprint), cleanPrint);
+
+  // When the viewer allows notifications and blocks location, then a reload sees both, and the config default allows the clipboard.
+  await assert.rejects(manager.setPermission(origin, 'notifications', 'allow', null), /viewer the host names/);
+  await manager.setPermission(origin, 'notifications', 'allow', viewer);
+  await manager.setPermission(origin, 'geolocation', 'block', viewer);
+  assert.equal(settings(), 'notifications:allow:true geolocation:block:true camera:ask:true microphone:ask:true clipboard:allow:true');
+  assert.equal(await reloadAndRead(), 'granted error 1');
+  assert.equal(await clipboardState(), 'granted');
+
+  // When another viewer holds control, then a change from this viewer is refused and nothing changes.
+  await manager.surfaceControl('user', 'viewer-2');
+  await assert.rejects(manager.setPermission(origin, 'camera', 'block', viewer), /Another viewer controls the browser/);
+  await manager.surfaceControl('none');
+  assert.equal(manager.permissions(origin).items.find(({ name }) => name === 'camera').setting, 'ask');
+
+  // When a second service finds the browser owned, then its permissions stay unread and unwritable.
+  const secondStore = createPermissionStore({ filePath: path.join(dataDir, 'permissions.json'), deferred: true });
+  const second = createSharedBrowser({ chromePath, dataDir, allowedOrigins: [origin], permissionStore: secondStore, onLocked: () => secondStore.open(), lockRetryMs: 300 });
+  await assert.rejects(second.ensure(), /another/i);
+  await second.close({ stopBrowser: false });
+  assert.throws(() => secondStore.view(origin), (error) => error.code === 'NOT_READY');
+  assert.throws(() => secondStore.set(origin, 'camera', 'block'), (error) => error.code === 'NOT_READY');
+
+  // When the viewer allows location, then the next reload gets the position.
+  await manager.setPermission(origin, 'geolocation', 'allow', viewer);
+  assert.equal(await reloadAndRead(), 'granted at 48.1');
+  await manager.setPermission(origin, 'geolocation', 'block', viewer);
+
+  // When the service restarts with Chrome left running, then the answers are replayed.
+  const pid = shared.pid;
+  await shared.close({ stopBrowser: false });
+  await manager.close();
+  await start();
+  assert.equal(shared.pid, pid);
+  await waitFor(() => scope()?.tabs.length === 1, 10_000);
+  assert.equal(await reloadAndRead(), 'granted error 1');
+  assert.equal(await clipboardState(), 'granted');
+
+  // When Chrome restarts too, then they still hold.
+  await manager.close();
+  await start();
+  assert.notEqual(shared.pid, pid);
+  await manager.perform('browser.open', { url: `${origin}/` }, undefined, chat);
+  assert.equal(await reloadAndRead(), 'granted error 1');
+  assert.equal(await clipboardState(), 'granted');
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dataDir, 'permissions.json'), 'utf8')).origins, { [origin]: { notifications: 'allow', geolocation: 'block' } });
 });

@@ -28,6 +28,7 @@ export const createBrowserManager = ({
   // Called with the chats that have a browser whenever one opens or closes.
   onSessionsChanged = () => {},
   shared = null,
+  permissionStore = null,
 }) => {
   if (typeof createRuntime !== 'function') throw new Error('createBrowserManager requires a runtime factory');
   if (!Number.isInteger(maxScopes) || maxScopes < 1) throw new Error('maxScopes must be a positive integer');
@@ -233,6 +234,22 @@ export const createBrowserManager = ({
     if (!entry?.runtime.downloads) throw new Error('That browser scope no longer exists');
     return entry;
   };
+
+  const permissionsOf = () => {
+    const store = selected()?.runtime.permissionStore ?? permissionStore;
+    if (!store) throw new Error('No browser scope is available yet');
+    return store;
+  };
+  const requirePermissionViewer = (viewer) => {
+    if (typeof viewer !== 'string' || viewer.length === 0) throw new Error('Site permissions change only from a viewer the host names');
+    requireNoOtherViewer(viewer);
+  };
+  const requireNoOtherViewer = (viewer) => {
+    if (controller === 'user' && controllingViewer !== null && viewer !== controllingViewer) {
+      throw new Error('Another viewer controls the browser');
+    }
+  };
+
   const dockCommand = (name, parameters, expectedGeneration, access) => enqueue(async () => {
     requireDockAccess(access);
     requireGeneration(expectedGeneration);
@@ -336,6 +353,7 @@ export const createBrowserManager = ({
           handbacks: shared ? shared.handbacks(entry.id) : entry.handbacks,
           dialog: entry.runtime.dialog ?? null,
           fileChooser: entry.runtime.fileChooser ?? null,
+          siteOrigin: entry.runtime.siteOrigin ?? null,
         })),
       };
     },
@@ -452,6 +470,7 @@ export const createBrowserManager = ({
       if (selectedScopeId !== id) throw new Error('The browser view changed before the dock command ran');
       const entry = downloadScope(id);
       if (operation === 'cancel') requireDockAccess(access);
+      else requireNoOtherViewer(access?.viewer ?? null);
       if (operation === 'save') return entry.runtime.downloads.save(downloadId);
       if (operation === 'remove') await entry.runtime.downloads.remove(downloadId);
       else await entry.runtime.downloads.cancel(downloadId);
@@ -485,6 +504,15 @@ export const createBrowserManager = ({
       if (operation === 'chunk') return entry.runtime.uploadChunk(parameters.uploadId, parameters.file, parameters.offset, parameters.bytes);
       if (operation === 'finish') return entry.runtime.uploadFinish(parameters.uploadId, stillBound);
       return entry.runtime.uploadCancel({ uploadId: parameters.uploadId });
+    },
+    permissions(origin) {
+      return permissionsOf().view(origin);
+    },
+    async setPermission(origin, name, setting, viewer) {
+      requirePermissionViewer(viewer);
+      const store = permissionsOf();
+      await store.set(origin, name, setting, () => requirePermissionViewer(viewer));
+      return store.view(origin);
     },
     setViewerTheme(theme) {
       viewerTheme = theme;
@@ -649,7 +677,7 @@ export const createBrowserManager = ({
         return runtime.dialog ? null : runtime.surfaceClipboard();
       });
     },
-    close() {
+    close({ deadline } = {}) {
       if (closed) return operationQueue;
       closed = true;
       if (sweepTimer) clearTimer(sweepTimer);
@@ -660,7 +688,7 @@ export const createBrowserManager = ({
       // what is still waiting on it, and the host kills the service a few
       // seconds after asking it to stop.
       const closing = Promise.allSettled(Array.from(scopes.values(), (entry) => entry.runtime.close()));
-      const sharedClosing = shared ? shared.close() : Promise.resolve();
+      const sharedClosing = shared ? shared.close(deadline ? { deadline } : {}) : Promise.resolve();
       const cleared = enqueue(async () => {
         await closing;
         scopes.clear();

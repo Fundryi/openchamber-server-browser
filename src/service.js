@@ -34,6 +34,7 @@ import {
 import { readMenuTheme } from './context-menu.js';
 import { checkHandbackWait, startHandbackWait } from './handback-wait.js';
 import { InspectorError } from './inspector.js';
+import { isPermissionName, isPermissionSetting, normalizeOrigin } from './permissions.js';
 import { createStatusSection } from './status-section.js';
 import { UPLOAD_CHUNK_BASE64_MAX, UPLOAD_MAX_FILES, UPLOAD_NAME_MAX } from './upload-limits.js';
 import { MAX_VIEWPORT_DIMENSION } from './viewports.js';
@@ -133,7 +134,7 @@ const readViewportRequest = (value) => {
 
 const dockErrorStatus = (error) => {
   const message = errorMessage(error);
-  if (/surface is idle|browser view changed|answer to its dialog/i.test(message)) return 409;
+  if (/surface is idle|browser view changed|answer to its dialog|another viewer/i.test(message)) return 409;
   if (/no browser scope|no longer exists|no longer open/i.test(message)) return 404;
   return 400;
 };
@@ -252,6 +253,36 @@ const handleDownloads = async (runtime, request, response, url, access) => {
   }
 };
 
+const handlePermissions = async (runtime, request, response, url) => {
+  const viewer = viewerOf(request);
+  try {
+    if (url.pathname === '/browser/permissions' && request.method === 'GET') {
+      const origin = normalizeOrigin(url.searchParams.get('origin'));
+      if (!origin) return text(response, 400, 'origin must be an http(s) origin\n');
+      return json(response, 200, runtime.permissions(origin));
+    }
+    if (request.method === 'POST') {
+      if (!viewer) return json(response, 403, { ok: false, error: 'Site permissions change only from a viewer the host names' });
+      const body = await readObjectBody(request);
+      const origin = normalizeOrigin(body?.origin);
+      if (!origin || !isPermissionName(body.name) || !isPermissionSetting(body.setting)) {
+        return text(response, 400, 'Send an http(s) origin, a permission name, and a setting of ask, allow, or block\n');
+      }
+      return json(response, 200, await runtime.setPermission(origin, body.name, body.setting, viewer));
+    }
+  } catch (error) {
+    const message = errorMessage(error);
+    const status = error?.code === 'NOT_READY' ? 503
+      : /another viewer/i.test(message) ? 409
+        : /viewer the host names/i.test(message) ? 403
+          : /no browser scope/i.test(message) ? 404
+            : error?.code === 'CHROME_REFUSED' ? 502
+              : 500;
+    return json(response, status, { ok: false, error: message });
+  }
+  return text(response, 404, 'Not found\n');
+};
+
 export const createService = ({ runtime, token, port = 0 }) => {
   if (!runtime?.perform || !runtime?.close) throw new Error('createService requires a browser runtime');
   if (typeof token !== 'string' || token.length === 0) throw new Error('createService requires a bearer token');
@@ -324,6 +355,10 @@ export const createService = ({ runtime, token, port = 0 }) => {
 
     if (request.method === 'GET' && url.pathname === '/browser/state') {
       return json(response, 200, runtime.state(access, { problems: url.searchParams.get('problems') === '1' }));
+    }
+
+    if (url.pathname === '/browser/permissions' && runtime.permissions) {
+      return handlePermissions(runtime, request, response, url);
     }
 
     if (request.method === 'POST' && url.pathname === '/browser/scope') {
@@ -614,13 +649,13 @@ export const createService = ({ runtime, token, port = 0 }) => {
       const value = server.address();
       return value && typeof value === 'object' ? { host: '127.0.0.1', port: value.port } : null;
     },
-    close() {
+    close(options) {
       if (closePromise) return closePromise;
       closePromise = (async () => {
         for (const controller of activeRequests) {
           controller.abort(new DOMException('Service stopped', 'AbortError'));
         }
-        const failure = await runtime.close().then(() => null, (error) => error);
+        const failure = await runtime.close(options).then(() => null, (error) => error);
         if (listening) {
           const closed = new Promise((resolve) => server.close(resolve));
           server.closeAllConnections?.();

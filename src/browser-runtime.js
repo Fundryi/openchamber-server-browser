@@ -8,6 +8,7 @@ import { createDevTools } from './devtools.js';
 import { createInspector } from './inspector.js';
 import { networkGrants, originGrants } from './config.js';
 import { createNativeSelectCompatibility } from './native-select-compatibility.js';
+import { applyPermission, applyStoredPermissions, createPermissionStore, pageOrigin } from './permissions.js';
 import { createPolicyProxy } from './policy-proxy.js';
 import { ownerKey } from './shared-browser.js';
 import { createSurface } from './surface.js';
@@ -58,10 +59,13 @@ export const createBrowserRuntime = ({
   downloads: sharedDownloads = null,
   downloadsMaxAgeDays,
   downloadsMaxBytes,
+  permissions: permissionDefaults = {},
+  permissionStore: sharedPermissionStore = null,
 } = {}) => {
   const uploads = sharedUploads ?? createUploads({ maxBytes: maxUploadBytes });
   const downloads = sharedDownloads ?? createDownloads({ maxAgeDays: downloadsMaxAgeDays, maxBytes: downloadsMaxBytes });
   const downloadKey = downloadOwnerKey(owner);
+  const permissionStore = sharedPermissionStore ?? createPermissionStore({ defaults: permissionDefaults });
   const uploadOwner = crypto.randomUUID();
   const chrome = shared ? null : createChromeProcess({ chromePath });
   const proxy = shared ? null : createPolicyProxy({
@@ -161,6 +165,10 @@ export const createBrowserRuntime = ({
       const chooser = activeTab()?.fileChooser;
       return chooser ? { id: chooser.id, multiple: chooser.multiple } : null;
     },
+    get siteOrigin() {
+      return activeTab() ? pageOrigin(activeTab().url) : null;
+    },
+    permissionStore,
     get tabs() {
       return Array.from(tabs.values(), (current) => ({
         id: current.targetId,
@@ -387,6 +395,12 @@ export const createBrowserRuntime = ({
       : null;
   };
 
+  const permissionCleanup = shared ? [] : [permissionStore.onApply(async (decision) => {
+    if (!cdp?.isOpen || !contextId) return false;
+    await applyPermission(cdp, decision, contextId);
+    return true;
+  })];
+
   const handleEvent = (event) => {
     if (!event.sessionId) {
       if (!shared && event.method?.startsWith('Browser.download')) {
@@ -535,6 +549,7 @@ export const createBrowserRuntime = ({
       });
       if (typeof context.browserContextId !== 'string') throw new Error('Chrome returned no browser context id');
       nextContextId = context.browserContextId;
+      await applyStoredPermissions(nextCdp, permissionStore, nextContextId);
       if (closed) throw new Error('Browser runtime is closed');
       cdp = nextCdp;
       contextId = nextContextId;
@@ -1011,6 +1026,7 @@ export const createBrowserRuntime = ({
     if (closed) return;
     let closeTabsError = null;
     closed = true;
+    for (const cleanup of permissionCleanup.splice(0)) cleanup();
     shutdownController.abort(new DOMException('Browser runtime stopped', 'AbortError'));
     if (shared) {
       for (const cleanup of sharedCleanup.splice(0)) cleanup();

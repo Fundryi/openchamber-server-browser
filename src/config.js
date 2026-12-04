@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parsePermissionDefaults } from './permissions.js';
 import { isPrivateAddress } from './policy-proxy.js';
 import { DEFAULT_MAX_UPLOAD_BYTES } from './upload-limits.js';
 
@@ -105,6 +106,7 @@ export const parseConfig = (value) => {
     profile: value.profile ?? 'persistent',
     maxTabs: value.maxTabs ?? DEFAULT_MAX_TABS,
     maxUploadBytes: value.maxUploadBytes ?? DEFAULT_MAX_UPLOAD_BYTES,
+    permissions: parsePermissionDefaults(value.permissions),
   });
 };
 

@@ -121,9 +121,10 @@ Each requirement lists what "done" means. Tests extend the existing suites (`tes
 ### R5. Site permissions
 
 - Headless Chrome denies every permission prompt itself and the DevTools Protocol reports no prompt (`components/permissions/permission_request_manager.cc` lines 221 to 237 in Chromium). Grants set through `Browser.setPermission` live in memory and are dropped when the connection that set them closes (`content/browser/devtools/protocol/browser_handler.cc` lines 94 to 112).
-- So the service keeps the decisions itself: a file in the data directory, per origin and permission, applied with `Browser.setPermission` on its browser-level connection at every connect. The dock has per-site Allow / Block controls for the shown page. A page script notices calls such as `Notification.requestPermission`, geolocation, `getUserMedia` and clipboard reads, holds the call, and shows "site wants X: Allow / Block" in the dock; the answer is stored and the call continues. This notice is best effort (frames, workers); the per-site controls always work.
+- So the service keeps the decisions itself: a file in the data directory, per origin and permission, applied with `Browser.setPermission` on its browser-level connection at every connect. A change is applied in Chrome first and stored only once Chrome accepted it. The site button in the address bar opens Ask / Allow / Block for Notifications, Location, Camera, Microphone and Clipboard of the shown site; the page is reloaded to use a change.
+- No page script notices permission calls. Wrapping a page's own functions (`Notification.requestPermission` and the like) was built and dropped on 2026-12-04: it stays visible to the bot checks of sign-in pages (from a same-origin frame, through `Function.prototype.toString`), and passing those like a normal Chrome is this browser's main job. A site that needs a permission is allowed once in its site controls.
 - A configuration list of default grants per origin is allowed (for example clipboard for one internal site).
-- Done when: a test page asking for geolocation and notifications gets the person's answer, and the answer holds after a restart.
+- Done when: a test page reading geolocation and notifications sees the person's Allow / Block from the site controls after a reload, and the answer holds after a service and a Chrome restart.
 
 ### R6. Optional mode with a visible window
 
@@ -132,8 +133,9 @@ Each requirement lists what "done" means. Tests extend the existing suites (`tes
 
 ### R7. Server operation
 
-- Chrome's sandbox: keep it on. If the container cannot run it, the service reports that clearly; a `"noSandbox": true` option exists only for that case, with the risk documented.
-- Chrome binary: Google Chrome or Chromium, found automatically or by `chromePath`.
+- Chrome's sandbox: keep it on. It starts in the target Linux container (unprivileged, user namespaces allowed; checked 2026-12-04), so no `noSandbox` option is built.
+- Chrome binary: Google Chrome stable from Google's package (`google-chrome-stable`, found automatically on `PATH`), so the system's package updates keep it current. Copies in a tool's own cache (for example Playwright's) are not used: that tool may delete them on its next update.
+- When the host runs OpenChamber as a systemd unit with `KillMode=control-group` (the default), stopping or restarting OpenChamber sends `SIGTERM` to every process of the unit, Chrome included. Chrome then exits together with the service; the next start relaunches it and brings the tabs back (R2).
 - Work Status shows the one browser: tab count, memory, profile size, downloads folder size.
 - Done when: installed on the server, the checks in section 8 pass.
 
@@ -173,6 +175,8 @@ Each phase: build, then an independent review, then real checks on the running e
 
 Read-only first: CPU architecture (Google Chrome ships for x86-64 Linux; Chromium otherwise), free RAM (expect roughly 1 GB more with a few tabs), whether Chrome's sandbox works in the container, OpenChamber version (needs 2.7.1 or newer for phone use and the hand-back wait), Node version.
 
+Done 2026-12-04 on the target: x86-64 Linux, no Chrome installed yet, the sandbox starts (`--headless=new --dump-dom about:blank` with the sandbox on), common fonts present (Liberation, Noto Color Emoji, CJK), OpenChamber run as a systemd unit with `KillMode=control-group`, extension data under `~/.config/openchamber/guest-data/`.
+
 Then, with the owner's go: install Chrome, install the extension from its Git URL, approve the service, select it as browser provider, turn the Browser switch on, log in once to the sites the agents need, then reboot-test R1.
 
 ## 9. Open questions
@@ -189,4 +193,4 @@ Still open:
 
 - R3: the Files view download works in source (binary, relay, phone share sheet); not yet tried live.
 - R4: does the file picker open in the desktop app and in the phone app?
-- R7: does Chrome's sandbox start in the server's container?
+- R2, answered 2026-12-04 under a systemd user unit with `KillMode=control-group` on Ubuntu 26.04 (WSL): the stop took 66 ms with no `SIGKILL`; the next start brought every chat's tabs and the login back, also a cookie set right before the stop; two quick restarts left one Chrome and no lock error.

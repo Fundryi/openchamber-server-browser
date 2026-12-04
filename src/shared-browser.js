@@ -5,6 +5,7 @@ import path from 'node:path';
 import { connectCdp } from './cdp-client.js';
 import { adoptChrome, closeChrome, isProcessAlive, launchPersistentChrome } from './persistent-chrome.js';
 import { networkGrants, originGrants } from './config.js';
+import { applyPermission, applyStoredPermissions } from './permissions.js';
 import { PROXY_IDENTITY_HEADER, PROXY_IDENTITY_PATH, createPolicyProxy } from './policy-proxy.js';
 import { sweepUploads } from './uploads.js';
 
@@ -18,6 +19,7 @@ const SHUTDOWN_DROP_MS = 3_000;
 const LOCK_RETRY_MS = 3_000;
 const CLOSE_CONFIRM_MS = 5_000;
 export const SHUTDOWN_DEADLINE_MS = 4_000;
+export const UNLOCK_RESERVE_MS = 1_000;
 const STATE_RACE_READ_MS = 2_000;
 const PROFILE_SIZE_TTL_MS = 5 * 60_000;
 const STARTUP_BLANKS = new Set(['chrome://newtab/', 'chrome://new-tab-page/']);
@@ -141,6 +143,7 @@ export const createSharedBrowser = ({
   downloadPath = null,
   onLocked = null,
   beforeUnlock = null,
+  permissionStore = null,
 } = {}) => {
   if (typeof dataDir !== 'string' || dataDir.length === 0) {
     throw new Error('The saved browser profile needs OPENCHAMBER_SERVICE_DATA_DIR. Run the service from OpenChamber, or set "profile": "temporary" in config.json.');
@@ -642,6 +645,7 @@ export const createSharedBrowser = ({
         await cdp.send('Target.setDiscoverTargets', { discover: true });
         await enableDownloads(cdp);
         await reconcile(cdp, defaultBrowserContextId, { sameBrowser: saved.browser === wsPath, launched: !adopted });
+        if (permissionStore) await applyStoredPermissions(cdp, permissionStore);
       } finally {
         release();
       }
@@ -688,6 +692,12 @@ export const createSharedBrowser = ({
     await closeChrome(current, timeoutMs);
     lost(current);
   };
+
+  const stopApplyingPermissions = permissionStore?.onApply(async (decision) => {
+    if (!browser?.cdp.isOpen) return false;
+    await applyPermission(browser.cdp, decision);
+    return true;
+  }) ?? (() => {});
 
   const ownerTabs = (predicate) => [...records.values()].filter((record) => record.owner && predicate(record.owner));
 
@@ -810,11 +820,12 @@ export const createSharedBrowser = ({
     stopBrowser() {
       return stopCurrent(15_000);
     },
-    async close({ stopBrowser = true } = {}) {
+    async close({ stopBrowser = true, deadline = Date.now() + SHUTDOWN_DEADLINE_MS } = {}) {
       if (closed) return;
       closed = true;
-      const deadline = Date.now() + SHUTDOWN_DEADLINE_MS;
-      const left = () => Math.max(0, deadline - Date.now());
+      stopApplyingPermissions();
+      const closeStarted = Date.now();
+      const left = () => Math.max(0, deadline - UNLOCK_RESERVE_MS - Date.now());
       clearTimeout(restartTimer);
       clearTimeout(reopenTimer);
       let failure = null;
@@ -828,7 +839,7 @@ export const createSharedBrowser = ({
           stopping = true;
           await flush().catch(() => {});
           if (!await closeChrome(current, left())) {
-            failure = new Error(`Chrome (PID ${current.pid}) did not confirm that it stopped within ${SHUTDOWN_DEADLINE_MS / 1000} s`);
+            failure = new Error(`Chrome (PID ${current.pid}) did not confirm that it stopped within ${Math.round((deadline - UNLOCK_RESERVE_MS - closeStarted) / 100) / 10} s`);
           }
         }
       }
@@ -837,7 +848,7 @@ export const createSharedBrowser = ({
       finished = true;
       browser?.cdp.close();
       browser = null;
-      if (locked()) await beforeUnlock?.().catch(() => {});
+      if (locked()) await Promise.resolve().then(() => beforeUnlock?.({ deadline })).catch(() => {});
       await proxy.close();
       if (failure) throw failure;
     },
