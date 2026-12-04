@@ -7,3 +7,9 @@ config.json
 .DS_Store
 
 .omo/
+CLAUDE.local.md
+STATE.md
+local/
+spike/
+research/vendor/
+docs/superpowers/plans/
