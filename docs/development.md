@@ -39,6 +39,9 @@ The bundles are committed, because Git installations use them as they are. Rebui
 | `src/devtools.js` | The DevTools relay and frontend target |
 | `src/devtools-policy.js` | What DevTools may send and receive |
 | `src/policy-proxy.js`, `src/config.js`, `src/dev-servers.js` | Egress policy, configuration, development-server discovery |
+| `src/config-watch.js` | Watching `config.json` and applying changes live |
+| `src/chrome-upgrade.js` | Noticing a Chrome upgrade on disk and when it has finished |
+| `src/status-file.js`, `src/service-log.js` | `status.json` and `service.log` in the data folder |
 | `src/panel.js` | The dock (`panel/index.html`) |
 | `src/inspector-page.js`, `src/inspector.js` | The Browser inspector page and its capture |
 | `src/status-section.js` | The Work Status section: its rows, Chrome's memory, and Close |
@@ -62,7 +65,7 @@ Each [release](https://github.com/Fundryi/openchamber-server-browser/releases) r
 **Runs so far** (each a manual run on one setup, not a guarantee):
 - Upstream, with temporary profiles: Linux and macOS web hosts, and the macOS desktop app.
 - This fork, Windows 11 host running elevated, as the OpenChamber desktop app can: the full suite, after which no test Chrome was left running, and an isolated OpenChamber web host with the saved profile (keepRunning install, adoption after the host killed the service, downloads with **Save to project**, uploads from the panel, permission choices kept across a host restart).
-- This fork, Linux under a systemd unit with `KillMode=control-group`, where stopping OpenChamber sends `SIGTERM` to Chrome too, since it runs in the unit's cgroup: a graceful stop without `SIGKILL`, tabs and login back after a restart, a cookie set in the last second kept. Run as a user unit in WSL, not yet on a server.
+- This fork, Linux under systemd units in WSL: the `KillMode` comparison below, and a Chrome reinstall under a running browser that the service detected and restarted with the tabs back. Not yet on a server.
 - Upstream: the OpenChamber Android app on a Pixel 9 Pro XL, and the mobile web UI with touch emulation.
 
 **Never run:**
@@ -76,6 +79,23 @@ For manual checks, use an isolated OpenChamber host with its own data directory,
 - Disabling the extension sets the browser provider back to the built-in browser.
 
 **Every request must answer within OpenChamber's timeout,** which is 20 seconds, and less for the picture's requests. On a timeout OpenChamber marks the service failed and starts a new one, which closes every browser. A page with an open dialog runs no script and takes no new size, so a request that waits on it must return or fail first.
+
+### Chrome shutdown under systemd
+
+Chrome runs in the cgroup of OpenChamber's unit. With systemd's default `KillMode=control-group`, a stop sends `SIGTERM` to every process in the unit at once, so Chrome can exit by itself before the service closes it with `Browser.close`. With `KillMode=mixed`, only OpenChamber gets `SIGTERM`; it stops its extension services (`SIGTERM`, up to 5 seconds, then `SIGKILL`; [OpenChamber `service.ts`](https://github.com/openchamber/openchamber/blob/ba5983ddcd71f3fd67da487b8e396ce298e3c55f/packages/web/server/lib/guests/service.ts#L299-L320)), and this service closes Chrome first.
+
+Both setups ran on Ubuntu 26.04 in WSL with Chrome 158, `KillSignal=SIGTERM`, `TimeoutStopSec=90` and `Restart=always`. Results of these runs, not guarantees:
+
+| Setup | Mode | Runs | Stop time | `SIGKILL` | Chrome's `exit_type` | Tabs back | Cookies kept |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Service as the unit's main process | `control-group` | 8 | 63 to 70 ms | No | `SessionEnded` | Yes, by Chrome's restore | The test cookie was lost every time |
+| Service as the unit's main process | `mixed` | 5 | 112 to 114 ms | No | `Normal` | Yes | Yes |
+| OpenChamber 2.8.3 canary as the unit's main process, Server Browser 0.12.0 installed | `control-group` | 3 | 45 to 67 ms | No | `SessionEnded` | Yes, by Chrome's restore | Cookies set 90 s before the stop kept; one set 3 s before lost every time |
+| Same | `mixed` | 3 | 163 to 177 ms | No | `Normal` | Yes | All, including the one set 3 s before |
+
+With `control-group` the service never reached `Browser.close`; with `mixed` it did every time. A separate hard kill left `Crashed`, and the service reopened the tabs by address; a cookie written earlier was kept.
+
+**Recommendation:** run OpenChamber's unit with `KillMode=mixed` (see the README's [Run it on a server](../README.md#run-it-on-a-server)). It costs about a tenth of a second per stop.
 
 ## Releases
 

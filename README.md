@@ -11,12 +11,15 @@ A real Chrome that runs on your OpenChamber server, shared by you and your agent
 This is a fork of [JosueGalRe/openchamber-server-browser](https://github.com/JosueGalRe/openchamber-server-browser) that makes the server's Chrome a lasting browser, meant for an always-on server without a display:
 
 - **One saved profile.** One Chrome for every chat, with logins, cookies, site data and saved passwords kept across restarts and reboots. Open tabs come back under the chat that opened them.
-- **Always running.** The service starts with OpenChamber and starts Chrome right away; no idle shutdown.
+- **Always running.** The service starts with OpenChamber and starts Chrome right away, or as soon as Chrome is installed; no idle shutdown. After a Chrome upgrade it restarts Chrome cleanly with its tabs.
 - **Downloads** saved on the server, listed in the panel, and copied into the project with **Save to project**.
 - **Uploads** from your device into a page's file field.
 - **Site permissions** (location, notifications, camera, microphone, clipboard) set per site from the panel and kept.
 - **Windows hosts** too, including an OpenChamber that runs elevated (checked on Windows 11; see [Development](docs/development.md)).
-- **Setup problems shown in OpenChamber.** With the saved profile, when Chrome cannot start, **Settings → Extensions → Server Browser** shows "Needs setup" with what to do (OpenChamber 2.7.0 and newer). With temporary profiles the error shows in the agent's action result, as before.
+- **Live configuration.** Edits to `config.json` apply within about 2 seconds, without restarting Chrome. A broken file is refused and the last good one stays in force.
+- **Status without a login.** `status.json` and `service.log` in the extension's data folder say whether Chrome runs, which config is in force, and why something failed.
+- **Clear "blocked" messages.** A private address the config does not allow fails with a message naming the entry to add, for the agent and in the panel.
+- **Setup problems shown in OpenChamber.** With the saved profile, when Chrome cannot start or `config.json` is broken, **Settings → Extensions → Server Browser** shows "Needs setup" with what to do (OpenChamber 2.7.0 and newer). With temporary profiles the error shows in the agent's action result, as before.
 - **Instructions for agents.** A short text, matched to the profile mode, tells agents how to use the browser and when to ask you.
 
 Set `"profile": "temporary"` to get upstream's behavior back: one disposable Chrome per chat, closed after five minutes unused.
@@ -88,31 +91,54 @@ Local and private addresses, such as `localhost:3000` or a machine on your priva
 }
 ```
 
-Or add `"discoverDevServers": true` to allow any development server running on the server. Restart the extension after editing the file. [Configuration](docs/configuration.md) covers the other options and what each one allows.
+Or add `"discoverDevServers": true` to allow any development server running on the server. Changes apply within about 2 seconds, without a restart; only switching `profile` needs one. [Configuration](docs/configuration.md) covers the other options and what each one allows.
 
 ## Run it on a server
 
-1. **Chrome.** Install Google Chrome stable from Google's package (on Debian or Ubuntu, `google-chrome-stable_current_amd64.deb` from https://www.google.com/chrome/), not a snap or a test build. Google ships Chrome for x86-64 Linux only; on other machines use Chromium and set `chromePath`.
+1. **Chrome.** Install Google Chrome stable from Google's package (on Debian or Ubuntu, `google-chrome-stable_current_amd64.deb` from https://www.google.com/chrome/), not a snap or a test build. Google ships Chrome for x86-64 Linux only; on other machines use Chromium and set `chromePath`. The package adds Google's apt source, so your regular `apt upgrade` keeps Chrome current; the extension notices the upgrade, waits until apt is done and no agent is working, and restarts Chrome with its tabs ([How it works](docs/how-it-works.md#chrome-upgrades)).
 2. **Fonts.** Install at least `fonts-liberation`, plus Noto fonts with color emoji and CJK for real sites; without them pages render with the wrong metrics.
-3. **Sandbox.** Leave Chrome's sandbox on. Containers need user namespaces allowed; if Chrome exits at startup, the extension's page in **Settings → Extensions** says so.
-4. **Install** the extension as above, approve its service, select **Server Browser** as the browser provider, and turn the Browser switch on.
-5. **Log in once** in the panel to the sites the agents need. The logins stay.
+3. **Sandbox.** Leave Chrome's sandbox on. Containers need user namespaces allowed. Check as the user OpenChamber runs as: `unshare --user --pid --fork true && echo ok` prints `ok` when they are. If Chrome exits at startup, the extension's page in **Settings → Extensions** says so.
+4. **Configure first (optional).** Create `config.json` in `<OpenChamber data folder>/guest-data/server-browser/` before installing, and the first start already has your allowlist ([Configuration](docs/configuration.md#configure-before-installing)).
+5. **Install** the extension as above, approve its service, select **Server Browser** as the browser provider, and turn the Browser switch on.
+6. **systemd.** If OpenChamber runs as a systemd unit, set `KillMode=mixed` for it (below).
+7. **Log in once** in the panel to the sites the agents need. The logins stay.
 
 How it runs there:
 
-- **It stays on.** The service runs while OpenChamber runs and starts Chrome with it, so nothing waits for a first request. Under systemd, Chrome belongs to OpenChamber's unit, so stopping or restarting OpenChamber stops Chrome too. In a test under a systemd user unit (WSL), it stopped cleanly and the next start brought its tabs back.
+- **It stays on.** The service runs while OpenChamber runs and starts Chrome with it, so nothing waits for a first request. Under systemd, Chrome belongs to OpenChamber's unit, so stopping or restarting OpenChamber stops Chrome too. Linger does not matter for a system unit with `User=`; it only matters for user units.
+- **Use `KillMode=mixed`.** With systemd's default `control-group`, a stop sends `SIGTERM` to Chrome at the same time as to OpenChamber, so Chrome exits before the extension can close it cleanly, and a login made in the last seconds before a restart can be lost. With `mixed`, only OpenChamber gets the signal, it stops the extension, and the extension closes Chrome first. In our WSL tests, `control-group` lost a cookie set 3 seconds before every stop while `mixed` kept it each time, at about a tenth of a second more per stop ([Development](docs/development.md#chrome-shutdown-under-systemd)). For a unit named `openchamber.service`, as root:
+
+  ```sh
+  mkdir -p /etc/systemd/system/openchamber.service.d
+  printf '[Service]\nKillMode=mixed\n' > /etc/systemd/system/openchamber.service.d/killmode.conf
+  systemctl daemon-reload
+  systemctl restart openchamber.service
+  ```
+
+  The drop-in file `killmode.conf` then holds:
+
+  ```ini
+  [Service]
+  KillMode=mixed
+  ```
+
+  `systemctl show -p KillMode openchamber.service` should print `KillMode=mixed`. The restart applies it; it is the last stop under the old mode. A user unit uses `~/.config/systemd/user/<unit>.d/` and `systemctl --user` instead.
 - **The profile** is `chrome-profile/` in the extension's data folder, `<OpenChamber data folder>/guest-data/<extension id>/`, next to `downloads/`, `permissions.json` and your `config.json`. **Uninstalling the extension deletes all of it**, logins included. Updates keep it.
-- **Memory.** Not measured yet for a server; Work Status shows Chrome's memory.
+- **Memory.** About 350 MiB (335 to 366 MiB PSS) with 0 to 1 tabs open and idle, measured on one x86-64 Ubuntu server with Chrome 158; more tabs take more. Work Status and `status.json` show Chrome's memory.
+- **Checking on it from a shell.** `status.json` and `service.log` sit in the data folder; see [How it works](docs/how-it-works.md#status-file-and-log).
 
 ## Troubleshooting
 
 | You see | What to do |
 | --- | --- |
-| A page saying the address is blocked | Allow it in `config.json` as above, then restart the extension. |
+| A page saying the address is blocked | Allow it in `config.json` as above. It applies within about 2 seconds. |
+| An error or a row under the address bar starting with `blocked:` | The site is a private or loopback address. Add the origin the message names to `allowedOrigins` in the `config.json` it names, then open the page again. |
+| You want to know whether Chrome runs, which config is in force, or why something failed | Read `status.json` and `service.log` in the extension's data folder ([How it works](docs/how-it-works.md#status-file-and-log)). No login needed. |
 | The agent says the user controls the browser | You took control by clicking in the page. Click **Hand back to agent**. |
 | The agent's `browser.tabs.open` or another `browser.*` tool fails with `browser.disconnected` | Those are OpenCode's own browser tools. Ask the agent to use `openchamber_web`. |
 | The panel asks you to open the chat's browser, and the toolbar is greyed out | This chat has no browser yet. Click **Open for this chat** or ask the agent to open a page. |
-| **Settings → Extensions → Server Browser** shows "Needs setup" about Chrome (saved profile) | Install Google Chrome, or add `"chromePath": "/path/to/chrome"` to the `config.json` the message names, then restart the extension. |
+| **Settings → Extensions → Server Browser** shows "Needs setup" about Chrome (saved profile) | Install Google Chrome, or add `"chromePath": "/path/to/chrome"` to the `config.json` the message names. The service tries again every 10 seconds and starts Chrome by itself; no restart needed. |
+| **Settings → Extensions → Server Browser** shows "Needs setup" with "Fix ..." | `config.json` is broken. The service keeps the last good config (or the defaults at startup) until you fix the file; the message and `service.log` say what is wrong. |
 | A dropdown (`<select>`) does not open | Chrome draws those menus outside the page. Turn on the last toolbar button, "Show native select menus". |
 | Copy shows a notification instead of copying | Click its **Copy** button. Your browser did not let OpenChamber write the clipboard directly. |
 

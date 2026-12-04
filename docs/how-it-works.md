@@ -10,7 +10,7 @@ OpenChamber owns the control handoff. Your first click, key, wheel, or paste in 
 
 **Waiting for you.** From OpenChamber 2.7.1, an agent that needs you for a step only you can do, like a sign-in or a captcha, can start the `server-browser/handback` wait with the `openchamber` tool's `wait.start`, ask you, and end its turn. OpenChamber wakes the chat with one message once you hand its browser back, or once that browser closes or the service restarts. Agents find the wait through `wait.list`.
 
-**Instructions for agents.** At start the service gives OpenChamber a short text that agents read in every session (`setInstructions`, `src/agent-instructions.js`). It depends on the profile mode: with the saved profile, one browser shared by all chats that keeps logins, so agents must not log out or clear site data; with temporary profiles, a private browser per chat that keeps nothing. In both, agents ask the person to take over for sign-ins, captchas and uploads and wait for the hand-back (with the `server-browser/handback` wait when their tools offer it, otherwise by asking the person to say when done), and point the person to the site button in the address bar for site permissions. The call is best effort: OpenChamber 2.7.0 and newer accept it, and a refusal is ignored.
+**Instructions for agents.** At start the service gives OpenChamber a short text that agents read in every session (`setInstructions`, `src/agent-instructions.js`). It depends on the profile mode: with the saved profile, one browser shared by all chats that keeps logins, so agents must not log out or clear site data; with temporary profiles, a private browser per chat that keeps nothing. In both, agents ask the person to take over for sign-ins, captchas and uploads and wait for the hand-back (with the `server-browser/handback` wait when their tools offer it, otherwise by asking the person to say when done), and point the person to the site button in the address bar for site permissions. With the saved profile, the text also says that tabs the agent opens use the shared logins, whatever the browser tool's own description says about a separate profile. In both modes it says that private addresses are blocked unless `config.json` allows them, and that a failed open starting with `blocked:` names the entry to ask the person to add. The call is best effort: OpenChamber 2.7.0 and newer accept it, and a refusal is ignored.
 
 OpenCode 2 also gives agents its own `browser.*` tools, such as `browser.tabs.open`, for its desktop app. Those calls never reach this extension and fail with `browser.disconnected` on a web host.
 
@@ -47,11 +47,71 @@ With `"profile": "persistent"`, the default, every chat works in one Chrome with
 - **Ownership after a restart.** When the service reconnects to the same Chrome, tabs go back to their chats by target id. After a fresh launch they are matched by address in saved order; two tabs on the same address can swap chats. A saved tab that matches nothing waits 10 seconds for Chrome to restore it (`RESTORE_WINDOW_MS`), then the service reopens it by address; when Chrome shows only blank tabs or none, it reopens them at once.
 - **Adoption.** When the service process dies without stopping Chrome, the next start takes over the running Chrome only after verifying that it is alive and runs this profile with this service's proxy port. Anything else is left alone.
 - **One service per profile.** The proxy's fixed loopback port, saved in the data folder, is also a lock. A second service that finds a verified live instance of this service on it leaves Chrome alone and fails with "Another instance of the server browser service is running with this browser profile". When some other program holds the port and does not answer, the service fails with a separate error naming the port, and also leaves Chrome, the profile and its state alone.
-- **Graceful stop.** On `SIGTERM` the service has 4 seconds (`SHUTDOWN_DEADLINE_MS`) of OpenChamber's 5. It closes Chrome with `Browser.close`, waits for it to exit, and only then releases the proxy. If it cannot confirm that Chrome exited, it still stops and reports the failure. The next start opens Chrome again with its tabs.
+- **Graceful stop.** On `SIGTERM` the service has 4 seconds (`SHUTDOWN_DEADLINE_MS`) of OpenChamber's 5. It closes Chrome with `Browser.close`, waits for it to exit, and only then releases the proxy. If it cannot confirm that Chrome exited, it still stops and reports the failure. The next start opens Chrome again with its tabs. Under systemd, the unit's `KillMode` decides whether Chrome gets that clean close; see [Development](development.md#chrome-shutdown-under-systemd).
 - **Without the service.** Chrome reaches the network only through the service's proxy, so while no service runs, new requests cannot get out. Pages already loaded, cached content and local pages can still show. The proxy is not a full egress guarantee; the host or container firewall stays the boundary.
 - **Tab limit.** `maxTabs` replaces the four-browser limit and idle expiry. See [Configuration](configuration.md).
 - **Archived and deleted chats** close only that chat's tabs.
-- **Setup problems.** When this Chrome cannot start, the extension's page in **Settings → Extensions** shows "Needs setup" with what to do, until Chrome starts (`src/setup-notice.js`). OpenChamber 2.7.0 and newer show it; the call is best effort.
+- **Setup problems.** When this Chrome cannot start, the extension's page in **Settings → Extensions** shows "Needs setup" with what to do, until the problem is gone (`src/setup-notice.js`). It covers a Chrome that cannot start and a broken `config.json`; a problem with the file shows first (`syncNotice` in `src/main.js`). OpenChamber 2.7.0 and newer show it; the call is best effort.
+
+### Starting Chrome in the background
+
+The service does not wait for a request to start Chrome. When a start fails, it tries again by itself while it holds the profile lock, and stops trying when the service stops (`scheduleRetry` in `src/shared-browser.js`):
+
+- **Chrome missing.** Every 10 seconds (`RETRY_MISSING_MS`), so a Chrome installed later starts within about 10 seconds, without a request or a restart. In a Windows test, Chrome ran 7.3 to 8.4 seconds after its file appeared.
+- **Chrome there but failing.** After 10 seconds, then doubling each time up to 5 minutes (`RETRY_FIRST_MS`, `RETRY_MAX_MS`).
+
+Once Chrome runs, "Needs setup" clears.
+
+### Chrome upgrades
+
+A package manager can replace Chrome's files under the running Chrome, after which Chrome often fails to start new page processes. The service notices this and restarts Chrome itself (`src/chrome-upgrade.js`):
+
+1. **Detect.** Every 60 seconds it checks the running Chrome. On Linux, the process's `/proc/<pid>/exe` link ends in `(deleted)` once its file was replaced. On other systems, when the file on disk changed, it compares the version on disk with the running one (the Windows version resource, `--version` on macOS). `service.log` gets a line saying Chrome changed on disk and restarts once the update has finished.
+2. **Wait for the update to finish.** Every 5 seconds it checks that the file has not changed for 30 seconds and, on Linux, that no `dpkg`, `apt`, `apt-get` or running `unattended-upgrade` process is left. The idle `unattended-upgrade-shutdown` waiter does not count. It waits at most 10 minutes.
+3. **Wait for a quiet moment.** It then waits until no agent action runs and nobody holds control, at most another 10 minutes (`RESTART_IDLE_WAIT_MS` in `src/shared-browser.js`).
+4. **Restart.** It closes Chrome with `Browser.close`, starts it again with `--restore-last-session`, and the tabs go back to their chats as after any restart.
+
+`status.json` shows it under `upgrade` (`detectedAt`, `restartedAt`, `from`, `to`) and the Chrome state as `restarting`. In a Linux test (WSL), a reinstall of Chrome under a running browser was detected at the next 60-second check and Chrome was back 30 seconds later, about 86 seconds in all, with the tabs back in their chats.
+
+A changed `chromePath` uses the same controlled restart, without the waits for the update.
+
+### Status file and log
+
+With the saved profile, the service writes two files into its data folder once it holds the profile lock, so a person or a shell agent can check on it without OpenChamber's login.
+
+**`status.json`** (`src/status-file.js`) is written about 1 second after something changes, at least every 60 seconds, and once when the service stops. It is replaced atomically, so a reader never sees half a file.
+
+| Field | Contents |
+| --- | --- |
+| `version`, `updatedAt` | Extension version, time of this write |
+| `service` | `pid`, `startedAt` |
+| `chrome` | `pid`, `version`, `binary`, `startedAt`, `state` (`stopped`, `starting`, `running`, `missing`, `failed`, `restarting`), `previousExitType` |
+| `lastLaunchError` | `at`, `message` of the last failed start; kept after a later success as history |
+| `config` | `path`, `loadedAt`, `valid`, `error`, `restartNeeded` (`["profile"]` while a profile change waits for a restart), `allowedOrigins`, `allowedNetworks`, `discoverDevServers`, `maxTabs` |
+| `recentDenials` | The proxy's last 20 refused requests, newest first: `at`, `scheme`, `host`, `port`, `origin`, `reason`, `grantable` |
+| `tabs` | `total`, `maxTabs`, `byChat` (`directory`, `sessionId`, `tabs`), `unassigned` |
+| `memory` | `pssBytes`: Chrome's memory, read as for [Work Status](#work-status), on Linux and macOS; `null` elsewhere |
+| `upgrade` | The last Chrome upgrade restart, or `null` |
+
+`chrome.previousExitType` is Chrome's own record of how it last stopped (`profile.exit_type` in the profile's `Default/Preferences`), read before each launch; it is not read when the service takes over a running Chrome. `Normal` follows a clean stop, `SessionEnded` a Chrome that got `SIGTERM` directly, and `Crashed` a hard kill.
+
+**`service.log`** (`src/service-log.js`) gets one timestamped line per event: service start and stop, Chrome launched, taken over, exited or restarted with the reason, `chrome: previous exit <type>`, each new launch error once per distinct message, "Needs setup" shown or cleared, a Chrome upgrade, config loaded, reloaded or refused, `chromePath` and `maxTabs` changes, and refused addresses at most once a minute per origin. At 1 MiB it moves to `service.log.1`, replacing the older one. Lines from before the lock wait in memory and are dropped if this service never gets the lock, so a second copy of the service does not write into the first one's log.
+
+Temporary profiles write neither file.
+
+### Blocked sites
+
+The policy proxy keeps the last 20 refused requests (`recentDenials` in `src/policy-proxy.js`). When a navigation fails with a tunnel, proxy or connection error (`ERR_TUNNEL_`, `ERR_PROXY_`, `ERR_CONNECTION_`), the service looks for a refusal of the same host and port between the start of that navigation and its failure (`blockedFor` in `src/browser-runtime.js`). Every such refusal must be one a config entry could allow, and a change to the allowlist drops older refusals. If it finds one, the error becomes:
+
+```text
+blocked: <origin> is a <private address|loopback address>. Add "<origin>" to allowedOrigins in <config path>.
+```
+
+The agent gets this as the action's error; OpenChamber's answer stays `{ ok: false, error }`, so the `blocked:` prefix is the signal. If the failed `browser.open` created the tab, the tab is closed and the error says so (`src/browser-actions.js`). In the panel, an address typed in the address bar shows the same text in a row under it until the tab's next successful navigation; a link clicked or a reload inside the page gets Chrome's own error page. Addresses that stay blocked whatever the config says, such as link-local or cloud metadata, get Chrome's error as before.
+
+### Configuration changes
+
+The service watches `config.json` and applies most changes live, as listed in [Configuration](configuration.md#changing-the-file). The allowlist is swapped inside the running proxy, so Chrome keeps running and its PID stays the same.
 
 ## Temporary profiles
 
@@ -120,6 +180,7 @@ From OpenChamber 2.7.1 the phone shows the panel, with the picture, as a workspa
   - **Fit panel** follows the panel.
   - A preset (mobile, tablet, desktop), a custom size, rotation, or mobile emulation fixes the size until someone picks another, and OpenChamber letterboxes it.
   - The picker says when the agent chose the current size.
+  - **Without a viewer.** **Fit panel** uses the panel's size only while someone watches: a viewer counts as attached while it waits for a frame or asked for one in the last 15 seconds (`VIEWER_GONE_MS` in `src/browser-manager.js`). Otherwise a chat's new browser starts at desktop size, 1440×900, and an agent action drops a leftover panel size back to desktop, so an agent never gets a phone layout from a narrow panel nobody looks at. When a viewer asks for frames again, its panel size applies again. A size picked by hand or by the agent stays as it is.
   - Drawing at the display's ratio needs a Chrome that can emulate its headless screen (`Emulation.updateScreen`); an older one stays at 1x. Pages then see your `devicePixelRatio`, while their `screen` size and layout stay the same.
 - **Keyboard and pointer.**
   - Text entry works with Enter, editing and navigation keys, select-all, and AltGr/Option characters.

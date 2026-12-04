@@ -7,8 +7,9 @@ Configuration lives in one `config.json`. Copy `config.example.json` to start. T
 
 When neither exists, the service names the data-folder path wherever it mentions the file: the blocked-address page and, with the saved profile, the "Needs setup" message on the extension's page give the path to create. That message holds at most 200 characters (`SERVICE_STATUS_MESSAGE_MAX` in the OpenChamber SDK), so a longer one names "the extension's config.json" instead of the path.
 
-- **Restart after editing.** The file is read once at start; changes apply when the extension restarts. Nothing watches it.
-- **Mistakes stop the service.** A file that is not valid JSON or has an invalid value stops it with the reason. The service also reports it as "Needs setup" on the extension's page, best effort, from OpenChamber 2.7.0 (not yet tried in a running OpenChamber).
+- **Changes apply live.** The service watches the file; most keys take effect within about 2 seconds without a restart. See [Changing the file](#changing-the-file).
+- **Mistakes do not stop the service.** A broken file is refused and the last good configuration stays in force. See [A broken file](#a-broken-file).
+- **Before installing.** You can create `<OpenChamber data folder>/guest-data/server-browser/config.json` before you install the extension. The install keeps it, and the first start already uses it. See [Configure before installing](#configure-before-installing).
 - **Folder installs.** For a folder installation, clone this repository, configure it, and install its absolute path through OpenChamber's extension settings.
 
 | Key | Default | What it does |
@@ -21,6 +22,46 @@ When neither exists, the service names the data-folder path wherever it mentions
 | `permissions` | none | Site permissions allowed by default, per origin |
 | `allowedOrigins`, `allowedNetworks`, `discoverDevServers` | none, none, `false` | Private and loopback addresses pages may reach |
 | `chromePath` | found automatically | Which Chrome or Chromium to run |
+
+## Changing the file
+
+The service checks both possible files once a second and reloads 300 ms after a change (`POLL_MS`, `DEBOUNCE_MS` in `src/config-watch.js`), so an edit takes effect within about 2 seconds. Editors and tools that save by writing a new file and renaming it over the old one are picked up too. A `config.json` that appears in the data folder later takes over from the installed folder's file.
+
+| Key | When a change applies |
+| --- | --- |
+| `allowedOrigins`, `allowedNetworks`, `discoverDevServers` | At once, for every chat, Chrome keeps running |
+| `maxUploadBytes` | At once, for every chat |
+| `downloadsMaxAgeDays`, `downloadsMaxBytes`, `permissions` | At once with the saved profile. With temporary profiles, a chat browser already open keeps the old values and new ones get the new values |
+| `maxTabs` | At once (saved profile only) |
+| `chromePath` | Saved profile: the service restarts Chrome in a controlled way, as after a Chrome upgrade, and the tabs come back. Temporary profiles: chat browsers started after the change |
+| `profile` | Only after the extension restarts. Until then, **Settings → Extensions → Server Browser** shows "Restart the extension to switch the profile mode set in `<path>`." |
+
+`src/main.js` (`watcher.subscribe`) applies the changes; `src/shared-browser.js` (`setChromePath`, `setMaxTabs`) handles the two saved-profile keys. `service.log` gets a line `config: reloaded <path> (...)` for every applied change.
+
+## A broken file
+
+A file that is not valid JSON or has an invalid value is refused (`src/config-watch.js`, `load`):
+
+- **While running.** The last good configuration stays in force. `service.log` gets `config: refused <path>: <reason>; keeping the last good config` once per distinct reason, and the extension's page shows "Needs setup" with "Fix `<path>`: ..." (OpenChamber 2.7.0 and newer, best effort). Fixing the file clears it.
+- **At startup.** With no last good configuration, the service runs on the built-in defaults, which allow no private address, and shows the same "Needs setup" message.
+- **Order.** When both the file and Chrome have a problem, the page shows the file's problem first (`src/main.js`, `syncNotice`).
+
+`status.json` in the data folder also shows it: `config.valid`, `config.error`, and the path in use ([How it works](how-it-works.md#status-file-and-log)).
+
+## Configure before installing
+
+A `config.json` created before the extension is installed is kept and used on the first start, so the first start already has your allowlist. The folder is `<OpenChamber data folder>/guest-data/server-browser/`: OpenChamber names it after the panel id in `package.json` (`openchamber.contributes.panel.id`), not after the package name, and only creates it when it is missing. Checked in OpenChamber's source and with a ZIP install on an isolated Windows host running OpenChamber 2.8.3 canary and Server Browser 0.12.0; a Git install was checked in source only.
+
+```sh
+mkdir -p ~/.config/openchamber/guest-data/server-browser
+cat > ~/.config/openchamber/guest-data/server-browser/config.json <<'EOF'
+{
+  "allowedOrigins": ["http://127.0.0.1:3000"]
+}
+EOF
+```
+
+The path above is OpenChamber's default data folder on Linux when `OPENCHAMBER_DATA_DIR` is not set; use yours if it differs.
 
 ## Saved profile and tab limit
 
@@ -99,7 +140,17 @@ A blocked plain-HTTP address opens a page that:
 - gives the path of `config.json` and the entry to add;
 - for a loopback address, says whether discovery is off or found no eligible server.
 
-HTTPS navigations to a blocked address end in Chrome's own `ERR_TUNNEL_CONNECTION_FAILED`.
+HTTPS goes through a tunnel, where the proxy cannot show a page, so Chrome shows its own error. The agent and the panel still get a plain message instead (`blockedMessage` in `src/policy-proxy.js`):
+
+```text
+blocked: https://app.internal.example is a private address. Add "https://app.internal.example" to allowedOrigins in <path of config.json>.
+```
+
+- **For the agent.** A `browser.open` or navigation that fails this way returns that text as its error, starting with `blocked:`. A tab the failed `browser.open` created is closed, and the error ends with "The tab this open created was closed."
+- **In the panel.** For an address typed in the address bar, the same text shows as a row under it and clears on the next successful navigation of that tab. A link clicked or a reload inside the page shows Chrome's own error page.
+- **The reason** reads `private address` or `loopback address`.
+
+To allow the site, add the origin from the message to `allowedOrigins` and save. It applies within about 2 seconds; open the page again.
 
 ## Downloads
 

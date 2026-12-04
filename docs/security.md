@@ -8,7 +8,7 @@ The service uses OpenChamber's authenticated loopback protocol.
 
 - **It runs as the host user.** The host's service approval and declared executable names describe intent; they are not an operating-system sandbox.
 - **Egress policy.** Every scope's browser traffic goes through the service's egress policy (see [Configuration](configuration.md)).
-- **Local-origin grants** belong to the installation, not to a project or chat. They apply until configuration changes and the service restarts.
+- **Local-origin grants** belong to the installation, not to a project or chat. They apply until `config.json` changes; the service applies a change within about 2 seconds, and a broken file leaves the last good grants in force.
 
 ## The shared profile
 
