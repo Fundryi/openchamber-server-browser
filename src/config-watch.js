@@ -8,8 +8,9 @@ const DEBOUNCE_MS = 300;
 
 const errorText = (error) => (error instanceof Error ? error.message : String(error));
 
-export const createLivePolicy = ({ createScanner = createDevServerScanner } = {}) => {
-  const policy = { grants: [], configPath: null, devServerGrants: null };
+export const createLivePolicy = ({ createScanner = createDevServerScanner, now = Date.now } = {}) => {
+  const policy = { grants: [], configPath: null, devServerGrants: null, grantsChangedAt: null };
+  let allowlist = null;
   let scanner = null;
   return {
     policy,
@@ -17,6 +18,9 @@ export const createLivePolicy = ({ createScanner = createDevServerScanner } = {}
       if (config.discoverDevServers && !scanner) scanner = createScanner();
       if (!config.discoverDevServers) scanner = null;
       const current = scanner;
+      const nextAllowlist = JSON.stringify([config.allowedOrigins, config.allowedNetworks, config.discoverDevServers]);
+      if (allowlist !== null && nextAllowlist !== allowlist) policy.grantsChangedAt = now();
+      allowlist = nextAllowlist;
       policy.grants = [...originGrants(config.allowedOrigins), ...networkGrants(config.allowedNetworks)];
       policy.configPath = config.configPath;
       policy.devServerGrants = current ? () => current.grants() : null;

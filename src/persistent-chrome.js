@@ -109,6 +109,15 @@ export const splitCommandLine = (line) => {
   return parts;
 };
 
+export const processBinary = async (pid, files = fs.promises) => {
+  if (process.platform !== 'linux') return null;
+  try {
+    return (await files.readlink(`/proc/${pid}/exe`)).replace(/ \(deleted\)$/, '');
+  } catch {
+    return null;
+  }
+};
+
 const switchPattern = (name) => new RegExp(`^(?:--|-|/)${name}=([\\s\\S]*)$`, 'i');
 const helperPattern = /^(?:--|-|\/)type=/i;
 
@@ -206,7 +215,7 @@ export const adoptChrome = async (identity, timeoutMs = 3_000) => {
     if (new URL(listed.webSocketDebuggerUrl).pathname !== pathname) return null;
     const result = await probe(endpoint, timeoutMs);
     if (result.pid === null) return null;
-    found = { endpoint, version: result.version, pid: result.pid, profileDir: identity.profileDir };
+    found = { endpoint, version: result.version, pid: result.pid, profileDir: identity.profileDir, binary: await processBinary(result.pid) };
   } catch {
     return null;
   }
@@ -262,7 +271,7 @@ export const launchPersistentChrome = async ({ chromePath = null, profileDir, pr
     const result = await probe(endpoint, 5_000);
     const pid = result.pid ?? (child.exitCode === null && child.signalCode === null ? child.pid : null);
     if (pid === null) throw new Error('Chrome reported no browser process id');
-    return { endpoint, version: result.version, pid };
+    return { endpoint, version: result.version, pid, binary };
   } catch (error) {
     if (child.exitCode === null && child.signalCode === null) {
       try { child.kill('SIGKILL'); } catch {}

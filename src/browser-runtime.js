@@ -17,7 +17,6 @@ import { createUploads } from './uploads.js';
 import { applyViewport, presetViewport, viewerScale } from './viewports.js';
 
 const DOWNLOAD_BEGIN_GRACE_MS = 400;
-const BLOCKED_DENIAL_MS = 10_000;
 const BLOCKED_ERROR = /ERR_(?:TUNNEL|PROXY|CONNECTION)_/;
 
 const boundedText = (value, maximum = 1_000) => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, maximum);
@@ -430,7 +429,10 @@ export const createBrowserRuntime = ({
         void uploads.release(uploadOwner, current.targetId);
         contextMenu.forget(current.sessionId);
         current.url = event.params.frame.url;
-        current.blocked = event.params.frame.unreachableUrl ? runtime.blockedFor(event.params.frame.unreachableUrl) : null;
+        if (!event.params.frame.unreachableUrl || current.blockedUrl !== event.params.frame.unreachableUrl) {
+          current.blocked = null;
+          current.blockedUrl = null;
+        }
         void refreshNavigation(current);
       }
       current.compatibility.frameNavigated(event.params.frame.id);
@@ -443,6 +445,8 @@ export const createBrowserRuntime = ({
       void refreshNavigation(current);
     }
     if (event.method === 'Page.frameStartedLoading' && event.params.frameId === current.mainFrameId) {
+      if (!current.isLoading) current.navigationStartedAt = Math.min(current.navigationRequestedAt ?? Infinity, Date.now());
+      current.navigationRequestedAt = null;
       current.isLoading = true;
     }
     if (event.method === 'Page.frameStoppedLoading' && event.params.frameId === current.mainFrameId) {
@@ -594,14 +598,14 @@ export const createBrowserRuntime = ({
     await startupPromise;
   };
 
-  const openTab = async ({ background = false } = {}) => {
+  const openTab = async ({ background = false, evictLater = false } = {}) => {
     await ensureStarted();
     // The target-created handler waits for this, so it knows a background tab
     // before it could bring the tab forward. Each tab gets its own window:
     // Chrome stops painting a tab that sits behind another in its window, and
     // a capture of it can then wait for a frame that never comes.
     const creation = (shared
-      ? shared.createTarget(owner, { background }).then((targetId) => ({ targetId }))
+      ? shared.createTarget(owner, { background, evictLater }).then((targetId) => ({ targetId }))
       : cdp.send('Target.createTarget', { url: 'about:blank', browserContextId: contextId, newWindow: true, background }))
       .then((target) => {
         if (typeof target.targetId !== 'string') throw new Error('Chrome returned no page target id');
@@ -619,6 +623,10 @@ export const createBrowserRuntime = ({
     if (dead) throw dead;
     if (shared && !activeTab()) {
       await ensureStarted();
+      if (!latestTab()) {
+        await shared.whenRestored?.(key);
+        for (const { targetId } of shared.targetsOf(key)) await attachTab(targetId).catch(() => null);
+      }
       const latest = latestTab();
       if (latest) await activate(latest);
     }
@@ -658,8 +666,28 @@ export const createBrowserRuntime = ({
     return devtools?.targetId === page.targetId ? devtools.page : page;
   };
 
-  runtime.blockedFor = (target, errorText = null) => {
-    if (errorText !== null && !BLOCKED_ERROR.test(errorText)) return null;
+  runtime.markNavigation = (target) => {
+    const current = typeof target === 'string' ? tabs.get(target) : target;
+    const at = Date.now();
+    if (current) {
+      current.navigationRequestedAt = at;
+      current.navigationStartedAt = at;
+    }
+    return at;
+  };
+
+  runtime.navigationBlocked = (targetId, target, errorText, since) => {
+    const message = runtime.blockedFor(target, errorText, since);
+    const current = tabs.get(targetId);
+    if (message && current) {
+      current.blocked = message;
+      current.blockedUrl = target;
+    }
+    return message;
+  };
+
+  runtime.blockedFor = (target, errorText, since) => {
+    if (typeof since !== 'number' || typeof errorText !== 'string' || !BLOCKED_ERROR.test(errorText)) return null;
     let url;
     try {
       url = new URL(target);
@@ -669,32 +697,50 @@ export const createBrowserRuntime = ({
     const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
     const port = Number(url.port || (url.protocol === 'https:' ? 443 : 80));
     const denials = shared ? shared.recentDenials?.() ?? [] : proxy.recentDenials();
-    const denial = denials.find((entry) => entry.grantable && entry.host === host && entry.port === port && Date.now() - entry.at <= BLOCKED_DENIAL_MS);
-    return denial ? blockedMessage(denial, proxyPolicy.configPath) : null;
+    const at = Date.now();
+    const matches = denials.filter((entry) => entry.host === host && entry.port === port && entry.at >= since && entry.at <= at);
+    if (matches.length === 0 || matches.some((entry) => !entry.grantable)) return null;
+    return blockedMessage(matches[0], proxyPolicy.configPath);
   };
 
   // browser.open without a tab never replaces the viewer's page: it opens a
   // background tab, unless the viewer is on an untouched blank tab. Either
   // way the page is the agent's, so browser.close may close it.
   runtime.agentOpenPage = async (tabId) => {
+    if (shared) await ensureStarted();
+    const known = new Set(tabs.keys());
     const current = await agentTab(tabId);
     if (tabId !== undefined) return useTab(current);
     const untouched = current.url === 'about:blank' && !current.canGoBack && !current.canGoForward;
-    const opened = untouched ? current : await openTab({ background: true });
+    const opened = untouched ? current : await openTab({ background: true, evictLater: true });
     agentTargets.delete(opened.targetId);
     agentTargets.add(opened.targetId);
     shared?.markAgentOpened(opened.targetId);
-    return { ...useTab(opened), created: opened !== current };
+    return { ...useTab(opened), created: !known.has(opened.targetId) };
+  };
+
+  runtime.settleTabLimit = async (targetId) => {
+    await shared?.enforceTabLimit(owner, targetId);
   };
 
   // Without a tab, browser.close closes the agent's most recent one. A tab the
   // viewer or a page opened is refused, never closed.
+  const closeTarget = async (targetId) => {
+    shared?.expectClose(targetId);
+    try {
+      await cdp.send('Target.closeTarget', { targetId });
+    } catch (error) {
+      shared?.expectClose(targetId, false);
+      throw error;
+    }
+  };
+
   runtime.agentCloseTab = async (tabId) => {
     const targetId = tabId ?? [...agentTargets].at(-1);
     if (targetId === undefined) throw new Error('The agent has no tab of its own open in this chat\'s browser; browser.close closes only tabs browser.open opened.');
     if (!tabs.has(targetId)) throw new Error(`This chat's browser has no tab ${JSON.stringify(String(targetId))}. Use an id from browser.snapshot's tabs.`);
     if (!agentTargets.has(targetId)) throw new Error(`Tab ${JSON.stringify(targetId)} was not opened by the agent, so it stays open; browser.close closes only tabs browser.open opened.`);
-    await cdp.send('Target.closeTarget', { targetId });
+    await closeTarget(targetId);
     removeTab(targetId);
     return targetId;
   };
@@ -783,6 +829,14 @@ export const createBrowserRuntime = ({
       : runtime.configureViewport({ mode: 'auto', source: 'agent', mobile: false });
   };
 
+  runtime.releasePanel = async () => {
+    if (!viewportConfig.panel) return false;
+    viewportConfig = { ...viewportConfig, panel: null };
+    if (viewportConfig.mode === 'auto') await applyViewportToTabs();
+    await devtools?.resize(devtoolsSize());
+    return true;
+  };
+
   // The CSS size the viewer's panel can show. A fixed viewport keeps its own
   // size and the host letterboxes it.
   runtime.setPanelSize = async (size) => {
@@ -827,7 +881,7 @@ export const createBrowserRuntime = ({
         await activate(selected);
         return;
       }
-      await cdp.send('Target.closeTarget', { targetId: selected.targetId });
+      await closeTarget(selected.targetId);
       removeTab(selected.targetId);
       return;
     }
@@ -838,13 +892,11 @@ export const createBrowserRuntime = ({
       const url = new URL(parameters.url);
       if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('Open an absolute http(s) URL');
       runtime.clearConsoleProblems();
+      const startedAt = runtime.markNavigation(current);
       const result = await send('Page.navigate', { url: url.href });
       if (result.errorText) {
-        const blocked = runtime.blockedFor(url.href, result.errorText);
-        if (blocked) {
-          current.blocked = blocked;
-          throw new Error(blocked);
-        }
+        const blocked = runtime.navigationBlocked(page.targetId, url.href, result.errorText, startedAt);
+        if (blocked) throw new Error(blocked);
         throw new Error(`Navigation failed: ${result.errorText}`);
       }
     } else if (name === 'back' || name === 'forward') {

@@ -391,6 +391,8 @@ export const createPolicyProxy = (policy = {}, { now = Date.now } = {}) => {
 
   return {
     recentDenials() {
+      const changedAt = policy.grantsChangedAt ?? -Infinity;
+      denials = denials.filter((denial) => !denial.grantable || denial.at >= changedAt);
       return denials.map((denial) => ({ ...denial }));
     },
     onDenial(listener) {

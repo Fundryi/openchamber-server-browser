@@ -13,7 +13,7 @@ import { createBrowserManager } from '../src/browser-manager.js';
 import { createBrowserRuntime } from '../src/browser-runtime.js';
 import { connectCdp } from '../src/cdp-client.js';
 import { createChromeProcess, resolveChromePath } from '../src/chrome-process.js';
-import { adoptChrome, isProcessAlive } from '../src/persistent-chrome.js';
+import { adoptChrome, isProcessAlive, launchPersistentChrome } from '../src/persistent-chrome.js';
 import { connectSharedDownloads, createDownloads, downloadOwnerKey } from '../src/downloads.js';
 import { createService } from '../src/service.js';
 import { createSharedBrowser } from '../src/shared-browser.js';
@@ -1229,6 +1229,10 @@ test('says a blocked https site is blocked, closes the tab that open created, an
   const policy = { grants: [], configPath: '/data/config.json', devServerGrants: null };
   const runtime = createBrowserRuntime({ chromePath, policy });
   context.after(() => runtime.close());
+  const target = `https://127.0.0.1:${new URL(web.origin).port}`;
+
+  await assert.rejects(runtime.perform('browser.open', { url: `${target}/` }), /The tab this open created was closed\.$/);
+  assert.deepEqual(runtime.tabs, []);
 
   const refused = await runtime.perform('browser.open', { url: `${web.origin}/next` });
   assert.match(refused.title, /^Blocked: /);
@@ -1241,7 +1245,6 @@ test('says a blocked https site is blocked, closes the tab that open created, an
   assert.equal(runtime.chromePid, pid);
 
   const before = runtime.tabs.map((tab) => tab.id);
-  const target = `https://127.0.0.1:${new URL(web.origin).port}`;
   const failure = await runtime.perform('browser.open', { url: `${target}/` }).then(() => null, (error) => error);
   assert.equal(failure?.message, `blocked: ${target} is a loopback address. Add "${target}" to allowedOrigins in /data/config.json. The tab this open created was closed.`);
   assert.equal(failure.kind, 'blocked');
@@ -1252,6 +1255,14 @@ test('says a blocked https site is blocked, closes the tab that open created, an
   assert.equal(runtime.blocked, `blocked: ${target} is a loopback address. Add "${target}" to allowedOrigins in /data/config.json.`);
   await runtime.command('navigate', { url: `${web.origin}/next` });
   await waitFor(() => runtime.blocked === null);
+
+  const tunnel = 'net::ERR_TUNNEL_CONNECTION_FAILED';
+  assert.match(runtime.blockedFor(`${target}/`, tunnel, 0) ?? '', /^blocked: /);
+  assert.equal(runtime.blockedFor(`${target}/`, tunnel, Date.now() + 1), null);
+  assert.equal(runtime.blockedFor(`${target}/`, 'net::ERR_NAME_NOT_RESOLVED', 0), null);
+  assert.equal(runtime.blockedFor(`${target}/`, tunnel, undefined), null);
+  policy.grantsChangedAt = Date.now() + 1;
+  assert.equal(runtime.blockedFor(`${target}/`, tunnel, 0), null);
 });
 
 test('selects native options by exact label or value and lists them in a scoped snapshot', { skip: chromePath ? false : 'Chrome is unavailable' }, async (context) => {
@@ -1752,6 +1763,75 @@ const createSavedBrowser = async (context, web) => {
   return saved;
 };
 
+test('restarts the saved Chrome for a new chromePath and after an upgrade on disk, with every tab back under its chat', { skip: chromePath ? false : 'Chrome is unavailable', timeout: 180_000 }, async (context) => {
+  const web = await startLoginFixture();
+  context.after(() => close(web.server));
+  const saved = await createSavedBrowser(context, web);
+  const probe = { deletedPid: null };
+  const lines = [];
+  const relaunch = { forgetSession: false, beforeLaunch: null, paths: [] };
+  await saved.start({
+    log: (line) => lines.push(line),
+    restoreWindowMs: 1_500,
+    launch: async (options) => {
+      if (relaunch.forgetSession) fs.rmSync(path.join(options.profileDir, 'Default', 'Sessions'), { recursive: true, force: true });
+      const hook = relaunch.beforeLaunch;
+      relaunch.beforeLaunch = null;
+      await hook?.();
+      relaunch.paths.push(options.chromePath);
+      return launchPersistentChrome(options);
+    },
+    upgrade: {
+      checkMs: 50,
+      pollMs: 50,
+      settleMs: 0,
+      probes: { exeDeleted: async (pid) => pid === probe.deletedPid, stamp: async () => 'same', diskVersion: async () => null, packageManagerBusy: async () => false },
+    },
+  });
+  await saved.open('ses_a', '/login');
+  await saved.open('ses_a', '/a');
+  await saved.open('ses_b', '/b');
+  const expected = JSON.stringify([['/a', '/login'], ['/b']]);
+  const tabsBack = () => JSON.stringify([saved.urls('ses_a'), saved.urls('ses_b')]) === expected;
+  const firstPid = saved.shared.pid;
+
+  const alias = `${path.dirname(chromePath)}${path.sep}.${path.sep}${path.basename(chromePath)}`;
+  await saved.shared.setChromePath(alias);
+  await waitFor(tabsBack, 30_000);
+  const secondPid = saved.shared.pid;
+  assert.notEqual(secondPid, firstPid);
+  assert.equal(isProcessAlive(firstPid), false);
+  assert.equal(saved.shared.chromeStatus().binary, alias);
+  assert.equal(saved.shared.chromeStatus().state, 'running');
+
+  await saved.manager.selectScope(saved.scope('ses_a').id, saved.manager.state().generation);
+  const tabLists = () => JSON.stringify(saved.manager.state().scopes.map((scope) => [scope.sessionId, saved.urls(scope.sessionId)]));
+  const tabsBefore = tabLists();
+  let viewing = true;
+  const viewer = (async () => {
+    while (viewing) {
+      await saved.manager.surfaceFrame({ after: 0, wait: 200 }).catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  })();
+  const latePath = `${path.dirname(chromePath)}${path.sep}.${path.sep}.${path.sep}${path.basename(chromePath)}`;
+  relaunch.forgetSession = true;
+  relaunch.beforeLaunch = () => { void saved.shared.setChromePath(latePath); };
+  await assert.rejects(saved.manager.perform('browser.open', { url: `${web.origin.replace('http:', 'https:')}/denied` }, undefined, { directory: '/repo', sessionId: 'ses_a' }), /The tab this open created was closed\.$/);
+  probe.deletedPid = secondPid;
+  await waitFor(() => saved.shared.chromeStatus().binary === latePath && saved.shared.ready && tabsBack(), 60_000);
+  await new Promise((resolve) => setTimeout(resolve, 3_000));
+  viewing = false;
+  await viewer;
+  assert.equal(tabLists(), tabsBefore);
+  assert.deepEqual(relaunch.paths.slice(-2), [alias, latePath]);
+  assert.ok(saved.shared.chromeStatus().upgrade?.restartedAt);
+  assert.equal(isProcessAlive(secondPid), false);
+  assert.equal((await saved.open('ses_a', '/check')).title, 'sid=alice user=alice');
+  assert.equal(lines.filter((line) => /^Restarting Chrome: chromePath changed/.test(line)).length, 2);
+  assert.ok(lines.some((line) => /^Restarting Chrome: Chrome was upgraded on disk/.test(line)));
+});
+
 test('at the tab limit, a chat closes only its own least recently used hidden tab, and is refused when it has none', { skip: chromePath ? false : 'Chrome is unavailable', timeout: 120_000 }, async (context) => {
   // Given a saved browser limited to three tabs, where chat A has one tab and chat B two.
   const web = await startLoginFixture();
@@ -1762,17 +1842,27 @@ test('at the tab limit, a chat closes only its own least recently used hidden ta
   await saved.open('ses_b', '/b1');
   await saved.open('ses_b', '/b2');
 
-  // When chat B opens another tab, then its own oldest hidden tab closes for it and chat A keeps its tab.
-  await saved.open('ses_b', '/b3');
+  // When chat B's open fails at the limit, then the tab it created closes and no existing tab goes.
+  const blockedHttps = web.origin.replace('http:', 'https:');
+  await assert.rejects(saved.open('ses_b', '/b3').then(() => saved.manager.perform('browser.open', { url: `${blockedHttps}/` }, undefined, { directory: '/repo', sessionId: 'ses_b' })), /The tab this open created was closed\.$/);
   assert.deepEqual(saved.urls('ses_a'), ['/a']);
   assert.deepEqual(saved.urls('ses_b'), ['/b2', '/b3']);
+  assert.equal(saved.manager.state().browser.tabs, 3);
+
+  // When chat B opens another tab, then its own oldest hidden tab closes for it only after the page loaded, and chat A keeps its tab.
+  await saved.open('ses_b', '/b4');
+  assert.deepEqual(saved.urls('ses_a'), ['/a']);
+  assert.equal(saved.urls('ses_b').length, 2);
+  assert.ok(saved.urls('ses_b').includes('/b4'));
+  assert.equal(saved.manager.state().browser.tabs, 3);
+  const bTabs = saved.urls('ses_b');
 
   // When chat A, whose only tab the viewer shows, opens another, then it is refused and nobody's tab closes.
   await saved.manager.selectScope(saved.scope('ses_a').id, saved.manager.state().generation);
   await saved.manager.selectTab(saved.scope('ses_a').tabs[0].id, saved.manager.state().generation);
   await assert.rejects(saved.open('ses_a', '/a2'), /tab limit \(3\) is reached; close tabs in this chat or ask the person/);
   assert.deepEqual(saved.urls('ses_a'), ['/a']);
-  assert.deepEqual(saved.urls('ses_b'), ['/b2', '/b3']);
+  assert.deepEqual(saved.urls('ses_b'), bTabs);
   assert.equal(saved.manager.state().browser.tabs, 3);
 });
 

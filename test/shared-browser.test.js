@@ -7,6 +7,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { adoptChrome, browserHasSwitches } from '../src/persistent-chrome.js';
 import { createSharedBrowser, matchRestoredTabs } from '../src/shared-browser.js';
+import { createUpgradeProbes, createUpgradeWatcher } from '../src/chrome-upgrade.js';
 
 const tab = (sessionId, url, extra = {}) => ({ targetId: `old-${sessionId}-${url}`, owner: { directory: '/repo', sessionId }, agentOpened: false, url, lastUsed: 1, ...extra });
 
@@ -14,6 +15,16 @@ const tempDir = (context) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'openchamber-server-browser-'));
   context.after(() => fs.rmSync(directory, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
   return directory;
+};
+
+const pause = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+
+const waitFor = async (predicate, timeoutMs = 5_000) => {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error('condition not met in time');
+    await pause(10);
+  }
 };
 
 const listen = (server, port = 0) => new Promise((resolve, reject) => {
@@ -119,7 +130,18 @@ test('keeps saved tab ownership on disk when Chrome fails to start', async (cont
   const statePath = path.join(dataDir, 'browser-state.json');
   const tabs = [tab('ses_a', 'https://a.test/', { agentOpened: true }), tab('ses_b', 'https://b.test/')];
   fs.writeFileSync(statePath, JSON.stringify({ version: 1, proxyPort: null, token: null, browser: '/devtools/browser/old', handbacks: {}, closing: [], tabs }));
-  const shared = createSharedBrowser({ dataDir, launch: async () => { throw new Error('Chrome is broken'); } });
+  const unlocking = [];
+  const shared = createSharedBrowser({
+    dataDir,
+    launch: async () => { throw new Error('Chrome is broken'); },
+    beforeUnlock: async ({ failure }) => {
+      const port = JSON.parse(fs.readFileSync(statePath, 'utf8')).proxyPort;
+      const held = await new Promise((resolve) => {
+        const probe = net.createServer().once('error', () => resolve(true)).listen(port, '127.0.0.1', () => probe.close(() => resolve(false)));
+      });
+      unlocking.push({ held, failure });
+    },
+  });
 
   // When the start fails after the service took the profile, then the saved tabs are still on disk.
   await assert.rejects(shared.ensure(), /Chrome is broken/);
@@ -127,4 +149,149 @@ test('keeps saved tab ownership on disk when Chrome fails to start', async (cont
   const saved = JSON.parse(fs.readFileSync(statePath, 'utf8'));
   assert.ok(Number.isInteger(saved.proxyPort));
   assert.deepEqual(saved.tabs, tabs);
+  assert.deepEqual(unlocking, [{ held: true, failure: null }]);
+});
+
+test('keeps starting Chrome in the background: every few seconds while it is missing, with growing pauses after failed launches, until the service stops', async (context) => {
+  const dataDir = tempDir(context);
+  const attempts = [];
+  const lines = [];
+  let failure = new Error('Chrome or Chromium was not found. Set chromePath in config.json.');
+  const shared = createSharedBrowser({
+    dataDir,
+    retryMissingMs: 30,
+    retryFirstMs: 40,
+    retryMaxMs: 160,
+    log: (line) => lines.push(line),
+    launch: async () => {
+      attempts.push(Date.now());
+      throw failure;
+    },
+  });
+  context.after(() => shared.close());
+
+  await assert.rejects(shared.ensure(), /not found/);
+  await waitFor(() => attempts.length >= 4);
+  assert.equal(shared.chromeStatus().state, 'missing');
+  assert.match(shared.chromeStatus().lastLaunchError.message, /not found/);
+  assert.equal(shared.chromeStatus().previousExitType, null);
+  assert.ok(lines.includes('chrome: previous exit null'));
+
+  fs.mkdirSync(path.join(dataDir, 'chrome-profile', 'Default'), { recursive: true });
+  fs.writeFileSync(path.join(dataDir, 'chrome-profile', 'Default', 'Preferences'), JSON.stringify({ profile: { exit_type: 'Crashed' } }));
+  await waitFor(() => shared.chromeStatus().previousExitType === 'Crashed');
+  assert.ok(lines.includes('chrome: previous exit Crashed'));
+
+  failure = new Error('Chrome exited during startup (code 1, signal none)');
+  await waitFor(() => shared.chromeStatus().state === 'failed');
+  const from = attempts.length;
+  await waitFor(() => attempts.length >= from + 4, 10_000);
+  const gaps = attempts.slice(from - 1).map((at, index, all) => (index ? at - all[index - 1] : 0)).slice(1);
+  assert.ok(gaps[2] >= 140 && gaps[3] >= 140, `pauses ${gaps.join(', ')}`);
+  assert.equal(lines.filter((line) => /^Chrome did not start/.test(line)).length, 2);
+
+  await shared.close();
+  const stopped = attempts.length;
+  await pause(250);
+  assert.equal(attempts.length, stopped);
+});
+
+test('restarts Chrome once after its binary changed on disk, only after the update settled, never while the package manager runs or the binary is missing, and keeps it pending until a new Chrome runs', async () => {
+  let clock = 0;
+  const probe = { deleted: false, stamp: 'a', disk: '158.0.1.2', busy: false };
+  const info = { pid: 10, binary: '/opt/chrome', version: '158.0.1.2' };
+  const restarts = [];
+  let restartWorks = true;
+  const watcher = createUpgradeWatcher({
+    now: () => clock,
+    current: () => info,
+    restart: async (change) => {
+      restarts.push(change);
+      if (!restartWorks) return null;
+      info.pid += 1;
+      return info.pid;
+    },
+    settleMs: 30_000,
+    maxWaitMs: 600_000,
+    probes: {
+      exeDeleted: async () => probe.deleted,
+      stamp: async () => probe.stamp,
+      diskVersion: async () => probe.disk,
+      packageManagerBusy: async () => probe.busy,
+    },
+  });
+
+  await watcher.check();
+  probe.stamp = 'b';
+  await watcher.check();
+  assert.equal(watcher.state, null);
+
+  Object.assign(probe, { deleted: true, stamp: 'c', disk: '159.0.0.1', busy: true });
+  await watcher.check();
+  assert.deepEqual({ ...watcher.state, detectedAt: null }, { detectedAt: null, restartedAt: null, from: '158.0.1.2', to: '159.0.0.1' });
+  clock += 40_000;
+  await watcher.check();
+  probe.busy = false;
+  probe.stamp = 'd';
+  await watcher.check();
+  assert.equal(restarts.length, 0);
+  clock += 30_000;
+  await watcher.check();
+  assert.deepEqual(restarts, [{ from: '158.0.1.2', to: '159.0.0.1' }]);
+  assert.ok(watcher.state.restartedAt);
+
+  Object.assign(info, { pid: 11, version: '159.0.0.1' });
+  Object.assign(probe, { deleted: false, disk: '159.0.0.1' });
+  await watcher.check();
+  probe.stamp = 'e';
+  probe.disk = '160.0.0.1';
+  await watcher.check();
+  assert.equal(watcher.state.from, '159.0.0.1');
+  probe.busy = true;
+  clock += 601_000;
+  await watcher.check();
+  assert.equal(restarts.length, 1);
+  probe.busy = false;
+  probe.stamp = null;
+  clock += 1_000;
+  await watcher.check();
+  assert.equal(restarts.length, 1);
+
+  probe.stamp = 'f';
+  restartWorks = false;
+  await watcher.check();
+  assert.equal(restarts.length, 2);
+  assert.equal(watcher.pending, true);
+  assert.equal(watcher.state.restartedAt, null);
+  clock += 1_000;
+  await watcher.check();
+  assert.equal(restarts.length, 2);
+  restartWorks = true;
+  clock += 60_000;
+  await watcher.check();
+  assert.equal(restarts.length, 3);
+  assert.equal(watcher.pending, false);
+  assert.ok(watcher.state.restartedAt);
+});
+
+test('counts dpkg, apt and a running unattended-upgrade as busy, but not the idle unattended-upgrades shutdown helper', async () => {
+  const processes = {};
+  const files = {
+    readdir: async () => ['self', ...Object.keys(processes)],
+    readFile: async (file) => {
+      const [, pid, kind] = /^\/proc\/(\d+)\/(comm|cmdline)$/.exec(file) ?? [];
+      if (!processes[pid]) throw Object.assign(new Error('gone'), { code: 'ENOENT' });
+      return kind === 'comm' ? `${processes[pid][0]}\n` : processes[pid][1];
+    },
+  };
+  const { packageManagerBusy } = createUpgradeProbes({ platform: 'linux', files });
+  processes[1] = ['systemd', '/sbin/init'];
+  processes[258] = ['unattended-upgr', '/usr/bin/python3\0/usr/share/unattended-upgrades/unattended-upgrade-shutdown\0--wait-for-signal\0'];
+  assert.equal(await packageManagerBusy(), false);
+  processes[900] = ['unattended-upgr', '/usr/bin/python3\0/usr/bin/unattended-upgrade\0'];
+  assert.equal(await packageManagerBusy(), true);
+  delete processes[900];
+  processes[901] = ['dpkg', '/usr/bin/dpkg\0--unpack\0'];
+  assert.equal(await packageManagerBusy(), true);
+  assert.equal(await createUpgradeProbes({ platform: 'win32', files }).packageManagerBusy(), false);
 });

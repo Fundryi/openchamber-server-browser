@@ -28,7 +28,7 @@ export const setupMessage = (error, configPath) => {
   return describe(text, SHORT_CONFIG).slice(0, SERVICE_STATUS_MESSAGE_MAX);
 };
 
-export const createSetupNotice = ({ host, configPath }) => {
+export const createSetupNotice = ({ host, configPath, onChange = () => {} }) => {
   let wanted;
   let sent;
   let queue = Promise.resolve();
@@ -44,6 +44,7 @@ export const createSetupNotice = ({ host, configPath }) => {
     }
   };
   const show = (message) => {
+    if (message !== wanted && (message !== null || wanted !== undefined)) onChange(message);
     wanted = message;
     queue = queue.then(sync);
     return queue;

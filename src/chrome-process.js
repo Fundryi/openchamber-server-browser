@@ -66,14 +66,23 @@ const wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, mill
 // override, also covers popups and workers and keeps the Sec-CH-UA hints.
 // In a VS_VERSIONINFO resource, VS_FIXEDFILEINFO starts 34 bytes after the key,
 // and the major version is the high word of its dwFileVersionMS.
-export const windowsChromeMajor = (image) => {
+const fixedFileInfo = (image) => {
   for (let key = image.indexOf(VERSION_RESOURCE_KEY); key >= 0; key = image.indexOf(VERSION_RESOURCE_KEY, key + 1)) {
     const fixed = key + 34;
-    if (fixed + 12 <= image.length && image.readUInt32LE(fixed) === FIXED_FILE_INFO_SIGNATURE) {
-      return image.readUInt16LE(fixed + 10);
-    }
+    if (fixed + 16 <= image.length && image.readUInt32LE(fixed) === FIXED_FILE_INFO_SIGNATURE) return fixed;
   }
   return null;
+};
+
+export const windowsChromeMajor = (image) => {
+  const fixed = fixedFileInfo(image);
+  return fixed === null ? null : image.readUInt16LE(fixed + 10);
+};
+
+export const windowsChromeVersion = (image) => {
+  const fixed = fixedFileInfo(image);
+  if (fixed === null) return null;
+  return [10, 8, 14, 12].map((offset) => image.readUInt16LE(fixed + offset)).join('.');
 };
 
 // Chrome 156 handles --version only on POSIX: chrome.exe ignores it and opens a

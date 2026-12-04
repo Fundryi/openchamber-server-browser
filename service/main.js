@@ -3640,7 +3640,7 @@ var require_websocket_server = __commonJS({
 });
 
 // src/main.js
-import path9 from "node:path";
+import path11 from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // node_modules/@openchamber/sdk/dist/scrollbar-style.js
@@ -3879,15 +3879,15 @@ var readWaitStartRequest = (body) => {
   const wire = parseBody(body);
   if (!wire || wire.v !== WAITS_WIRE_VERSION)
     return null;
-  const { requestId, wait: wait5 } = wire;
+  const { requestId, wait: wait6 } = wire;
   if (String(requestId) !== requestId || requestId.length === 0)
     return null;
-  if (Object(wait5) !== wait5 || wait5 === void 0)
+  if (Object(wait6) !== wait6 || wait6 === void 0)
     return null;
-  const { id, type, session } = wait5;
+  const { id, type, session } = wait6;
   if (String(id) !== id || id.length === 0 || String(type) !== type || type.length === 0)
     return null;
-  const args = argsOf(wait5.args);
+  const args = argsOf(wait6.args);
   if (!args)
     return null;
   if (Object(session) !== session || session === void 0)
@@ -4719,6 +4719,7 @@ var DEFAULT_MAX_SCOPES = 4;
 var DEFAULT_IDLE_MS = 5 * 6e4;
 var IDLE_SWEEP_INTERVAL_MS = 6e4;
 var EVICTABLE_AFTER_MS = 6e4;
+var VIEWER_GONE_MS = 15e3;
 var scopeId = ({ directory, sessionId }) => JSON.stringify([directory, sessionId]);
 var UNASSIGNED_ID = scopeId({ directory: "", sessionId: "" });
 var knownScope = (context) => context && typeof context.directory === "string" && context.directory.length > 0 && typeof context.sessionId === "string" && context.sessionId.length > 0;
@@ -4753,6 +4754,8 @@ var createBrowserManager = ({
   let viewerTheme = null;
   let closed2 = false;
   let notice = null;
+  let performing = 0;
+  let viewerSeenAt = -Infinity;
   const enqueue = (operation) => {
     const pending = operationQueue.catch(() => {
     }).then(operation);
@@ -4763,6 +4766,10 @@ var createBrowserManager = ({
     if (entry) entry.lastActivityAt = now();
   };
   const selected = () => selectedScopeId ? scopes.get(selectedScopeId) ?? null : null;
+  const viewerSeen = () => {
+    viewerSeenAt = now();
+  };
+  const viewerAttached = () => frameControllers.size > 0 || selectionWaiters.size > 0 || now() - viewerSeenAt < VIEWER_GONE_MS;
   let view = { key: null, firstSequence: 1 };
   const observeView = () => {
     const entry = selected();
@@ -4805,7 +4812,7 @@ var createBrowserManager = ({
     const latest = [...scopes.values()].reduce((best, candidate) => !best || candidate.lastActivityAt > best.lastActivityAt ? candidate : best, null);
     if (!latest) return null;
     select(latest);
-    return surfaceSize ? latest.runtime.surfaceResize(surfaceSize).catch(() => {
+    return surfaceSize && viewerAttached() ? latest.runtime.surfaceResize(surfaceSize).catch(() => {
     }) : null;
   };
   const ensureScope = async (context) => {
@@ -4858,7 +4865,8 @@ var createBrowserManager = ({
     });
     if (!selectedScopeId) {
       select(entry);
-      if (surfaceSize) await entry.runtime.surfaceResize(surfaceSize);
+      if (surfaceSize && viewerAttached()) await entry.runtime.surfaceResize(surfaceSize);
+      else if (surfaceSize) entry.panelReleased = true;
     }
     return entry;
   };
@@ -4941,6 +4949,7 @@ var createBrowserManager = ({
       });
     });
     shared.protect(() => [selected()?.runtime.activeTargetId]);
+    shared.whenIdle?.(() => controller === "none" && performing === 0);
   }
   let sweepTimer = null;
   const sweepIdleScopes = () => enqueue(async () => {
@@ -4970,9 +4979,12 @@ var createBrowserManager = ({
         }
         const entry = await ensureScope(context);
         touch(entry);
+        performing += 1;
         try {
+          if (!viewerAttached() && await entry.runtime.releasePanel?.()) entry.panelReleased = true;
           return await entry.runtime.perform(action, parameters, signal);
         } finally {
+          performing -= 1;
           touch(entry);
         }
       });
@@ -5206,19 +5218,19 @@ var createBrowserManager = ({
         }
       });
     },
-    async surfaceFrame({ after, wait: wait5, signal }) {
+    async surfaceFrame({ after, wait: wait6, signal }) {
       const entry = selected();
       if (closed2) return null;
       signal?.throwIfAborted();
       if (!entry) {
-        if (wait5 === 0) return null;
+        if (wait6 === 0) return null;
         return new Promise((resolve, reject2) => {
           const waiter = { signal, resolve, reject: reject2, timer: null, onAbort: null };
           waiter.onAbort = () => finishSelectionWaiter(
             waiter,
             signal.reason ?? new DOMException("Frame request cancelled", "AbortError")
           );
-          waiter.timer = setTimeout(() => finishSelectionWaiter(waiter), wait5);
+          waiter.timer = setTimeout(() => finishSelectionWaiter(waiter), wait6);
           waiter.timer.unref?.();
           signal?.addEventListener("abort", waiter.onAbort, { once: true });
           selectionWaiters.add(waiter);
@@ -5226,6 +5238,12 @@ var createBrowserManager = ({
         });
       }
       touch(entry);
+      viewerSeen();
+      if (entry.panelReleased && surfaceSize) {
+        entry.panelReleased = false;
+        await entry.runtime.surfaceResize(surfaceSize).catch(() => {
+        });
+      }
       const generation = viewGeneration;
       const current = frameState?.scopeId === entry.id ? frameState : null;
       if (current?.frame && current.sequence > after) return current.frame;
@@ -5236,7 +5254,7 @@ var createBrowserManager = ({
       try {
         frame = await entry.runtime.surfaceFrame({
           after: current?.sourceSequence ?? 0,
-          wait: wait5,
+          wait: wait6,
           signal: combinedSignal
         });
       } catch (error) {
@@ -5244,6 +5262,7 @@ var createBrowserManager = ({
         throw error;
       } finally {
         frameControllers.delete(switchController);
+        viewerSeen();
       }
       if (!frame || selectedScopeId !== entry.id || viewGeneration !== generation) return null;
       const published = frameState?.scopeId === entry.id ? frameState : null;
@@ -5260,6 +5279,7 @@ var createBrowserManager = ({
       return wrapped;
     },
     surfaceInput(events, { viewer = null, frameSeq = null } = {}) {
+      viewerSeen();
       controller = "user";
       if (viewer) controllingViewer = viewer;
       return enqueue(async () => {
@@ -5300,6 +5320,7 @@ var createBrowserManager = ({
       });
     },
     surfaceResize(size) {
+      viewerSeen();
       return enqueue(() => {
         surfaceViewport = size;
         surfaceSize = { ...cssSize(size, devicePixelRatio ?? 1), scale: devicePixelRatio ?? 1 };
@@ -5886,26 +5907,32 @@ var createBrowserActions = (runtime) => async (action, parameters, signal) => {
     const url = new URL(parameters.url);
     if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("Open an absolute http(s) URL");
     const page2 = await runtime.agentOpenPage(parameters.tabId);
-    if (parameters.viewport) await runtime.applyAgentViewport(parameters.viewport);
-    runtime.clearConsoleProblems(page2.targetId);
-    const load = startLoadWait(page2, OPEN_SETTLE_MS, signal);
-    let navigation;
+    let load = null;
+    let result;
     try {
-      navigation = await withAbort(signal, page2.cdp.sendSession(page2.sessionId, "Page.navigate", { url: url.href }));
+      if (parameters.viewport) await runtime.applyAgentViewport(parameters.viewport);
+      runtime.clearConsoleProblems(page2.targetId);
+      load = startLoadWait(page2, OPEN_SETTLE_MS, signal);
+      const startedAt = runtime.markNavigation?.(page2.targetId) ?? Date.now();
+      const navigation = await withAbort(signal, page2.cdp.sendSession(page2.sessionId, "Page.navigate", { url: url.href }));
       if (navigation.errorText) {
-        const blocked = runtime.blockedFor?.(url.href, navigation.errorText) ?? null;
+        const blocked = runtime.navigationBlocked?.(page2.targetId, url.href, navigation.errorText, startedAt) ?? null;
         throw Object.assign(new Error(blocked ?? `Navigation failed: ${navigation.errorText}`), blocked ? { kind: "blocked" } : {});
       }
+      const settled = await load.promise && await waitForQuiet(page2, OPEN_QUIET_MAX_MS, signal);
+      load = null;
+      const info = await readPageInfo(page2, signal);
+      result = { ...info, opened: true, settled, viewport: viewportSummary(runtime.viewport), tabId: page2.targetId };
     } catch (error) {
-      await load.cancel();
+      await load?.cancel();
       if (!page2.created) throw error;
       const tabClosed = await runtime.agentCloseTab(page2.targetId).then(() => true, () => false);
       if (!tabClosed || !(error instanceof Error) || error instanceof DOMException) throw error;
       throw Object.assign(new Error(`${error.message} The tab this open created was closed.`), error.kind ? { kind: error.kind } : {});
     }
-    const settled = await load.promise && await waitForQuiet(page2, OPEN_QUIET_MAX_MS, signal);
-    const info = await readPageInfo(page2, signal);
-    return { ...info, opened: true, settled, viewport: viewportSummary(runtime.viewport), tabId: page2.targetId };
+    if (page2.created) await runtime.settleTabLimit?.(page2.targetId).catch(() => {
+    });
+    return result;
   }
   if (action === "browser.close") return { closed: true, tabId: await runtime.agentCloseTab(parameters.tabId) };
   const page = await runtime.agentPage(parameters.tabId);
@@ -6161,14 +6188,21 @@ var parseEndpoint = (contents) => {
   return `ws://127.0.0.1:${port}${suffix}`;
 };
 var wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
-var windowsChromeMajor = (image) => {
+var fixedFileInfo = (image) => {
   for (let key = image.indexOf(VERSION_RESOURCE_KEY); key >= 0; key = image.indexOf(VERSION_RESOURCE_KEY, key + 1)) {
     const fixed = key + 34;
-    if (fixed + 12 <= image.length && image.readUInt32LE(fixed) === FIXED_FILE_INFO_SIGNATURE) {
-      return image.readUInt16LE(fixed + 10);
-    }
+    if (fixed + 16 <= image.length && image.readUInt32LE(fixed) === FIXED_FILE_INFO_SIGNATURE) return fixed;
   }
   return null;
+};
+var windowsChromeMajor = (image) => {
+  const fixed = fixedFileInfo(image);
+  return fixed === null ? null : image.readUInt16LE(fixed + 10);
+};
+var windowsChromeVersion = (image) => {
+  const fixed = fixedFileInfo(image);
+  if (fixed === null) return null;
+  return [10, 8, 14, 12].map((offset) => image.readUInt16LE(fixed + offset)).join(".");
 };
 var chromeMajorVersion = async (binary) => {
   if (process.platform === "win32") return windowsChromeMajor(await fs.promises.readFile(binary));
@@ -7773,6 +7807,8 @@ var createPolicyProxy = (policy = {}, { now = Date.now } = {}) => {
   });
   return {
     recentDenials() {
+      const changedAt = policy.grantsChangedAt ?? -Infinity;
+      denials = denials.filter((denial) => !denial.grantable || denial.at >= changedAt);
       return denials.map((denial) => ({ ...denial }));
     },
     onDenial(listener) {
@@ -8080,15 +8116,194 @@ var createNativeSelectCompatibility = ({ ensurePage, reportError }) => {
 
 // src/shared-browser.js
 import crypto6 from "node:crypto";
-import fs6 from "node:fs";
+import fs7 from "node:fs";
 import net3 from "node:net";
 import path6 from "node:path";
 
-// src/persistent-chrome.js
-import { execFile as execFile2, spawn as spawn2 } from "node:child_process";
+// src/chrome-upgrade.js
+import { execFile as execFile2 } from "node:child_process";
 import fs4 from "node:fs";
-import path4 from "node:path";
 import { promisify as promisify2 } from "node:util";
+var UPGRADE_CHECK_MS = 6e4;
+var UPGRADE_POLL_MS = 5e3;
+var UPGRADE_SETTLE_MS = 3e4;
+var UPGRADE_MAX_WAIT_MS = 10 * 6e4;
+var PACKAGE_MANAGERS = /* @__PURE__ */ new Set(["dpkg", "apt", "apt-get", "unattended-upgr"]);
+var versionOf = (text2) => /(\d+\.\d+\.\d+\.\d+)/.exec(String(text2 ?? ""))?.[1] ?? null;
+var createUpgradeProbes = ({
+  platform = process.platform,
+  files = fs4.promises,
+  run = promisify2(execFile2)
+} = {}) => ({
+  async exeDeleted(pid) {
+    if (platform !== "linux") return false;
+    try {
+      return (await files.readlink(`/proc/${pid}/exe`)).endsWith(" (deleted)");
+    } catch {
+      return false;
+    }
+  },
+  async stamp(binary) {
+    try {
+      const stat = await files.stat(binary);
+      return `${stat.size}:${stat.mtimeMs}:${stat.ino}`;
+    } catch {
+      return null;
+    }
+  },
+  async diskVersion(binary) {
+    try {
+      if (platform === "win32") return windowsChromeVersion(await files.readFile(binary));
+      const { stdout } = await run(binary, ["--version"], { timeout: 5e3, windowsHide: true });
+      return versionOf(stdout);
+    } catch {
+      return null;
+    }
+  },
+  async packageManagerBusy() {
+    if (platform !== "linux") return false;
+    let entries;
+    try {
+      entries = await files.readdir("/proc");
+    } catch {
+      return false;
+    }
+    for (const entry of entries) {
+      if (!/^\d+$/.test(entry)) continue;
+      const name = (await files.readFile(`/proc/${entry}/comm`, "utf8").catch(() => "")).trim();
+      if (!PACKAGE_MANAGERS.has(name)) continue;
+      if (name !== "unattended-upgr") return true;
+      const commandLine = await files.readFile(`/proc/${entry}/cmdline`, "utf8").catch(() => "");
+      if (!commandLine.includes("unattended-upgrade-shutdown")) return true;
+    }
+    return false;
+  }
+});
+var createUpgradeWatcher = ({
+  current,
+  restart,
+  probes = createUpgradeProbes(),
+  log = () => {
+  },
+  onChange = () => {
+  },
+  now = Date.now,
+  checkMs = UPGRADE_CHECK_MS,
+  pollMs = UPGRADE_POLL_MS,
+  settleMs = UPGRADE_SETTLE_MS,
+  maxWaitMs = UPGRADE_MAX_WAIT_MS
+} = {}) => {
+  let baseline = null;
+  let pending = null;
+  let state = null;
+  let timer = null;
+  let stopped = true;
+  let checking = null;
+  const iso = () => new Date(now()).toISOString();
+  const detect = async (info) => {
+    const stamp = await probes.stamp(info.binary);
+    if (await probes.exeDeleted(info.pid)) return { stamp, to: await probes.diskVersion(info.binary) };
+    const fresh = !baseline || baseline.pid !== info.pid;
+    if (fresh) baseline = { pid: info.pid, stamp };
+    if (!fresh && (stamp === null || stamp === baseline.stamp)) return null;
+    const onDisk = await probes.diskVersion(info.binary);
+    if (onDisk && info.version && onDisk !== info.version) return { stamp, to: onDisk };
+    if (onDisk || fresh) baseline.stamp = stamp;
+    return null;
+  };
+  const check = async () => {
+    const info = current();
+    if (!info?.binary || !info.pid) return;
+    if (!pending) {
+      const found = await detect(info);
+      if (!found) return;
+      pending = { pid: info.pid, detectedAt: now(), stamp: found.stamp, stableSince: now() };
+      state = { detectedAt: iso(), restartedAt: null, from: info.version ?? null, to: found.to };
+      log(`Chrome ${info.version ?? ""} at ${info.binary} changed on disk${found.to ? ` (now ${found.to})` : ""}; it restarts once the update has finished`);
+      onChange();
+      return;
+    }
+    if (info.pid !== pending.pid) {
+      pending = null;
+      baseline = null;
+      state = { ...state, restartedAt: iso(), to: info.version ?? state.to };
+      onChange();
+      return;
+    }
+    const stamp = await probes.stamp(info.binary);
+    if (stamp !== pending.stamp) {
+      pending.stamp = stamp;
+      pending.stableSince = now();
+    }
+    if (pending.retryAt && now() < pending.retryAt) return;
+    const ready = stamp !== null && !await probes.packageManagerBusy();
+    const overdue = now() - pending.detectedAt >= maxWaitMs;
+    if (!ready || !overdue && now() - pending.stableSince < settleMs) {
+      if (overdue && !pending.overdueLogged) {
+        pending.overdueLogged = true;
+        log(`Chrome still restarts after the update: ${stamp === null ? "its binary is missing" : "the package manager is still running"}`);
+      }
+      return;
+    }
+    state = { ...state, to: await probes.diskVersion(info.binary) ?? state.to };
+    onChange();
+    pending.retryAt = now() + checkMs;
+    const restartedPid = await restart({ from: state.from, to: state.to });
+    if (!pending) return;
+    if (!restartedPid || restartedPid === pending.pid) {
+      log("Chrome did not restart after the update; trying again later");
+      return;
+    }
+    pending = null;
+    baseline = null;
+    state = { ...state, restartedAt: iso() };
+    onChange();
+  };
+  const schedule = () => {
+    if (stopped) return;
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      void tick();
+    }, pending ? pollMs : checkMs);
+    timer.unref?.();
+  };
+  const tick = async () => {
+    timer = null;
+    if (checking) return checking;
+    checking = check().catch((error) => {
+      log(`Chrome upgrade check failed: ${error?.message ?? error}`);
+    }).finally(() => {
+      checking = null;
+      schedule();
+    });
+    return checking;
+  };
+  return {
+    get state() {
+      return state;
+    },
+    get pending() {
+      return pending !== null;
+    },
+    start() {
+      if (!stopped) return;
+      stopped = false;
+      schedule();
+    },
+    stop() {
+      stopped = true;
+      clearTimeout(timer);
+      timer = null;
+    },
+    check: tick
+  };
+};
+
+// src/persistent-chrome.js
+import { execFile as execFile3, spawn as spawn2 } from "node:child_process";
+import fs5 from "node:fs";
+import path4 from "node:path";
+import { promisify as promisify3 } from "node:util";
 var MINIMUM_CHROME_MAJOR_VERSION2 = 109;
 var wait2 = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 var isProcessAlive = (pid) => {
@@ -8106,7 +8321,7 @@ var waitUntilGone = async (pid, timeoutMs) => {
 };
 var readEndpoint = async (profileDir) => {
   try {
-    const [portLine, socketPath] = (await fs4.promises.readFile(path4.join(profileDir, "DevToolsActivePort"), "utf8")).split(/\r?\n/);
+    const [portLine, socketPath] = (await fs5.promises.readFile(path4.join(profileDir, "DevToolsActivePort"), "utf8")).split(/\r?\n/);
     const port = Number.parseInt(portLine?.trim() || "", 10);
     const suffix = socketPath?.trim() || "";
     if (!Number.isInteger(port) || port < 1 || port > 65535 || !suffix.startsWith("/devtools/browser/")) return null;
@@ -8130,14 +8345,14 @@ var probe = async (endpoint, timeoutMs) => {
     cdp.close();
   }
 };
-var runQuiet = (file, args) => promisify2(execFile2)(file, args, { timeout: 2e4, windowsHide: true, maxBuffer: 16 * 1024 * 1024 });
+var runQuiet = (file, args) => promisify3(execFile3)(file, args, { timeout: 2e4, windowsHide: true, maxBuffer: 16 * 1024 * 1024 });
 var powershellJson = async (script) => {
   const { stdout } = await runQuiet("powershell", ["-NoProfile", "-NonInteractive", "-Command", `${script} | ConvertTo-Json -Compress`]);
   return stdout.trim() ? [JSON.parse(stdout)].flat() : [];
 };
 var commandLineOf = async (pid) => {
   if (process.platform === "linux") {
-    return (await fs4.promises.readFile(`/proc/${pid}/cmdline`)).toString("utf8").split("\0").filter(Boolean);
+    return (await fs5.promises.readFile(`/proc/${pid}/cmdline`)).toString("utf8").split("\0").filter(Boolean);
   }
   if (process.platform === "win32") {
     const [entry] = await powershellJson(`Get-CimInstance Win32_Process -Filter "ProcessId=${Number(pid)}" | Select-Object CommandLine`);
@@ -8182,6 +8397,14 @@ var splitCommandLine = (line) => {
   if (slashes) current += "\\".repeat(slashes);
   if (started) parts.push(current);
   return parts;
+};
+var processBinary = async (pid, files = fs5.promises) => {
+  if (process.platform !== "linux") return null;
+  try {
+    return (await files.readlink(`/proc/${pid}/exe`)).replace(/ \(deleted\)$/, "");
+  } catch {
+    return null;
+  }
 };
 var switchPattern = (name) => new RegExp(`^(?:--|-|/)${name}=([\\s\\S]*)$`, "i");
 var helperPattern = /^(?:--|-|\/)type=/i;
@@ -8272,7 +8495,7 @@ var adoptChrome = async (identity, timeoutMs = 3e3) => {
     if (new URL(listed.webSocketDebuggerUrl).pathname !== pathname) return null;
     const result = await probe(endpoint, timeoutMs);
     if (result.pid === null) return null;
-    found = { endpoint, version: result.version, pid: result.pid, profileDir: identity.profileDir };
+    found = { endpoint, version: result.version, pid: result.pid, profileDir: identity.profileDir, binary: await processBinary(result.pid) };
   } catch {
     return null;
   }
@@ -8282,8 +8505,8 @@ var adoptChrome = async (identity, timeoutMs = 3e3) => {
 };
 var launchPersistentChrome = async ({ chromePath = null, profileDir, proxyServer, startupTimeoutMs = 3e4 }) => {
   const binary = resolveChromePath(chromePath);
-  await fs4.promises.mkdir(profileDir, { recursive: true, mode: 448 });
-  await fs4.promises.rm(path4.join(profileDir, "DevToolsActivePort"), { force: true });
+  await fs5.promises.mkdir(profileDir, { recursive: true, mode: 448 });
+  await fs5.promises.rm(path4.join(profileDir, "DevToolsActivePort"), { force: true });
   const userAgent = await userAgentArgs(binary);
   const child = spawn2(binary, [
     "--headless=new",
@@ -8329,7 +8552,7 @@ var launchPersistentChrome = async ({ chromePath = null, profileDir, proxyServer
     const result = await probe(endpoint, 5e3);
     const pid = result.pid ?? (child.exitCode === null && child.signalCode === null ? child.pid : null);
     if (pid === null) throw new Error("Chrome reported no browser process id");
-    return { endpoint, version: result.version, pid };
+    return { endpoint, version: result.version, pid, binary };
   } catch (error) {
     if (child.exitCode === null && child.signalCode === null) {
       try {
@@ -8343,7 +8566,7 @@ var launchPersistentChrome = async ({ chromePath = null, profileDir, proxyServer
 
 // src/uploads.js
 import crypto5 from "node:crypto";
-import fs5 from "node:fs/promises";
+import fs6 from "node:fs/promises";
 import os2 from "node:os";
 import path5 from "node:path";
 var UPLOAD_LIFETIME_MS = 60 * 60 * 1e3;
@@ -8381,7 +8604,7 @@ var removeDirectory2 = async (rm, directory) => {
   }
 };
 var writeAll = async (filePath, bytes, position) => {
-  const handle = await fs5.open(filePath, "r+");
+  const handle = await fs6.open(filePath, "r+");
   try {
     let written = 0;
     while (written < bytes.length) {
@@ -8395,13 +8618,13 @@ var writeAll = async (filePath, bytes, position) => {
 };
 var sweepUploads = async (dataDir) => {
   const root = path5.join(dataDir, "uploads");
-  const rootStat = await fs5.lstat(root).catch(() => null);
+  const rootStat = await fs6.lstat(root).catch(() => null);
   if (!rootStat?.isDirectory()) return;
-  for (const entry of await fs5.readdir(root)) {
+  for (const entry of await fs6.readdir(root)) {
     const entryPath = path5.join(root, entry);
-    const entryStat = await fs5.lstat(entryPath).catch(() => null);
+    const entryStat = await fs6.lstat(entryPath).catch(() => null);
     if (!entryStat?.isDirectory()) continue;
-    await fs5.rm(entryPath, { recursive: true, force: true }).catch(() => {
+    await fs6.rm(entryPath, { recursive: true, force: true }).catch(() => {
     });
   }
 };
@@ -8411,7 +8634,7 @@ var createUploads = ({
   maxBytes = DEFAULT_MAX_UPLOAD_BYTES,
   totalBytes = maxBytes * 4,
   totalFiles = UPLOAD_STAGED_FILES_MAX,
-  rm = fs5.rm
+  rm = fs6.rm
 } = {}) => {
   const uploads = /* @__PURE__ */ new Map();
   const undeleted = /* @__PURE__ */ new Set();
@@ -8421,7 +8644,7 @@ var createUploads = ({
   let ownRoot = null;
   let closed2 = false;
   const root = () => {
-    rootPromise ??= dataDir ? fs5.mkdir(path5.join(dataDir, "uploads"), { recursive: true }).then(() => path5.join(dataDir, "uploads")) : fs5.mkdtemp(path5.join(os2.tmpdir(), "openchamber-server-browser-uploads-")).then((directory) => {
+    rootPromise ??= dataDir ? fs6.mkdir(path5.join(dataDir, "uploads"), { recursive: true }).then(() => path5.join(dataDir, "uploads")) : fs6.mkdtemp(path5.join(os2.tmpdir(), "openchamber-server-browser-uploads-")).then((directory) => {
       ownRoot = directory;
       return directory;
     });
@@ -8460,9 +8683,9 @@ var createUploads = ({
     for (const [index, file] of files.entries()) {
       if (upload.removed) throw gone();
       const folder = path5.join(directory, String(index));
-      await fs5.mkdir(folder, { recursive: true });
+      await fs6.mkdir(folder, { recursive: true });
       const filePath = path5.join(folder, safeFileName(file.name));
-      await fs5.writeFile(filePath, "");
+      await fs6.writeFile(filePath, "");
       upload.files.push({ path: filePath, size: file.size, received: /* @__PURE__ */ new Set(), receivedBytes: 0 });
     }
     if (upload.removed) throw gone();
@@ -8605,6 +8828,27 @@ var SHUTDOWN_DEADLINE_MS = 4e3;
 var UNLOCK_RESERVE_MS = 1e3;
 var STATE_RACE_READ_MS = 2e3;
 var PROFILE_SIZE_TTL_MS = 5 * 6e4;
+var RETRY_MISSING_MS = 1e4;
+var RETRY_FIRST_MS = 1e4;
+var RETRY_MAX_MS = 5 * 6e4;
+var RESTART_IDLE_WAIT_MS = 10 * 6e4;
+var IDLE_POLL_MS = 1e3;
+var MISSING_CHROME = /^(Chrome or Chromium was not found|config\.chromePath is not an executable)/;
+var guessBinary = (chromePath) => {
+  try {
+    return resolveChromePath(chromePath);
+  } catch {
+    return null;
+  }
+};
+var readPreviousExitType = (profileDir) => {
+  try {
+    const value = JSON.parse(fs7.readFileSync(path6.join(profileDir, "Default", "Preferences"), "utf8"))?.profile?.exit_type;
+    return typeof value === "string" ? value : null;
+  } catch {
+    return null;
+  }
+};
 var STARTUP_BLANKS = /* @__PURE__ */ new Set(["chrome://newtab/", "chrome://new-tab-page/"]);
 var ownerKey = (owner) => owner ? JSON.stringify([owner.directory, owner.sessionId]) : null;
 var validOwner = (owner) => Boolean(owner) && typeof owner.directory === "string" && owner.directory.length > 0 && typeof owner.sessionId === "string" && owner.sessionId.length > 0;
@@ -8629,7 +8873,7 @@ var parseState = (value) => {
 var readState = (statePath) => {
   let text2;
   try {
-    text2 = fs6.readFileSync(statePath, "utf8");
+    text2 = fs7.readFileSync(statePath, "utf8");
   } catch (error) {
     if (error?.code === "ENOENT") return { state: emptyState(), problem: null };
     return { state: emptyState(), problem: `could not read ${path6.basename(statePath)}: ${error?.message ?? error}` };
@@ -8680,14 +8924,14 @@ var directoryBytes = async (directory) => {
     const current = pending.pop();
     let entries = [];
     try {
-      entries = await fs6.promises.readdir(current, { withFileTypes: true });
+      entries = await fs7.promises.readdir(current, { withFileTypes: true });
     } catch {
       continue;
     }
     for (const entry of entries) {
       const full = path6.join(current, entry.name);
       if (entry.isDirectory()) pending.push(full);
-      else if (entry.isFile()) total += await fs6.promises.stat(full).then((stat) => stat.size, () => 0);
+      else if (entry.isFile()) total += await fs7.promises.stat(full).then((stat) => stat.size, () => 0);
     }
   }
   return total;
@@ -8705,6 +8949,7 @@ var createSharedBrowser = ({
   devServers = null,
   maxTabs = 20,
   launch = launchPersistentChrome,
+  stopChrome = closeChrome,
   now = Date.now,
   lockRetryMs = LOCK_RETRY_MS,
   restoreWindowMs = RESTORE_WINDOW_MS,
@@ -8712,7 +8957,14 @@ var createSharedBrowser = ({
   onLocked = null,
   beforeUnlock = null,
   permissionStore = null,
-  policy = null
+  policy = null,
+  log = () => {
+  },
+  retryMissingMs = RETRY_MISSING_MS,
+  retryFirstMs = RETRY_FIRST_MS,
+  retryMaxMs = RETRY_MAX_MS,
+  restartIdleWaitMs = RESTART_IDLE_WAIT_MS,
+  upgrade = {}
 } = {}) => {
   if (typeof dataDir !== "string" || dataDir.length === 0) {
     throw new Error('The saved browser profile needs OPENCHAMBER_SERVICE_DATA_DIR. Run the service from OpenChamber, or set "profile": "temporary" in config.json.');
@@ -8739,6 +8991,9 @@ var createSharedBrowser = ({
   let unreconciled = [...saved.tabs];
   let reopenDelay = null;
   let starting = null;
+  let previousExitType = null;
+  let launchedChromePath = chromePath;
+  let exitTypeLogged = false;
   let recentDrops = [];
   let browser = null;
   let stopping = false;
@@ -8755,6 +9010,13 @@ var createSharedBrowser = ({
   let reopenTimer = null;
   let admission = Promise.resolve();
   let profileSize = { bytes: null, at: -Infinity, pending: null };
+  let chromeState = "stopped";
+  let chromeInfo = null;
+  let lastLaunchError = null;
+  let retryTimer = null;
+  let retryDelay = 0;
+  let restartPromise = null;
+  const idleChecks = /* @__PURE__ */ new Set();
   const locked = () => proxy.address !== null;
   const emit = (event) => {
     for (const listener of listeners) {
@@ -8763,6 +9025,11 @@ var createSharedBrowser = ({
       } catch {
       }
     }
+  };
+  const setChromeState = (next) => {
+    if (chromeState === next) return;
+    chromeState = next;
+    emit({ type: "state", state: next });
   };
   const snapshot = () => ({
     version: STATE_VERSION,
@@ -8799,16 +9066,16 @@ var createSharedBrowser = ({
     const contents = JSON.stringify(snapshot());
     saving = saving.catch(() => {
     }).then(async () => {
-      await fs6.promises.mkdir(dataDir, { recursive: true });
+      await fs7.promises.mkdir(dataDir, { recursive: true });
       const temporary = `${statePath}.${process.pid}-${crypto6.randomBytes(4).toString("hex")}.tmp`;
-      await fs6.promises.writeFile(temporary, contents, { mode: 384 });
+      await fs7.promises.writeFile(temporary, contents, { mode: 384 });
       for (let attempt = 0; ; attempt += 1) {
         try {
-          await fs6.promises.rename(temporary, statePath);
+          await fs7.promises.rename(temporary, statePath);
           return;
         } catch (error) {
           if (attempt >= 20 || !["EPERM", "EACCES", "EBUSY"].includes(error?.code)) {
-            await fs6.promises.rm(temporary, { force: true });
+            await fs7.promises.rm(temporary, { force: true });
             throw error;
           }
           await wait3(50);
@@ -8835,6 +9102,7 @@ var createSharedBrowser = ({
       lastUsed: prior?.lastUsed || now()
     };
     records.set(info.targetId, record);
+    emit({ type: "tabs" });
     return record;
   };
   const drop = (targetId) => {
@@ -8875,15 +9143,19 @@ var createSharedBrowser = ({
       throw new Error("Chrome did not confirm that the tab closed");
     }
   };
-  const evictFor = async (owner, extra, keep = null) => {
+  const evictionPlan = (owner, extra, keep = null) => {
     const excess = records.size + extra - maxTabs;
-    if (excess <= 0) return true;
-    if (!validOwner(owner)) return false;
+    if (excess <= 0) return [];
+    if (!validOwner(owner)) return null;
     const key = ownerKey(owner);
     const guarded = protectedTargets();
     const candidates = [...records.values()].filter((record) => ownerKey(record.owner) === key && record.targetId !== keep && !guarded.has(record.targetId)).sort((a, b) => a.lastUsed - b.lastUsed);
-    if (candidates.length < excess) return false;
-    for (const record of candidates.slice(0, excess)) await confirmClose(record.targetId);
+    return candidates.length < excess ? null : candidates.slice(0, excess);
+  };
+  const evictFor = async (owner, extra, keep = null) => {
+    const plan = evictionPlan(owner, extra, keep);
+    if (!plan) return false;
+    for (const record of plan) await confirmClose(record.targetId);
     return true;
   };
   const admit = (operation) => {
@@ -8974,7 +9246,7 @@ var createSharedBrowser = ({
   };
   const enableDownloads = async (cdp) => {
     if (!downloadPath) return;
-    await fs6.promises.mkdir(downloadPath, { recursive: true });
+    await fs7.promises.mkdir(downloadPath, { recursive: true });
     await cdp.send("Browser.setDownloadBehavior", { behavior: "allowAndName", downloadPath, eventsEnabled: true });
   };
   const handleEvent = (event) => {
@@ -9100,14 +9372,14 @@ var createSharedBrowser = ({
   const reserveFreshState = async () => {
     if (stateProblemPending) {
       stateProblemPending = false;
-      await fs6.promises.rename(statePath, `${statePath}.corrupt-${Date.now()}`).catch(() => {
+      await fs7.promises.rename(statePath, `${statePath}.corrupt-${Date.now()}`).catch(() => {
       });
     }
     const proxyPort = await freePort();
     const token = crypto6.randomBytes(24).toString("hex");
-    await fs6.promises.mkdir(dataDir, { recursive: true });
+    await fs7.promises.mkdir(dataDir, { recursive: true });
     try {
-      await fs6.promises.writeFile(statePath, JSON.stringify({ ...snapshot(), proxyPort, token }), { flag: "wx", mode: 384 });
+      await fs7.promises.writeFile(statePath, JSON.stringify({ ...snapshot(), proxyPort, token }), { flag: "wx", mode: 384 });
       saved.proxyPort = proxyPort;
       saved.token = token;
     } catch (error) {
@@ -9151,7 +9423,7 @@ var createSharedBrowser = ({
     }
     if (stateProblemPending) {
       stateProblemPending = false;
-      await fs6.promises.rename(statePath, `${statePath}.corrupt-${Date.now()}`).catch(() => {
+      await fs7.promises.rename(statePath, `${statePath}.corrupt-${Date.now()}`).catch(() => {
       });
     }
     saved.proxyPort = Number(proxy.address.split(":").pop());
@@ -9163,6 +9435,9 @@ var createSharedBrowser = ({
   };
   const lost = (current) => {
     if (browser !== current) return;
+    if (!current.stopping) log(`Chrome (PID ${current.pid}) exited or its connection closed; starting it again`);
+    else log(`Chrome (PID ${current.pid}) stopped`);
+    if (chromeState !== "restarting") setChromeState(current.stopping ? "stopped" : "starting");
     clearInterval(exitPoll);
     exitPoll = null;
     browser = null;
@@ -9186,10 +9461,27 @@ var createSharedBrowser = ({
     await acquireLock();
     await onLocked?.();
     if (closed2) throw new Error("The browser is shutting down");
+    if (chromeState !== "restarting") setChromeState("starting");
     const proxyServer = `http://${proxy.address}`;
     const adopted = await adoptChrome({ profileDir, proxyServer });
     if (closed2) throw new Error("The browser is shutting down");
-    const live = adopted ?? await launch({ chromePath, profileDir, proxyServer });
+    if (!adopted) {
+      const exitType = readPreviousExitType(profileDir);
+      if (exitType !== previousExitType || !exitTypeLogged) log(`chrome: previous exit ${exitType}`);
+      previousExitType = exitType;
+      exitTypeLogged = true;
+    }
+    const launchPath = chromePath;
+    const live = adopted ?? await launch({ chromePath: launchPath, profileDir, proxyServer });
+    launchedChromePath = launchPath;
+    chromeInfo = {
+      pid: live.pid,
+      version: versionOf(live.version?.product),
+      binary: live.binary ?? guessBinary(chromePath),
+      startedAt: new Date(now()).toISOString(),
+      adopted: Boolean(adopted)
+    };
+    log(`Chrome ${chromeInfo.version ?? "of unknown version"} (PID ${live.pid}) ${adopted ? "adopted from an earlier service run" : `launched from ${chromeInfo.binary ?? "an unknown path"}`}`);
     starting = { ...live, profileDir };
     if (closed2) throw new Error("The browser is shutting down");
     const cdp = await connectCdp(live.endpoint);
@@ -9221,6 +9513,11 @@ var createSharedBrowser = ({
       lastError = null;
       starting = null;
       current.ready = true;
+      retryDelay = 0;
+      clearTimeout(retryTimer);
+      retryTimer = null;
+      setChromeState("running");
+      upgrades.start();
       emit({ type: "ready" });
       scheduleReopen();
       return current;
@@ -9230,11 +9527,33 @@ var createSharedBrowser = ({
       throw error;
     }
   };
+  const scheduleRetry = (error) => {
+    if (closed2 || !locked() || browser?.ready) return;
+    const missing = MISSING_CHROME.test(error?.message ?? "");
+    retryDelay = missing ? 0 : Math.min(retryMaxMs, retryDelay ? retryDelay * 2 : retryFirstMs);
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      void ensure().catch(() => {
+      });
+    }, missing ? retryMissingMs : retryDelay);
+    retryTimer.unref?.();
+  };
+  const failed = (error) => {
+    const message = error?.message ?? String(error);
+    if (closed2) return;
+    if (message !== lastLaunchError?.message) log(`Chrome did not start: ${message}`);
+    lastLaunchError = { at: new Date(now()).toISOString(), message };
+    if (locked()) setChromeState(MISSING_CHROME.test(message) ? "missing" : "failed");
+    else emit({ type: "state", state: chromeState });
+    scheduleRetry(error);
+  };
   const ensure = () => {
     if (closed2) return Promise.reject(new Error("The browser is shutting down"));
     if (browser?.ready && browser.cdp.isOpen) return Promise.resolve(browser);
     startPromise ??= start().catch((error) => {
       lastError = error;
+      failed(error);
       throw error;
     }).finally(() => {
       startPromise = null;
@@ -9245,19 +9564,64 @@ var createSharedBrowser = ({
     await startPromise?.catch(() => {
     });
     const current = browser;
-    if (!current) return;
+    if (!current) return true;
     current.stopping = true;
     stopping = true;
     await flush().catch(() => {
     });
-    await closeChrome(current, timeoutMs);
+    if (!await stopChrome(current, timeoutMs)) {
+      current.stopping = false;
+      stopping = false;
+      log(`Chrome (PID ${current.pid}) did not confirm that it stopped; it keeps running`);
+      return false;
+    }
     lost(current);
+    return true;
   };
   const stopApplyingPermissions = permissionStore?.onApply(async (decision) => {
     if (!browser?.cdp.isOpen) return false;
     await applyPermission(browser.cdp, decision);
     return true;
   }) ?? (() => {
+  });
+  const idleNow = () => [...idleChecks].every((check) => {
+    try {
+      return check() !== false;
+    } catch {
+      return true;
+    }
+  });
+  const controlledRestart = (reason) => {
+    restartPromise ??= (async () => {
+      const deadline = Date.now() + restartIdleWaitMs;
+      while (!closed2 && !idleNow() && Date.now() < deadline) await wait3(IDLE_POLL_MS);
+      if (closed2) return;
+      log(`Restarting Chrome: ${reason}${idleNow() ? "" : " (still busy after the longest wait)"}`);
+      return admit(async () => {
+        if (closed2) return null;
+        setChromeState("restarting");
+        try {
+          if (!await stopCurrent(15e3)) return null;
+          if (!closed2) await ensure();
+          return browser?.ready ? browser.pid : null;
+        } finally {
+          if (chromeState === "restarting") setChromeState(browser?.ready ? "running" : "failed");
+        }
+      });
+    })().finally(() => {
+      restartPromise = null;
+      if (!closed2 && browser?.ready && launchedChromePath !== chromePath) void controlledRestart("chromePath changed").catch(() => {
+      });
+    });
+    return restartPromise;
+  };
+  const upgrades = createUpgradeWatcher({
+    current: () => browser?.ready && chromeInfo?.pid === browser.pid ? { pid: browser.pid, binary: chromeInfo.binary, version: chromeInfo.version } : null,
+    restart: () => controlledRestart("Chrome was upgraded on disk"),
+    log,
+    onChange: () => emit({ type: "state", state: chromeState }),
+    now,
+    ...upgrade
   });
   const ownerTabs = (predicate) => [...records.values()].filter((record) => record.owner && predicate(record.owner));
   return {
@@ -9273,6 +9637,50 @@ var createSharedBrowser = ({
     onDenial: (listener) => proxy.onDenial(listener),
     get ready() {
       return browser?.ready === true;
+    },
+    get maxTabs() {
+      return maxTabs;
+    },
+    chromeStatus() {
+      const running = browser?.ready === true;
+      return {
+        pid: running ? browser.pid : null,
+        version: running ? chromeInfo?.version ?? null : null,
+        binary: running ? chromeInfo?.binary ?? null : guessBinary(chromePath),
+        startedAt: running ? chromeInfo?.startedAt ?? null : null,
+        previousExitType,
+        state: chromeState,
+        lastLaunchError,
+        upgrade: upgrades.state
+      };
+    },
+    whenIdle(check) {
+      idleChecks.add(check);
+      return () => idleChecks.delete(check);
+    },
+    restart(reason = "requested") {
+      return controlledRestart(reason);
+    },
+    setChromePath(next) {
+      const value = next || null;
+      if (value === chromePath) return Promise.resolve();
+      chromePath = value;
+      log(`chromePath is now ${value ?? "unset (the installed Chrome)"}`);
+      if (closed2) return Promise.resolve();
+      if (browser || startPromise) return controlledRestart("chromePath changed");
+      if (!locked()) return Promise.resolve();
+      clearTimeout(retryTimer);
+      retryTimer = null;
+      retryDelay = 0;
+      return ensure().then(() => {
+      });
+    },
+    setMaxTabs(next) {
+      if (!Number.isInteger(next) || next < 1) throw new Error("maxTabs must be a positive integer");
+      if (next === maxTabs) return;
+      maxTabs = next;
+      log(`maxTabs is now ${next}`);
+      emit({ type: "state", state: chromeState });
     },
     async ensure() {
       const current = await ensure();
@@ -9299,10 +9707,10 @@ var createSharedBrowser = ({
     targetsOf(key) {
       return [...records.values()].filter((record) => ownerKey(record.owner) === key).sort((a, b) => a.lastUsed - b.lastUsed).map(({ targetId, agentOpened }) => ({ targetId, agentOpened }));
     },
-    createTarget(owner, { background = false } = {}) {
+    createTarget(owner, { background = false, evictLater = false } = {}) {
       return admit(async () => {
         const current = await ensure();
-        if (!await evictFor(owner, 1)) throw new Error(tabLimitMessage(maxTabs));
+        if (evictLater ? !evictionPlan(owner, 1) : !await evictFor(owner, 1)) throw new Error(tabLimitMessage(maxTabs));
         hold();
         try {
           const target = await current.cdp.send("Target.createTarget", { url: "about:blank", newWindow: true, background });
@@ -9314,6 +9722,12 @@ var createSharedBrowser = ({
           release();
         }
       });
+    },
+    async whenRestored(key) {
+      while (!closed2 && restoring.tabs.some((tab) => ownerKey(tab.owner) === key) && now() <= restoring.until + restoreWindowMs) await wait3(100);
+    },
+    enforceTabLimit(owner, keep) {
+      return admit(() => evictFor(owner, 0, keep));
     },
     touch(targetId) {
       const record = records.get(targetId);
@@ -9327,6 +9741,10 @@ var createSharedBrowser = ({
       record.agentOpened = true;
       if (record.owner) void flush().catch(() => {
       });
+    },
+    expectClose(targetId, expected = true) {
+      if (expected) deliberate.add(targetId);
+      else deliberate.delete(targetId);
     },
     closeOwnerTabs(key) {
       return admit(async () => {
@@ -9385,6 +9803,9 @@ var createSharedBrowser = ({
       if (closed2) return;
       closed2 = true;
       stopApplyingPermissions();
+      upgrades.stop();
+      clearTimeout(retryTimer);
+      retryTimer = null;
       const closeStarted = Date.now();
       const left = () => Math.max(0, deadline - UNLOCK_RESERVE_MS - Date.now());
       clearTimeout(restartTimer);
@@ -9401,7 +9822,7 @@ var createSharedBrowser = ({
           stopping = true;
           await flush().catch(() => {
           });
-          if (!await closeChrome(current, left())) {
+          if (!await stopChrome(current, left())) {
             failure = new Error(`Chrome (PID ${current.pid}) did not confirm that it stopped within ${Math.round((deadline - UNLOCK_RESERVE_MS - closeStarted) / 100) / 10} s`);
           }
         }
@@ -9412,7 +9833,8 @@ var createSharedBrowser = ({
       finished = true;
       browser?.cdp.close();
       browser = null;
-      if (locked()) await Promise.resolve().then(() => beforeUnlock?.({ deadline })).catch(() => {
+      chromeState = "stopped";
+      if (locked()) await Promise.resolve().then(() => beforeUnlock?.({ deadline, failure })).catch(() => {
       });
       await proxy.close();
       if (failure) throw failure;
@@ -9649,13 +10071,13 @@ var createSurface = (runtime) => {
     return startPromise;
   };
   return {
-    async frame({ after, wait: wait5, signal }) {
+    async frame({ after, wait: wait6, signal }) {
       if (closed2) return null;
       signal?.throwIfAborted();
       await start();
       signal?.throwIfAborted();
       if (latest && latest.sequence > after) return latest;
-      if (wait5 === 0) return null;
+      if (wait6 === 0) return null;
       return new Promise((resolve, reject2) => {
         const waiter = { after, signal, resolve, reject: reject2, timer: null, onAbort: null };
         waiter.onAbort = () => {
@@ -9663,7 +10085,7 @@ var createSurface = (runtime) => {
           clearTimeout(waiter.timer);
           reject2(signal.reason ?? new DOMException("Frame request cancelled", "AbortError"));
         };
-        waiter.timer = setTimeout(() => finishWaiter(waiter, null), wait5);
+        waiter.timer = setTimeout(() => finishWaiter(waiter, null), wait6);
         waiter.timer.unref?.();
         signal?.addEventListener("abort", waiter.onAbort, { once: true });
         waiters.add(waiter);
@@ -9732,7 +10154,7 @@ var createSurface = (runtime) => {
 // src/downloads.js
 import crypto7 from "node:crypto";
 import fsSync from "node:fs";
-import fs7 from "node:fs/promises";
+import fs8 from "node:fs/promises";
 import os3 from "node:os";
 import path7 from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -9815,7 +10237,7 @@ var createDownloads = ({
   const settling = /* @__PURE__ */ new Set();
   const keyOf = (item) => downloadOwnerKey(item.owner);
   const root = () => {
-    rootPromise ??= fixedRoot ? fs7.mkdir(fixedRoot, { recursive: true }).then(() => fixedRoot) : fs7.mkdtemp(path7.join(os3.tmpdir(), "openchamber-server-browser-downloads-")).then((directory) => {
+    rootPromise ??= fixedRoot ? fs8.mkdir(fixedRoot, { recursive: true }).then(() => fixedRoot) : fs8.mkdtemp(path7.join(os3.tmpdir(), "openchamber-server-browser-downloads-")).then((directory) => {
       ownRoot = directory;
       return directory;
     });
@@ -9827,16 +10249,16 @@ var createDownloads = ({
     const contents = JSON.stringify({ version: INDEX_VERSION, items: [...items.values()] });
     saving = saving.catch(() => {
     }).then(async () => {
-      await fs7.mkdir(fixedRoot, { recursive: true });
+      await fs8.mkdir(fixedRoot, { recursive: true });
       const temporary = `${indexPath}.${process.pid}-${crypto7.randomBytes(4).toString("hex")}.tmp`;
-      await fs7.writeFile(temporary, contents, { mode: 384 });
+      await fs8.writeFile(temporary, contents, { mode: 384 });
       for (let attempt = 0; ; attempt += 1) {
         try {
-          await fs7.rename(temporary, indexPath);
+          await fs8.rename(temporary, indexPath);
           return;
         } catch (error) {
           if (attempt >= 20 || !["EPERM", "EACCES", "EBUSY"].includes(error?.code)) {
-            await fs7.rm(temporary, { force: true });
+            await fs8.rm(temporary, { force: true });
             throw error;
           }
           await wait4(50);
@@ -9873,7 +10295,7 @@ var createDownloads = ({
     return item;
   };
   const removeFile = async (id) => {
-    await fs7.rm(await filePath(id), { force: true }).catch(() => {
+    await fs8.rm(await filePath(id), { force: true }).catch(() => {
     });
   };
   const fail = (item, error) => {
@@ -9885,17 +10307,17 @@ var createDownloads = ({
   };
   const verifiedFile = async (item) => {
     if (item.state !== "done" || !count(item.totalBytes)) return null;
-    const directory = await fs7.realpath(await root()).catch(() => null);
+    const directory = await fs8.realpath(await root()).catch(() => null);
     const candidate = path7.join(await root(), item.id);
-    const stat = await fs7.lstat(candidate).catch(() => null);
+    const stat = await fs8.lstat(candidate).catch(() => null);
     if (!directory || !stat?.isFile() || stat.isSymbolicLink() || stat.size !== item.totalBytes) return null;
-    const real = await fs7.realpath(candidate).catch(() => null);
+    const real = await fs8.realpath(candidate).catch(() => null);
     return real && insideDirectory(directory, real) && path7.dirname(real) === directory ? candidate : null;
   };
   const complete = async (item) => {
     let size = null;
     try {
-      const stat = await fs7.lstat(await filePath(item.id));
+      const stat = await fs8.lstat(await filePath(item.id));
       if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("not a file");
       size = stat.size;
     } catch {
@@ -9972,12 +10394,12 @@ var createDownloads = ({
       items.delete(item.id);
       await removeFile(item.id);
     }
-    const entries = await fs7.readdir(directory, { withFileTypes: true }).catch(() => []);
+    const entries = await fs8.readdir(directory, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
       if (!entry.isFile() || entry.name === "index.json" || items.has(entry.name)) continue;
       const full = path7.join(directory, entry.name);
-      const stat = await fs7.stat(full).catch(() => null);
-      if (stat && stat.mtimeMs < cutoff) await fs7.rm(full, { force: true }).catch(() => {
+      const stat = await fs8.stat(full).catch(() => null);
+      if (stat && stat.mtimeMs < cutoff) await fs8.rm(full, { force: true }).catch(() => {
       });
     }
     if (removed.length > 0) await save();
@@ -10114,16 +10536,16 @@ var createDownloads = ({
       if (!item.owner) throw new Error("This download belongs to no chat, so it has no project folder");
       const sourcePath = await verifiedFile(item);
       if (!sourcePath) throw new Error("The downloaded file is no longer on the server");
-      const project = await fs7.realpath(item.owner.directory).catch(() => null);
+      const project = await fs8.realpath(item.owner.directory).catch(() => null);
       if (!project) throw new Error("The chat's project folder does not exist");
       const folder = path7.join(project, "downloads");
-      await fs7.mkdir(folder, { recursive: true });
-      const folderStat = await fs7.lstat(folder);
-      const realFolder = await fs7.realpath(folder);
+      await fs8.mkdir(folder, { recursive: true });
+      const folderStat = await fs8.lstat(folder);
+      const realFolder = await fs8.realpath(folder);
       if (!folderStat.isDirectory() || folderStat.isSymbolicLink() || !insideDirectory(project, realFolder)) {
         throw new Error("The project's downloads folder points outside the project");
       }
-      const source = await fs7.open(sourcePath, fs7.constants.O_RDONLY | (fs7.constants.O_NOFOLLOW ?? 0));
+      const source = await fs8.open(sourcePath, fs8.constants.O_RDONLY | (fs8.constants.O_NOFOLLOW ?? 0));
       try {
         const sourceStat = await source.stat();
         if (!sourceStat.isFile() || sourceStat.size !== item.totalBytes) throw new Error("The downloaded file changed on the server");
@@ -10133,7 +10555,7 @@ var createDownloads = ({
           const target = path7.join(realFolder, name);
           let destination;
           try {
-            destination = await fs7.open(target, "wx");
+            destination = await fs8.open(target, "wx");
           } catch (error) {
             if (error?.code === "EEXIST") continue;
             throw new Error(`The file could not be copied (${error?.code ?? error?.message ?? error})`);
@@ -10143,7 +10565,7 @@ var createDownloads = ({
           } catch (error) {
             await destination.close().catch(() => {
             });
-            await fs7.rm(target, { force: true }).catch(() => {
+            await fs8.rm(target, { force: true }).catch(() => {
             });
             throw new Error(`The file could not be copied (${error?.code ?? error?.message ?? error})`);
           }
@@ -10203,7 +10625,7 @@ var createDownloads = ({
       if (closed2) return;
       await this.finalize(options);
       closed2 = true;
-      if (ownRoot) await fs7.rm(ownRoot, { recursive: true, force: true }).catch(() => {
+      if (ownRoot) await fs8.rm(ownRoot, { recursive: true, force: true }).catch(() => {
       });
     }
   };
@@ -10216,7 +10638,6 @@ var connectSharedDownloads = (shared, downloads) => shared.subscribe((event) => 
 
 // src/browser-runtime.js
 var DOWNLOAD_BEGIN_GRACE_MS = 400;
-var BLOCKED_DENIAL_MS = 1e4;
 var BLOCKED_ERROR = /ERR_(?:TUNNEL|PROXY|CONNECTION)_/;
 var boundedText = (value, maximum = 1e3) => String(value ?? "").replace(/\s+/g, " ").trim().slice(0, maximum);
 var createTab = (targetId, sessionId, openerId) => ({
@@ -10588,7 +11009,10 @@ var createBrowserRuntime = ({
         void uploads.release(uploadOwner, current.targetId);
         contextMenu.forget(current.sessionId);
         current.url = event.params.frame.url;
-        current.blocked = event.params.frame.unreachableUrl ? runtime.blockedFor(event.params.frame.unreachableUrl) : null;
+        if (!event.params.frame.unreachableUrl || current.blockedUrl !== event.params.frame.unreachableUrl) {
+          current.blocked = null;
+          current.blockedUrl = null;
+        }
         void refreshNavigation(current);
       }
       current.compatibility.frameNavigated(event.params.frame.id);
@@ -10601,6 +11025,8 @@ var createBrowserRuntime = ({
       void refreshNavigation(current);
     }
     if (event.method === "Page.frameStartedLoading" && event.params.frameId === current.mainFrameId) {
+      if (!current.isLoading) current.navigationStartedAt = Math.min(current.navigationRequestedAt ?? Infinity, Date.now());
+      current.navigationRequestedAt = null;
       current.isLoading = true;
     }
     if (event.method === "Page.frameStoppedLoading" && event.params.frameId === current.mainFrameId) {
@@ -10746,9 +11172,9 @@ var createBrowserRuntime = ({
     });
     await startupPromise;
   };
-  const openTab = async ({ background = false } = {}) => {
+  const openTab = async ({ background = false, evictLater = false } = {}) => {
     await ensureStarted();
-    const creation = (shared ? shared.createTarget(owner, { background }).then((targetId) => ({ targetId })) : cdp.send("Target.createTarget", { url: "about:blank", browserContextId: contextId, newWindow: true, background })).then((target) => {
+    const creation = (shared ? shared.createTarget(owner, { background, evictLater }).then((targetId) => ({ targetId })) : cdp.send("Target.createTarget", { url: "about:blank", browserContextId: contextId, newWindow: true, background })).then((target) => {
       if (typeof target.targetId !== "string") throw new Error("Chrome returned no page target id");
       if (background && !shared) backgroundTargets.add(target.targetId);
       return target;
@@ -10764,6 +11190,10 @@ var createBrowserRuntime = ({
     if (dead) throw dead;
     if (shared && !activeTab()) {
       await ensureStarted();
+      if (!latestTab()) {
+        await shared.whenRestored?.(key);
+        for (const { targetId } of shared.targetsOf(key)) await attachTab(targetId).catch(() => null);
+      }
       const latest = latestTab();
       if (latest) await activate(latest);
     }
@@ -10797,8 +11227,26 @@ var createBrowserRuntime = ({
     const page = await runtime.ensurePage();
     return devtools?.targetId === page.targetId ? devtools.page : page;
   };
-  runtime.blockedFor = (target, errorText2 = null) => {
-    if (errorText2 !== null && !BLOCKED_ERROR.test(errorText2)) return null;
+  runtime.markNavigation = (target) => {
+    const current = typeof target === "string" ? tabs.get(target) : target;
+    const at = Date.now();
+    if (current) {
+      current.navigationRequestedAt = at;
+      current.navigationStartedAt = at;
+    }
+    return at;
+  };
+  runtime.navigationBlocked = (targetId, target, errorText2, since) => {
+    const message = runtime.blockedFor(target, errorText2, since);
+    const current = tabs.get(targetId);
+    if (message && current) {
+      current.blocked = message;
+      current.blockedUrl = target;
+    }
+    return message;
+  };
+  runtime.blockedFor = (target, errorText2, since) => {
+    if (typeof since !== "number" || typeof errorText2 !== "string" || !BLOCKED_ERROR.test(errorText2)) return null;
     let url;
     try {
       url = new URL(target);
@@ -10808,25 +11256,41 @@ var createBrowserRuntime = ({
     const host = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
     const port = Number(url.port || (url.protocol === "https:" ? 443 : 80));
     const denials = shared ? shared.recentDenials?.() ?? [] : proxy.recentDenials();
-    const denial = denials.find((entry) => entry.grantable && entry.host === host && entry.port === port && Date.now() - entry.at <= BLOCKED_DENIAL_MS);
-    return denial ? blockedMessage(denial, proxyPolicy.configPath) : null;
+    const at = Date.now();
+    const matches = denials.filter((entry) => entry.host === host && entry.port === port && entry.at >= since && entry.at <= at);
+    if (matches.length === 0 || matches.some((entry) => !entry.grantable)) return null;
+    return blockedMessage(matches[0], proxyPolicy.configPath);
   };
   runtime.agentOpenPage = async (tabId) => {
+    if (shared) await ensureStarted();
+    const known = new Set(tabs.keys());
     const current = await agentTab(tabId);
     if (tabId !== void 0) return useTab(current);
     const untouched = current.url === "about:blank" && !current.canGoBack && !current.canGoForward;
-    const opened = untouched ? current : await openTab({ background: true });
+    const opened = untouched ? current : await openTab({ background: true, evictLater: true });
     agentTargets.delete(opened.targetId);
     agentTargets.add(opened.targetId);
     shared?.markAgentOpened(opened.targetId);
-    return { ...useTab(opened), created: opened !== current };
+    return { ...useTab(opened), created: !known.has(opened.targetId) };
+  };
+  runtime.settleTabLimit = async (targetId) => {
+    await shared?.enforceTabLimit(owner, targetId);
+  };
+  const closeTarget = async (targetId) => {
+    shared?.expectClose(targetId);
+    try {
+      await cdp.send("Target.closeTarget", { targetId });
+    } catch (error) {
+      shared?.expectClose(targetId, false);
+      throw error;
+    }
   };
   runtime.agentCloseTab = async (tabId) => {
     const targetId = tabId ?? [...agentTargets].at(-1);
     if (targetId === void 0) throw new Error("The agent has no tab of its own open in this chat's browser; browser.close closes only tabs browser.open opened.");
     if (!tabs.has(targetId)) throw new Error(`This chat's browser has no tab ${JSON.stringify(String(targetId))}. Use an id from browser.snapshot's tabs.`);
     if (!agentTargets.has(targetId)) throw new Error(`Tab ${JSON.stringify(targetId)} was not opened by the agent, so it stays open; browser.close closes only tabs browser.open opened.`);
-    await cdp.send("Target.closeTarget", { targetId });
+    await closeTarget(targetId);
     removeTab(targetId);
     return targetId;
   };
@@ -10891,6 +11355,13 @@ var createBrowserRuntime = ({
     const preset = presetViewport(mode);
     return preset ? runtime.configureViewport({ mode: "fixed", source: "agent", ...preset }) : runtime.configureViewport({ mode: "auto", source: "agent", mobile: false });
   };
+  runtime.releasePanel = async () => {
+    if (!viewportConfig.panel) return false;
+    viewportConfig = { ...viewportConfig, panel: null };
+    if (viewportConfig.mode === "auto") await applyViewportToTabs();
+    await devtools?.resize(devtoolsSize());
+    return true;
+  };
   runtime.setPanelSize = async (size) => {
     viewportConfig = { ...viewportConfig, panel: { width: size.width, height: size.height } };
     requestedScale = viewerScale(size.scale);
@@ -10929,7 +11400,7 @@ var createBrowserRuntime = ({
         await activate(selected);
         return;
       }
-      await cdp.send("Target.closeTarget", { targetId: selected.targetId });
+      await closeTarget(selected.targetId);
       removeTab(selected.targetId);
       return;
     }
@@ -10940,13 +11411,11 @@ var createBrowserRuntime = ({
       const url = new URL(parameters.url);
       if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("Open an absolute http(s) URL");
       runtime.clearConsoleProblems();
+      const startedAt = runtime.markNavigation(current);
       const result = await send("Page.navigate", { url: url.href });
       if (result.errorText) {
-        const blocked = runtime.blockedFor(url.href, result.errorText);
-        if (blocked) {
-          current.blocked = blocked;
-          throw new Error(blocked);
-        }
+        const blocked = runtime.navigationBlocked(page.targetId, url.href, result.errorText, startedAt);
+        if (blocked) throw new Error(blocked);
         throw new Error(`Navigation failed: ${result.errorText}`);
       }
     } else if (name === "back" || name === "forward") {
@@ -11193,12 +11662,12 @@ var agentInstructions = (profile) => [
 ].join("\n");
 
 // src/config-watch.js
-import fs9 from "node:fs";
+import fs10 from "node:fs";
 import path8 from "node:path";
 
 // src/dev-servers.js
 import { spawn as spawnProcess } from "node:child_process";
-import fs8 from "node:fs/promises";
+import fs9 from "node:fs/promises";
 var SCAN_TIMEOUT_MS = 2500;
 var CACHE_TTL_MS = 3e3;
 var IGNORED_PORTS = /* @__PURE__ */ new Set([22, 53, 445, 631, 3306, 5432, 6379, 9229, 27017]);
@@ -11310,7 +11779,7 @@ var runCommand = (spawn3, command, args) => new Promise((resolve) => {
 var createDevServerScanner = ({
   platform = process.platform,
   spawn: spawn3 = spawnProcess,
-  files = fs8,
+  files = fs9,
   selfPid = process.pid,
   hostPid = process.ppid,
   now = Date.now
@@ -11358,8 +11827,8 @@ var createDevServerScanner = ({
       return devServerGrants(listeners, (listener) => listener.pid === null || excluded.has(listener.pid));
     }
     if (platform !== "linux") return [];
-    const tables = await Promise.all([["/proc/net/tcp", 4], ["/proc/net/tcp6", 6]].map(async ([path10, family]) => {
-      const table = await files.readFile(path10, "utf8").catch(() => null);
+    const tables = await Promise.all([["/proc/net/tcp", 4], ["/proc/net/tcp6", 6]].map(async ([path12, family]) => {
+      const table = await files.readFile(path12, "utf8").catch(() => null);
       return table === null ? null : parseProcListeners(table, family);
     }));
     if (tables.every((table) => table === null)) return [];
@@ -11383,8 +11852,9 @@ var createDevServerScanner = ({
 var POLL_MS = 1e3;
 var DEBOUNCE_MS = 300;
 var errorText = (error) => error instanceof Error ? error.message : String(error);
-var createLivePolicy = ({ createScanner = createDevServerScanner } = {}) => {
-  const policy = { grants: [], configPath: null, devServerGrants: null };
+var createLivePolicy = ({ createScanner = createDevServerScanner, now = Date.now } = {}) => {
+  const policy = { grants: [], configPath: null, devServerGrants: null, grantsChangedAt: null };
+  let allowlist = null;
   let scanner = null;
   return {
     policy,
@@ -11392,6 +11862,9 @@ var createLivePolicy = ({ createScanner = createDevServerScanner } = {}) => {
       if (config.discoverDevServers && !scanner) scanner = createScanner();
       if (!config.discoverDevServers) scanner = null;
       const current = scanner;
+      const nextAllowlist = JSON.stringify([config.allowedOrigins, config.allowedNetworks, config.discoverDevServers]);
+      if (allowlist !== null && nextAllowlist !== allowlist) policy.grantsChangedAt = now();
+      allowlist = nextAllowlist;
       policy.grants = [...originGrants(config.allowedOrigins), ...networkGrants(config.allowedNetworks)];
       policy.configPath = config.configPath;
       policy.devServerGrants = current ? () => current.grants() : null;
@@ -11411,7 +11884,7 @@ var createConfigWatcher = ({
   const extensionPath = configPath ?? path8.join(extensionRootFrom(entryUrl), "config.json");
   const dataPath = !configPath && dataDir ? path8.join(dataDir, "config.json") : null;
   const candidates = [dataPath, extensionPath].filter(Boolean);
-  const pick = () => dataPath && (fs9.existsSync(dataPath) || !fs9.existsSync(extensionPath)) ? dataPath : extensionPath;
+  const pick = () => dataPath && (fs10.existsSync(dataPath) || !fs10.existsSync(extensionPath)) ? dataPath : extensionPath;
   const listeners = /* @__PURE__ */ new Set();
   const errorListeners = /* @__PURE__ */ new Set();
   let current = null;
@@ -11468,7 +11941,7 @@ var createConfigWatcher = ({
     timer.unref?.();
   };
   load();
-  for (const candidate of candidates) fs9.watchFile(candidate, { interval: pollMs, persistent: false }, schedule);
+  for (const candidate of candidates) fs10.watchFile(candidate, { interval: pollMs, persistent: false }, schedule);
   return {
     get config() {
       return current;
@@ -11500,7 +11973,7 @@ var createConfigWatcher = ({
     close() {
       closed2 = true;
       clearTimeout(timer);
-      for (const candidate of candidates) fs9.unwatchFile(candidate, schedule);
+      for (const candidate of candidates) fs10.unwatchFile(candidate, schedule);
     }
   };
 };
@@ -11531,7 +12004,8 @@ var setupMessage = (error, configPath) => {
   if (full === null || full.length <= SERVICE_STATUS_MESSAGE_MAX) return full;
   return describe(text2, SHORT_CONFIG).slice(0, SERVICE_STATUS_MESSAGE_MAX);
 };
-var createSetupNotice = ({ host, configPath }) => {
+var createSetupNotice = ({ host, configPath, onChange = () => {
+} }) => {
   let wanted;
   let sent;
   let queue = Promise.resolve();
@@ -11547,6 +12021,7 @@ var createSetupNotice = ({ host, configPath }) => {
     }
   };
   const show = (message) => {
+    if (message !== wanted && (message !== null || wanted !== void 0)) onChange(message);
     wanted = message;
     queue = queue.then(sync);
     return queue;
@@ -11562,33 +12037,234 @@ var createSetupNotice = ({ host, configPath }) => {
   };
 };
 
-// src/service.js
-import crypto11 from "node:crypto";
-import http2 from "node:http";
-import net4 from "node:net";
-
-// src/handback-wait.js
-import crypto9 from "node:crypto";
-var PROCESS_ID = crypto9.randomUUID();
-var closed = (id) => ({ id, fired: true, summary: "The server browser of this chat closed before the user handed it back." });
-var startHandbackWait = (runtime, { type, session }) => {
-  if (type !== "handback") return { ok: false, error: `This service has no wait "${type}".` };
-  const scope = runtime.state().scopes.find((candidate) => candidate.sessionId === session.id && (session.directory === null || candidate.directory === session.directory));
-  if (!scope) return { ok: false, error: "This chat has no server browser yet. Open the page the user needs first." };
-  return { ok: true, state: { process: runtime.identity || PROCESS_ID, scope: scope.id, handbacks: scope.handbacks } };
+// src/service-log.js
+import fs11 from "node:fs";
+import path9 from "node:path";
+var SERVICE_LOG_MAX_BYTES = 1024 * 1024;
+var PENDING_MAX = 200;
+var createServiceLog = ({ dataDir, maxBytes = SERVICE_LOG_MAX_BYTES, now = Date.now }) => {
+  const filePath = path9.join(dataDir, "service.log");
+  let pending = [];
+  let opened = false;
+  let closed2 = false;
+  const write = (line) => {
+    try {
+      let size = 0;
+      try {
+        size = fs11.statSync(filePath).size;
+      } catch {
+      }
+      if (size > 0 && size + Buffer.byteLength(line) > maxBytes) fs11.renameSync(filePath, `${filePath}.1`);
+      fs11.appendFileSync(filePath, line, { mode: 384 });
+    } catch {
+    }
+  };
+  return {
+    filePath,
+    log(message) {
+      if (closed2) return;
+      const line = `${new Date(now()).toISOString()} ${String(message).replace(/\s*\r?\n\s*/g, " ")}
+`;
+      if (opened) write(line);
+      else if (pending.length < PENDING_MAX) pending.push(line);
+    },
+    open() {
+      if (opened) return;
+      opened = true;
+      try {
+        fs11.mkdirSync(dataDir, { recursive: true });
+      } catch {
+      }
+      for (const line of pending) write(line);
+      pending = [];
+    },
+    close() {
+      closed2 = true;
+      pending = [];
+    }
+  };
 };
-var checkHandbackWait = (runtime, { id, state }) => {
-  if (state?.process !== (runtime.identity || PROCESS_ID)) return closed(id);
-  const scope = runtime.handbackScope?.(state.scope) ?? runtime.state().scopes.find((candidate) => candidate.id === state.scope);
-  if (!scope) return closed(id);
-  if (scope.handbacks > state.handbacks) return { id, fired: true, summary: "The user handed the server browser back." };
-  return { id, fired: false };
+var DENIAL_WINDOW_MS = 6e4;
+var DENIAL_LINES_PER_WINDOW = 10;
+var DENIAL_ORIGINS_KEPT = 256;
+var createDenialLog = ({ log, now = Date.now, windowMs = DENIAL_WINDOW_MS, maxLines = DENIAL_LINES_PER_WINDOW, maxOrigins = DENIAL_ORIGINS_KEPT }) => {
+  const loggedAt = /* @__PURE__ */ new Map();
+  let windowStart = -Infinity;
+  let lines = 0;
+  let suppressed = 0;
+  const flush = () => {
+    if (suppressed > 0) log(`${suppressed} more denials suppressed`);
+    suppressed = 0;
+  };
+  return {
+    get origins() {
+      return loggedAt.size;
+    },
+    record(denial) {
+      const at = now();
+      if (at - windowStart >= windowMs) {
+        flush();
+        windowStart = at;
+        lines = 0;
+      }
+      for (const [origin, time2] of loggedAt) {
+        if (at - time2 < windowMs) break;
+        loggedAt.delete(origin);
+      }
+      if (loggedAt.has(denial.origin)) return;
+      if (lines >= maxLines) {
+        suppressed += 1;
+        return;
+      }
+      lines += 1;
+      loggedAt.set(denial.origin, at);
+      if (loggedAt.size > maxOrigins) loggedAt.delete(loggedAt.keys().next().value);
+      log(`proxy: denied ${denial.origin} (${denial.reason})`);
+    },
+    flush
+  };
+};
+
+// src/status-file.js
+import crypto9 from "node:crypto";
+import fs12 from "node:fs";
+import path10 from "node:path";
+var STATUS_DEBOUNCE_MS = 1e3;
+var STATUS_INTERVAL_MS = 6e4;
+var wait5 = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+var writeFileAtomic = async (filePath, contents) => {
+  const temporary = `${filePath}.${process.pid}-${crypto9.randomBytes(4).toString("hex")}.tmp`;
+  await fs12.promises.writeFile(temporary, contents, { mode: 384 });
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await fs12.promises.rename(temporary, filePath);
+      return;
+    } catch (error) {
+      if (attempt >= 20 || !["EPERM", "EACCES", "EBUSY"].includes(error?.code)) {
+        await fs12.promises.rm(temporary, { force: true });
+        throw error;
+      }
+      await wait5(50);
+    }
+  }
+};
+var packageVersion = () => {
+  try {
+    return JSON.parse(fs12.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version ?? null;
+  } catch {
+    return null;
+  }
+};
+var collectStatus = async ({
+  shared,
+  sources = {},
+  version = null,
+  service,
+  readMemory = null,
+  now = Date.now
+}) => {
+  const chrome = shared.chromeStatus();
+  const { owners, unassigned } = shared.owners();
+  let pssBytes = null;
+  if (chrome.pid && readMemory) {
+    try {
+      pssBytes = (await readMemory([chrome.pid]))?.get(chrome.pid) ?? null;
+    } catch {
+    }
+  }
+  const safe = (source, fallback) => {
+    try {
+      return source ? source() ?? fallback : fallback;
+    } catch {
+      return fallback;
+    }
+  };
+  return {
+    version,
+    updatedAt: new Date(now()).toISOString(),
+    service,
+    chrome: {
+      pid: chrome.pid,
+      version: chrome.version,
+      binary: chrome.binary,
+      startedAt: chrome.startedAt,
+      previousExitType: chrome.previousExitType ?? null,
+      state: chrome.state
+    },
+    lastLaunchError: chrome.lastLaunchError,
+    config: safe(sources.config, null),
+    recentDenials: safe(sources.denials, []),
+    tabs: {
+      total: owners.reduce((sum, owner) => sum + owner.tabs, 0) + unassigned,
+      maxTabs: shared.maxTabs ?? null,
+      byChat: owners.map(({ directory, sessionId, tabs }) => ({ directory, sessionId, tabs })),
+      unassigned
+    },
+    memory: { pssBytes },
+    upgrade: chrome.upgrade
+  };
+};
+var createStatusFile = ({
+  dataDir,
+  collect,
+  debounceMs = STATUS_DEBOUNCE_MS,
+  intervalMs = STATUS_INTERVAL_MS
+}) => {
+  const filePath = path10.join(dataDir, "status.json");
+  let timer = null;
+  let interval = null;
+  let opened = false;
+  let closed2 = false;
+  let writing = Promise.resolve();
+  const write = () => {
+    clearTimeout(timer);
+    timer = null;
+    writing = writing.catch(() => {
+    }).then(async () => {
+      const contents = `${JSON.stringify(await collect(), null, 2)}
+`;
+      await fs12.promises.mkdir(dataDir, { recursive: true });
+      await writeFileAtomic(filePath, contents);
+    });
+    return writing;
+  };
+  return {
+    filePath,
+    open() {
+      if (opened || closed2) return;
+      opened = true;
+      void write().catch(() => {
+      });
+      interval = setInterval(() => {
+        void write().catch(() => {
+        });
+      }, intervalMs);
+      interval.unref?.();
+    },
+    changed() {
+      if (!opened || closed2 || timer) return;
+      timer = setTimeout(() => {
+        void write().catch(() => {
+        });
+      }, debounceMs);
+      timer.unref?.();
+    },
+    async close() {
+      if (closed2) return;
+      closed2 = true;
+      clearInterval(interval);
+      clearTimeout(timer);
+      timer = null;
+      if (opened) await write().catch(() => {
+      });
+    }
+  };
 };
 
 // src/status-section.js
 import { spawn as spawnProcess2 } from "node:child_process";
 import crypto10 from "node:crypto";
-import fs10 from "node:fs/promises";
+import fs13 from "node:fs/promises";
 
 // src/scope-label.js
 var scopeLabel = (scope) => {
@@ -11650,7 +12326,7 @@ var parsePs = (output) => {
   }
   return processes;
 };
-var createMemoryReader = ({ platform = process.platform, spawn: spawn3 = spawnProcess2, files = fs10 } = {}) => async (roots) => {
+var createMemoryReader = ({ platform = process.platform, spawn: spawn3 = spawnProcess2, files = fs13 } = {}) => async (roots) => {
   if (platform === "darwin") {
     const output2 = await runCommand(spawn3, "top", ["-l", "1", "-stats", "pid,ppid,mem"]);
     return output2 === null ? null : treeBytes(parseTop(output2), roots);
@@ -11783,6 +12459,29 @@ var createStatusSection = ({ runtime, readMemory = createMemoryReader(), now = D
 };
 
 // src/service.js
+import crypto12 from "node:crypto";
+import http2 from "node:http";
+import net4 from "node:net";
+
+// src/handback-wait.js
+import crypto11 from "node:crypto";
+var PROCESS_ID = crypto11.randomUUID();
+var closed = (id) => ({ id, fired: true, summary: "The server browser of this chat closed before the user handed it back." });
+var startHandbackWait = (runtime, { type, session }) => {
+  if (type !== "handback") return { ok: false, error: `This service has no wait "${type}".` };
+  const scope = runtime.state().scopes.find((candidate) => candidate.sessionId === session.id && (session.directory === null || candidate.directory === session.directory));
+  if (!scope) return { ok: false, error: "This chat has no server browser yet. Open the page the user needs first." };
+  return { ok: true, state: { process: runtime.identity || PROCESS_ID, scope: scope.id, handbacks: scope.handbacks } };
+};
+var checkHandbackWait = (runtime, { id, state }) => {
+  if (state?.process !== (runtime.identity || PROCESS_ID)) return closed(id);
+  const scope = runtime.handbackScope?.(state.scope) ?? runtime.state().scopes.find((candidate) => candidate.id === state.scope);
+  if (!scope) return closed(id);
+  if (scope.handbacks > state.handbacks) return { id, fired: true, summary: "The user handed the server browser back." };
+  return { id, fired: false };
+};
+
+// src/service.js
 var BODY_MAX_BYTES = 17 * 1024 * 1024;
 var json = (response, status, body) => {
   const bytes = Buffer.from(JSON.stringify(body));
@@ -11801,7 +12500,7 @@ var authorized = (request, token) => {
   if (typeof header !== "string" || !header.startsWith("Bearer ")) return false;
   const provided = Buffer.from(header.slice(7));
   const expected = Buffer.from(token);
-  return provided.length === expected.length && crypto11.timingSafeEqual(provided, expected);
+  return provided.length === expected.length && crypto12.timingSafeEqual(provided, expected);
 };
 var withScheme = (address) => {
   if (/^[a-z][a-z\d+.-]*:\/\//i.test(address)) return address;
@@ -12028,7 +12727,7 @@ var createService = ({ runtime, token, port = 0 }) => {
     if (request.method === "POST" && url.pathname === WAITS_CHECK_PATH) {
       const parsed = readWaitCheckRequest(await readBody(request));
       if (!parsed) return text(response, 400, "Invalid wait check request\n");
-      return json(response, 200, { results: parsed.waits.map((wait5) => checkHandbackWait(runtime, wait5)) });
+      return json(response, 200, { results: parsed.waits.map((wait6) => checkHandbackWait(runtime, wait6)) });
     }
     if (url.pathname === "/status" && request.method === "GET") {
       return json(response, 200, await status.view(url.searchParams.get("directory") || null));
@@ -12234,9 +12933,9 @@ var createService = ({ runtime, token, port = 0 }) => {
     }
     if (request.method === "GET" && url.pathname === SURFACE_FRAME_PATH) {
       const after = queryInteger(url, "after", 0, Number.MAX_SAFE_INTEGER);
-      const wait5 = queryInteger(url, "wait", 0, SURFACE_FRAME_WAIT_MS);
-      if (after === null || wait5 === null) return text(response, 400, "Invalid frame query\n");
-      const frame = await runtime.surfaceFrame({ after, wait: wait5, signal });
+      const wait6 = queryInteger(url, "wait", 0, SURFACE_FRAME_WAIT_MS);
+      if (after === null || wait6 === null) return text(response, 400, "Invalid frame query\n");
+      const frame = await runtime.surfaceFrame({ after, wait: wait6, signal });
       if (!frame) {
         response.writeHead(204);
         return response.end();
@@ -12386,12 +13085,16 @@ var createSharedWithDownloads = (options) => {
   });
   const shared = createSharedBrowser({
     ...options,
-    downloadPath: options.dataDir ? path9.join(options.dataDir, "downloads") : null,
+    downloadPath: options.dataDir ? path11.join(options.dataDir, "downloads") : null,
     onLocked: () => {
       options.permissionStore?.open();
       downloads.open();
+      options.onLocked?.();
     },
-    beforeUnlock: (finalization) => downloads.finalize(finalization)
+    beforeUnlock: async (finalization) => {
+      await downloads.finalize(finalization);
+      await options.beforeUnlock?.(finalization);
+    }
   });
   connectSharedDownloads(shared, downloads);
   return { shared, downloads };
@@ -12400,9 +13103,7 @@ var PROFILE_RESTART_MESSAGE = "config.profile changed; restart the extension to 
 var startService = async ({
   env = process.env,
   configPath,
-  runtime,
-  log = () => {
-  }
+  runtime
 } = {}) => {
   const token = env.OPENCHAMBER_SERVICE_TOKEN;
   if (typeof token !== "string" || token.length === 0) {
@@ -12410,20 +13111,29 @@ var startService = async ({
   }
   const dataDir = env.OPENCHAMBER_SERVICE_DATA_DIR || null;
   const host = env[OPENCHAMBER_HOST_CALLBACK_URL_ENV] ? createServiceHost({ env }) : null;
+  const serviceLog = dataDir && !runtime ? createServiceLog({ dataDir }) : null;
+  const log = serviceLog ? serviceLog.log : () => {
+  };
+  let statusFile = null;
+  let denialLog = null;
+  const version = packageVersion();
+  const serviceStartedAt = (/* @__PURE__ */ new Date()).toISOString();
+  log(`Service ${version ?? ""} starting (PID ${process.pid})`);
   const watcher = createConfigWatcher({ entryUrl: import.meta.url, dataDir, configPath: configPath ?? null, log });
   const config = watcher.config;
-  const notice = host ? createSetupNotice({ host, configPath: () => watcher.state().path }) : null;
-  let configNotice = false;
-  const showConfigNotice = (error) => {
-    configNotice = true;
-    void notice?.report(error);
+  const notice = host ? createSetupNotice({ host, configPath: () => watcher.state().path, onChange: (message) => log(message ? `Setup notice: ${message}` : "Setup notice cleared") }) : null;
+  let configProblem = null;
+  let chromeProblem = null;
+  const syncNotice = () => {
+    const problem = configProblem ?? chromeProblem;
+    void (problem ? notice?.report(problem) : notice?.clear());
   };
-  if (!watcher.state().valid) showConfigNotice(new Error(watcher.state().error));
+  const statusChanged = () => statusFile?.changed();
+  if (!watcher.state().valid) configProblem = new Error(watcher.state().error);
   watcher.onError((error) => {
-    if (error) return showConfigNotice(error);
-    if (!configNotice) return;
-    configNotice = false;
-    void notice?.clear();
+    configProblem = error ?? (watcher.config.profile !== watcher.startupProfile ? new Error(PROFILE_RESTART_MESSAGE) : null);
+    syncNotice();
+    statusChanged();
   });
   const live = createLivePolicy();
   live.apply(config);
@@ -12431,21 +13141,62 @@ var startService = async ({
   });
   const marks = host ? createSessionMarks({ host }) : null;
   const persistent = !runtime && config.profile === "persistent";
-  const permissionStore = persistent && dataDir ? createPermissionStore({ filePath: path9.join(dataDir, "permissions.json"), defaults: config.permissions, deferred: true }) : null;
+  const permissionStore = persistent && dataDir ? createPermissionStore({ filePath: path11.join(dataDir, "permissions.json"), defaults: config.permissions, deferred: true }) : null;
   const { shared, downloads } = persistent ? createSharedWithDownloads({
     ...config,
     policy: live.policy,
     dataDir: env.OPENCHAMBER_SERVICE_DATA_DIR,
     permissionStore,
+    log,
+    onLocked: () => {
+      serviceLog?.open();
+      statusFile?.open();
+    },
+    beforeUnlock: async ({ failure }) => {
+      denialLog?.flush();
+      log(failure ? `Service stopped: ${failure.message}` : "Service stopped");
+      await statusFile?.close();
+      serviceLog?.close();
+    },
     ...notice ? { launch: (options) => launchPersistentChrome(options).catch((error) => {
-      notice.report(error);
+      chromeProblem = error;
+      syncNotice();
       throw error;
     }) } : {}
   }) : { shared: null, downloads: null };
-  if (notice && shared) shared.subscribe((event) => {
-    if (event.type === "ready" && !configNotice) notice.clear();
-  });
-  else if (!configNotice) notice?.clear();
+  if (notice && shared) {
+    shared.subscribe((event) => {
+      if (event.type !== "ready" || !chromeProblem) return;
+      chromeProblem = null;
+      syncNotice();
+    });
+  }
+  syncNotice();
+  if (shared) {
+    const readMemory = createMemoryReader();
+    statusFile = createStatusFile({
+      dataDir,
+      collect: () => collectStatus({
+        shared,
+        version,
+        service: { pid: process.pid, startedAt: serviceStartedAt },
+        readMemory,
+        sources: {
+          config: () => {
+            const state = watcher.state();
+            return { ...state, loadedAt: state.loadedAt === null ? null : new Date(state.loadedAt).toISOString(), maxTabs: watcher.config.maxTabs };
+          },
+          denials: () => shared.recentDenials()
+        }
+      })
+    });
+    shared.subscribe(statusChanged);
+    denialLog = createDenialLog({ log });
+    shared.onDenial((denial) => {
+      denialLog.record(denial);
+      statusChanged();
+    });
+  }
   if (dataDir && !runtime && !shared) await sweepUploads(dataDir);
   const uploads = runtime ? null : createUploads({ dataDir, maxBytes: config.maxUploadBytes });
   const browserRuntime = runtime ?? createBrowserManager({
@@ -12464,15 +13215,14 @@ var startService = async ({
     uploads?.setMaxBytes(next.maxUploadBytes);
     downloads?.setLimits({ maxAgeDays: next.downloadsMaxAgeDays, maxBytes: next.downloadsMaxBytes });
     if (JSON.stringify(next.permissions) !== JSON.stringify(previous.permissions)) void permissionStore?.setDefaults(next.permissions);
-    if (next.maxTabs !== previous.maxTabs) shared?.setMaxTabs?.(next.maxTabs);
-    if (next.chromePath !== previous.chromePath) shared?.setChromePath?.(next.chromePath);
+    if (next.maxTabs !== previous.maxTabs) shared?.setMaxTabs(next.maxTabs);
+    if (next.chromePath !== previous.chromePath) void shared?.setChromePath(next.chromePath).catch(() => {
+    });
     if (next.profile !== previous.profile) {
-      if (next.profile !== watcher.startupProfile) showConfigNotice(new Error(PROFILE_RESTART_MESSAGE));
-      else if (configNotice) {
-        configNotice = false;
-        void notice?.clear();
-      }
+      configProblem = next.profile !== watcher.startupProfile ? new Error(PROFILE_RESTART_MESSAGE) : null;
+      syncNotice();
     }
+    statusChanged();
   });
   service.configState = () => watcher.state();
   try {
@@ -12495,16 +13245,18 @@ var startService = async ({
     watcher.close();
     const deadline = Date.now() + SHUTDOWN_DEADLINE_MS;
     uploads?.stop();
+    log("Service stopping");
     const [closing] = await Promise.allSettled([closeService({ deadline })]);
     await Promise.allSettled([
       downloads?.close({ deadline }),
-      uploads?.close({ timeoutMs: Math.max(0, deadline - Date.now()) })
+      uploads?.close({ timeoutMs: Math.max(0, deadline - Date.now()) }),
+      statusFile?.close()
     ]);
     if (closing.status === "rejected") throw closing.reason;
   };
   return service;
 };
-var isMain = process.argv[1] && path9.resolve(process.argv[1]) === fileURLToPath2(import.meta.url);
+var isMain = process.argv[1] && path11.resolve(process.argv[1]) === fileURLToPath2(import.meta.url);
 if (isMain) {
   startService().then((service) => {
     let stopping = false;

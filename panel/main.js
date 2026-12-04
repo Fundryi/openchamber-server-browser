@@ -2945,9 +2945,10 @@ ${tab.url}`;
     let statusMessage = "";
     let statusTitle = "Click or type in the page to take control. Enter an address and press Enter to navigate.";
     const notice = state?.notice ? `${scopeLabel(state.notice)}: ${state.notice.message}` : null;
-    if (commandError || serviceError || notice || selected?.nativeSelectCompatibilityError) {
+    const shownCommandError = commandError === blocked || commandError?.startsWith("blocked: ") ? null : commandError;
+    if (shownCommandError || serviceError || notice || selected?.nativeSelectCompatibilityError) {
       statusState = "error";
-      statusMessage = commandError ?? serviceError ?? notice ?? selected.nativeSelectCompatibilityError;
+      statusMessage = shownCommandError ?? serviceError ?? notice ?? selected.nativeSelectCompatibilityError;
       statusTitle = statusMessage;
     } else if (!selected) {
       statusState = "waiting";

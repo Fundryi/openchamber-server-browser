@@ -131,26 +131,31 @@ export const createBrowserActions = (runtime) => async (action, parameters, sign
     const url = new URL(parameters.url);
     if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('Open an absolute http(s) URL');
     const page = await runtime.agentOpenPage(parameters.tabId);
-    if (parameters.viewport) await runtime.applyAgentViewport(parameters.viewport);
-    runtime.clearConsoleProblems(page.targetId);
-    const load = startLoadWait(page, OPEN_SETTLE_MS, signal);
-    let navigation;
+    let load = null;
+    let result;
     try {
-      navigation = await withAbort(signal, page.cdp.sendSession(page.sessionId, 'Page.navigate', { url: url.href }));
+      if (parameters.viewport) await runtime.applyAgentViewport(parameters.viewport);
+      runtime.clearConsoleProblems(page.targetId);
+      load = startLoadWait(page, OPEN_SETTLE_MS, signal);
+      const startedAt = runtime.markNavigation?.(page.targetId) ?? Date.now();
+      const navigation = await withAbort(signal, page.cdp.sendSession(page.sessionId, 'Page.navigate', { url: url.href }));
       if (navigation.errorText) {
-        const blocked = runtime.blockedFor?.(url.href, navigation.errorText) ?? null;
+        const blocked = runtime.navigationBlocked?.(page.targetId, url.href, navigation.errorText, startedAt) ?? null;
         throw Object.assign(new Error(blocked ?? `Navigation failed: ${navigation.errorText}`), blocked ? { kind: 'blocked' } : {});
       }
+      const settled = await load.promise && await waitForQuiet(page, OPEN_QUIET_MAX_MS, signal);
+      load = null;
+      const info = await readPageInfo(page, signal);
+      result = { ...info, opened: true, settled, viewport: viewportSummary(runtime.viewport), tabId: page.targetId };
     } catch (error) {
-      await load.cancel();
+      await load?.cancel();
       if (!page.created) throw error;
       const tabClosed = await runtime.agentCloseTab(page.targetId).then(() => true, () => false);
       if (!tabClosed || !(error instanceof Error) || error instanceof DOMException) throw error;
       throw Object.assign(new Error(`${error.message} The tab this open created was closed.`), error.kind ? { kind: error.kind } : {});
     }
-    const settled = await load.promise && await waitForQuiet(page, OPEN_QUIET_MAX_MS, signal);
-    const info = await readPageInfo(page, signal);
-    return { ...info, opened: true, settled, viewport: viewportSummary(runtime.viewport), tabId: page.targetId };
+    if (page.created) await runtime.settleTabLimit?.(page.targetId).catch(() => {});
+    return result;
   }
   if (action === 'browser.close') return { closed: true, tabId: await runtime.agentCloseTab(parameters.tabId) };
 

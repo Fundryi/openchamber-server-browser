@@ -6,6 +6,7 @@ const DEFAULT_IDLE_MS = 5 * 60_000;
 const IDLE_SWEEP_INTERVAL_MS = 60_000;
 // A scope can make room for a new one after this long without activity.
 const EVICTABLE_AFTER_MS = 60_000;
+export const VIEWER_GONE_MS = 15_000;
 
 const scopeId = ({ directory, sessionId }) => JSON.stringify([directory, sessionId]);
 const UNASSIGNED_ID = scopeId({ directory: '', sessionId: '' });
@@ -56,6 +57,8 @@ export const createBrowserManager = ({
   let viewerTheme = null;
   let closed = false;
   let notice = null;
+  let performing = 0;
+  let viewerSeenAt = -Infinity;
 
   const enqueue = (operation) => {
     const pending = operationQueue.catch(() => {}).then(operation);
@@ -70,6 +73,13 @@ export const createBrowserManager = ({
   };
 
   const selected = () => selectedScopeId ? scopes.get(selectedScopeId) ?? null : null;
+
+  const viewerSeen = () => {
+    viewerSeenAt = now();
+  };
+  const viewerAttached = () => frameControllers.size > 0
+    || selectionWaiters.size > 0
+    || now() - viewerSeenAt < VIEWER_GONE_MS;
 
   // Viewers act on the picture they last drew, named by our frame sequence. A
   // view is the visible scope, its active tab, and whether its DevTools show;
@@ -127,7 +137,7 @@ export const createBrowserManager = ({
     const latest = [...scopes.values()].reduce((best, candidate) => (!best || candidate.lastActivityAt > best.lastActivityAt ? candidate : best), null);
     if (!latest) return null;
     select(latest);
-    return surfaceSize ? latest.runtime.surfaceResize(surfaceSize).catch(() => {}) : null;
+    return surfaceSize && viewerAttached() ? latest.runtime.surfaceResize(surfaceSize).catch(() => {}) : null;
   };
 
   const ensureScope = async (context) => {
@@ -186,7 +196,8 @@ export const createBrowserManager = ({
     if (!selectedScopeId) {
       select(entry);
       // The viewer's panel may have been measured before this scope existed.
-      if (surfaceSize) await entry.runtime.surfaceResize(surfaceSize);
+      if (surfaceSize && viewerAttached()) await entry.runtime.surfaceResize(surfaceSize);
+      else if (surfaceSize) entry.panelReleased = true;
     }
     return entry;
   };
@@ -281,6 +292,7 @@ export const createBrowserManager = ({
       if (!scopes.has(id)) void syncScopes().catch(() => {});
     });
     shared.protect(() => [selected()?.runtime.activeTargetId]);
+    shared.whenIdle?.(() => controller === 'none' && performing === 0);
   }
 
   let sweepTimer = null;
@@ -311,9 +323,12 @@ export const createBrowserManager = ({
         }
         const entry = await ensureScope(context);
         touch(entry);
+        performing += 1;
         try {
+          if (!viewerAttached() && await entry.runtime.releasePanel?.()) entry.panelReleased = true;
           return await entry.runtime.perform(action, parameters, signal);
         } finally {
+          performing -= 1;
           touch(entry);
         }
       });
@@ -566,6 +581,11 @@ export const createBrowserManager = ({
         });
       }
       touch(entry);
+      viewerSeen();
+      if (entry.panelReleased && surfaceSize) {
+        entry.panelReleased = false;
+        await entry.runtime.surfaceResize(surfaceSize).catch(() => {});
+      }
       const generation = viewGeneration;
       const current = frameState?.scopeId === entry.id ? frameState : null;
       if (current?.frame && current.sequence > after) return current.frame;
@@ -586,6 +606,7 @@ export const createBrowserManager = ({
         throw error;
       } finally {
         frameControllers.delete(switchController);
+        viewerSeen();
       }
       if (!frame || selectedScopeId !== entry.id || viewGeneration !== generation) return null;
       const published = frameState?.scopeId === entry.id ? frameState : null;
@@ -602,6 +623,7 @@ export const createBrowserManager = ({
       return wrapped;
     },
     surfaceInput(events, { viewer = null, frameSeq = null } = {}) {
+      viewerSeen();
       controller = 'user';
       // The host sends input only from the viewer in control, ahead of its control notice.
       if (viewer) controllingViewer = viewer;
@@ -642,6 +664,7 @@ export const createBrowserManager = ({
       });
     },
     surfaceResize(size) {
+      viewerSeen();
       return enqueue(() => {
         surfaceViewport = size;
         surfaceSize = { ...cssSize(size, devicePixelRatio ?? 1), scale: devicePixelRatio ?? 1 };

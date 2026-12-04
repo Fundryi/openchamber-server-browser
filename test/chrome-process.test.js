@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { resolveChromePath, windowsChromeMajor } from '../src/chrome-process.js';
+import { resolveChromePath, windowsChromeMajor, windowsChromeVersion } from '../src/chrome-process.js';
 import { createSetupNotice, setupMessage } from '../src/setup-notice.js';
 
 // A VS_VERSIONINFO resource as chrome.exe carries it: lengths and type, the key,
@@ -29,6 +29,8 @@ test('reads Chrome\'s major version from a Windows executable', () => {
   assert.equal(windowsChromeMajor(image), 156);
   assert.equal(windowsChromeMajor(Buffer.alloc(256)), null);
   assert.equal(windowsChromeMajor(versionResource(156, 0, 8078, 73).subarray(0, 50)), null);
+  assert.equal(windowsChromeVersion(image), '156.0.8078.73');
+  assert.equal(windowsChromeVersion(Buffer.alloc(256)), null);
 });
 
 test('turns Chrome setup failures into one Needs setup sentence, and leaves other failures alone', async () => {

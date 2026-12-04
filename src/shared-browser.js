@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { connectCdp } from './cdp-client.js';
+import { resolveChromePath } from './chrome-process.js';
+import { createUpgradeWatcher, versionOf } from './chrome-upgrade.js';
 import { adoptChrome, closeChrome, isProcessAlive, launchPersistentChrome } from './persistent-chrome.js';
 import { networkGrants, originGrants } from './config.js';
 import { applyPermission, applyStoredPermissions } from './permissions.js';
@@ -22,6 +24,29 @@ export const SHUTDOWN_DEADLINE_MS = 4_000;
 export const UNLOCK_RESERVE_MS = 1_000;
 const STATE_RACE_READ_MS = 2_000;
 const PROFILE_SIZE_TTL_MS = 5 * 60_000;
+export const RETRY_MISSING_MS = 10_000;
+export const RETRY_FIRST_MS = 10_000;
+export const RETRY_MAX_MS = 5 * 60_000;
+export const RESTART_IDLE_WAIT_MS = 10 * 60_000;
+const IDLE_POLL_MS = 1_000;
+const MISSING_CHROME = /^(Chrome or Chromium was not found|config\.chromePath is not an executable)/;
+
+const guessBinary = (chromePath) => {
+  try {
+    return resolveChromePath(chromePath);
+  } catch {
+    return null;
+  }
+};
+
+export const readPreviousExitType = (profileDir) => {
+  try {
+    const value = JSON.parse(fs.readFileSync(path.join(profileDir, 'Default', 'Preferences'), 'utf8'))?.profile?.exit_type;
+    return typeof value === 'string' ? value : null;
+  } catch {
+    return null;
+  }
+};
 const STARTUP_BLANKS = new Set(['chrome://newtab/', 'chrome://new-tab-page/']);
 
 export const ownerKey = (owner) => (owner ? JSON.stringify([owner.directory, owner.sessionId]) : null);
@@ -137,6 +162,7 @@ export const createSharedBrowser = ({
   devServers = null,
   maxTabs = 20,
   launch = launchPersistentChrome,
+  stopChrome = closeChrome,
   now = Date.now,
   lockRetryMs = LOCK_RETRY_MS,
   restoreWindowMs = RESTORE_WINDOW_MS,
@@ -145,6 +171,12 @@ export const createSharedBrowser = ({
   beforeUnlock = null,
   permissionStore = null,
   policy = null,
+  log = () => {},
+  retryMissingMs = RETRY_MISSING_MS,
+  retryFirstMs = RETRY_FIRST_MS,
+  retryMaxMs = RETRY_MAX_MS,
+  restartIdleWaitMs = RESTART_IDLE_WAIT_MS,
+  upgrade = {},
 } = {}) => {
   if (typeof dataDir !== 'string' || dataDir.length === 0) {
     throw new Error('The saved browser profile needs OPENCHAMBER_SERVICE_DATA_DIR. Run the service from OpenChamber, or set "profile": "temporary" in config.json.');
@@ -171,6 +203,9 @@ export const createSharedBrowser = ({
   let unreconciled = [...saved.tabs];
   let reopenDelay = null;
   let starting = null;
+  let previousExitType = null;
+  let launchedChromePath = chromePath;
+  let exitTypeLogged = false;
   let recentDrops = [];
   let browser = null;
   let stopping = false;
@@ -187,6 +222,13 @@ export const createSharedBrowser = ({
   let reopenTimer = null;
   let admission = Promise.resolve();
   let profileSize = { bytes: null, at: -Infinity, pending: null };
+  let chromeState = 'stopped';
+  let chromeInfo = null;
+  let lastLaunchError = null;
+  let retryTimer = null;
+  let retryDelay = 0;
+  let restartPromise = null;
+  const idleChecks = new Set();
 
   const locked = () => proxy.address !== null;
 
@@ -194,6 +236,12 @@ export const createSharedBrowser = ({
     for (const listener of listeners) {
       try { listener(event); } catch {}
     }
+  };
+
+  const setChromeState = (next) => {
+    if (chromeState === next) return;
+    chromeState = next;
+    emit({ type: 'state', state: next });
   };
 
   const snapshot = () => ({
@@ -268,6 +316,7 @@ export const createSharedBrowser = ({
       lastUsed: prior?.lastUsed || now(),
     };
     records.set(info.targetId, record);
+    emit({ type: 'tabs' });
     return record;
   };
 
@@ -309,17 +358,22 @@ export const createSharedBrowser = ({
     }
   };
 
-  const evictFor = async (owner, extra, keep = null) => {
+  const evictionPlan = (owner, extra, keep = null) => {
     const excess = records.size + extra - maxTabs;
-    if (excess <= 0) return true;
-    if (!validOwner(owner)) return false;
+    if (excess <= 0) return [];
+    if (!validOwner(owner)) return null;
     const key = ownerKey(owner);
     const guarded = protectedTargets();
     const candidates = [...records.values()]
       .filter((record) => ownerKey(record.owner) === key && record.targetId !== keep && !guarded.has(record.targetId))
       .sort((a, b) => a.lastUsed - b.lastUsed);
-    if (candidates.length < excess) return false;
-    for (const record of candidates.slice(0, excess)) await confirmClose(record.targetId);
+    return candidates.length < excess ? null : candidates.slice(0, excess);
+  };
+
+  const evictFor = async (owner, extra, keep = null) => {
+    const plan = evictionPlan(owner, extra, keep);
+    if (!plan) return false;
+    for (const record of plan) await confirmClose(record.targetId);
     return true;
   };
 
@@ -603,6 +657,9 @@ export const createSharedBrowser = ({
 
   const lost = (current) => {
     if (browser !== current) return;
+    if (!current.stopping) log(`Chrome (PID ${current.pid}) exited or its connection closed; starting it again`);
+    else log(`Chrome (PID ${current.pid}) stopped`);
+    if (chromeState !== 'restarting') setChromeState(current.stopping ? 'stopped' : 'starting');
     clearInterval(exitPoll);
     exitPoll = null;
     browser = null;
@@ -625,10 +682,27 @@ export const createSharedBrowser = ({
     await acquireLock();
     await onLocked?.();
     if (closed) throw new Error('The browser is shutting down');
+    if (chromeState !== 'restarting') setChromeState('starting');
     const proxyServer = `http://${proxy.address}`;
     const adopted = await adoptChrome({ profileDir, proxyServer });
     if (closed) throw new Error('The browser is shutting down');
-    const live = adopted ?? await launch({ chromePath, profileDir, proxyServer });
+    if (!adopted) {
+      const exitType = readPreviousExitType(profileDir);
+      if (exitType !== previousExitType || !exitTypeLogged) log(`chrome: previous exit ${exitType}`);
+      previousExitType = exitType;
+      exitTypeLogged = true;
+    }
+    const launchPath = chromePath;
+    const live = adopted ?? await launch({ chromePath: launchPath, profileDir, proxyServer });
+    launchedChromePath = launchPath;
+    chromeInfo = {
+      pid: live.pid,
+      version: versionOf(live.version?.product),
+      binary: live.binary ?? guessBinary(chromePath),
+      startedAt: new Date(now()).toISOString(),
+      adopted: Boolean(adopted),
+    };
+    log(`Chrome ${chromeInfo.version ?? 'of unknown version'} (PID ${live.pid}) ${adopted ? 'adopted from an earlier service run' : `launched from ${chromeInfo.binary ?? 'an unknown path'}`}`);
     starting = { ...live, profileDir };
     if (closed) throw new Error('The browser is shutting down');
     const cdp = await connectCdp(live.endpoint);
@@ -660,6 +734,11 @@ export const createSharedBrowser = ({
       lastError = null;
       starting = null;
       current.ready = true;
+      retryDelay = 0;
+      clearTimeout(retryTimer);
+      retryTimer = null;
+      setChromeState('running');
+      upgrades.start();
       emit({ type: 'ready' });
       scheduleReopen();
       return current;
@@ -670,12 +749,35 @@ export const createSharedBrowser = ({
     }
   };
 
+  const scheduleRetry = (error) => {
+    if (closed || !locked() || browser?.ready) return;
+    const missing = MISSING_CHROME.test(error?.message ?? '');
+    retryDelay = missing ? 0 : Math.min(retryMaxMs, retryDelay ? retryDelay * 2 : retryFirstMs);
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      void ensure().catch(() => {});
+    }, missing ? retryMissingMs : retryDelay);
+    retryTimer.unref?.();
+  };
+
+  const failed = (error) => {
+    const message = error?.message ?? String(error);
+    if (closed) return;
+    if (message !== lastLaunchError?.message) log(`Chrome did not start: ${message}`);
+    lastLaunchError = { at: new Date(now()).toISOString(), message };
+    if (locked()) setChromeState(MISSING_CHROME.test(message) ? 'missing' : 'failed');
+    else emit({ type: 'state', state: chromeState });
+    scheduleRetry(error);
+  };
+
   const ensure = () => {
     if (closed) return Promise.reject(new Error('The browser is shutting down'));
     if (browser?.ready && browser.cdp.isOpen) return Promise.resolve(browser);
     startPromise ??= start()
       .catch((error) => {
         lastError = error;
+        failed(error);
         throw error;
       })
       .finally(() => { startPromise = null; });
@@ -685,12 +787,18 @@ export const createSharedBrowser = ({
   const stopCurrent = async (timeoutMs) => {
     await startPromise?.catch(() => {});
     const current = browser;
-    if (!current) return;
+    if (!current) return true;
     current.stopping = true;
     stopping = true;
     await flush().catch(() => {});
-    await closeChrome(current, timeoutMs);
+    if (!await stopChrome(current, timeoutMs)) {
+      current.stopping = false;
+      stopping = false;
+      log(`Chrome (PID ${current.pid}) did not confirm that it stopped; it keeps running`);
+      return false;
+    }
     lost(current);
+    return true;
   };
 
   const stopApplyingPermissions = permissionStore?.onApply(async (decision) => {
@@ -698,6 +806,47 @@ export const createSharedBrowser = ({
     await applyPermission(browser.cdp, decision);
     return true;
   }) ?? (() => {});
+
+  const idleNow = () => [...idleChecks].every((check) => {
+    try {
+      return check() !== false;
+    } catch {
+      return true;
+    }
+  });
+
+  const controlledRestart = (reason) => {
+    restartPromise ??= (async () => {
+      const deadline = Date.now() + restartIdleWaitMs;
+      while (!closed && !idleNow() && Date.now() < deadline) await wait(IDLE_POLL_MS);
+      if (closed) return;
+      log(`Restarting Chrome: ${reason}${idleNow() ? '' : ' (still busy after the longest wait)'}`);
+      return admit(async () => {
+        if (closed) return null;
+        setChromeState('restarting');
+        try {
+          if (!await stopCurrent(15_000)) return null;
+          if (!closed) await ensure();
+          return browser?.ready ? browser.pid : null;
+        } finally {
+          if (chromeState === 'restarting') setChromeState(browser?.ready ? 'running' : 'failed');
+        }
+      });
+    })().finally(() => {
+      restartPromise = null;
+      if (!closed && browser?.ready && launchedChromePath !== chromePath) void controlledRestart('chromePath changed').catch(() => {});
+    });
+    return restartPromise;
+  };
+
+  const upgrades = createUpgradeWatcher({
+    current: () => (browser?.ready && chromeInfo?.pid === browser.pid ? { pid: browser.pid, binary: chromeInfo.binary, version: chromeInfo.version } : null),
+    restart: () => controlledRestart('Chrome was upgraded on disk'),
+    log,
+    onChange: () => emit({ type: 'state', state: chromeState }),
+    now,
+    ...upgrade,
+  });
 
   const ownerTabs = (predicate) => [...records.values()].filter((record) => record.owner && predicate(record.owner));
 
@@ -714,6 +863,49 @@ export const createSharedBrowser = ({
     onDenial: (listener) => proxy.onDenial(listener),
     get ready() {
       return browser?.ready === true;
+    },
+    get maxTabs() {
+      return maxTabs;
+    },
+    chromeStatus() {
+      const running = browser?.ready === true;
+      return {
+        pid: running ? browser.pid : null,
+        version: running ? chromeInfo?.version ?? null : null,
+        binary: running ? chromeInfo?.binary ?? null : guessBinary(chromePath),
+        startedAt: running ? chromeInfo?.startedAt ?? null : null,
+        previousExitType,
+        state: chromeState,
+        lastLaunchError,
+        upgrade: upgrades.state,
+      };
+    },
+    whenIdle(check) {
+      idleChecks.add(check);
+      return () => idleChecks.delete(check);
+    },
+    restart(reason = 'requested') {
+      return controlledRestart(reason);
+    },
+    setChromePath(next) {
+      const value = next || null;
+      if (value === chromePath) return Promise.resolve();
+      chromePath = value;
+      log(`chromePath is now ${value ?? 'unset (the installed Chrome)'}`);
+      if (closed) return Promise.resolve();
+      if (browser || startPromise) return controlledRestart('chromePath changed');
+      if (!locked()) return Promise.resolve();
+      clearTimeout(retryTimer);
+      retryTimer = null;
+      retryDelay = 0;
+      return ensure().then(() => {});
+    },
+    setMaxTabs(next) {
+      if (!Number.isInteger(next) || next < 1) throw new Error('maxTabs must be a positive integer');
+      if (next === maxTabs) return;
+      maxTabs = next;
+      log(`maxTabs is now ${next}`);
+      emit({ type: 'state', state: chromeState });
     },
     async ensure() {
       const current = await ensure();
@@ -744,10 +936,10 @@ export const createSharedBrowser = ({
         .sort((a, b) => a.lastUsed - b.lastUsed)
         .map(({ targetId, agentOpened }) => ({ targetId, agentOpened }));
     },
-    createTarget(owner, { background = false } = {}) {
+    createTarget(owner, { background = false, evictLater = false } = {}) {
       return admit(async () => {
         const current = await ensure();
-        if (!await evictFor(owner, 1)) throw new Error(tabLimitMessage(maxTabs));
+        if (evictLater ? !evictionPlan(owner, 1) : !await evictFor(owner, 1)) throw new Error(tabLimitMessage(maxTabs));
         hold();
         try {
           const target = await current.cdp.send('Target.createTarget', { url: 'about:blank', newWindow: true, background });
@@ -760,6 +952,12 @@ export const createSharedBrowser = ({
         }
       });
     },
+    async whenRestored(key) {
+      while (!closed && restoring.tabs.some((tab) => ownerKey(tab.owner) === key) && now() <= restoring.until + restoreWindowMs) await wait(100);
+    },
+    enforceTabLimit(owner, keep) {
+      return admit(() => evictFor(owner, 0, keep));
+    },
     touch(targetId) {
       const record = records.get(targetId);
       if (!record) return;
@@ -771,6 +969,10 @@ export const createSharedBrowser = ({
       if (!record || record.agentOpened) return;
       record.agentOpened = true;
       if (record.owner) void flush().catch(() => {});
+    },
+    expectClose(targetId, expected = true) {
+      if (expected) deliberate.add(targetId);
+      else deliberate.delete(targetId);
     },
     closeOwnerTabs(key) {
       return admit(async () => {
@@ -826,6 +1028,9 @@ export const createSharedBrowser = ({
       if (closed) return;
       closed = true;
       stopApplyingPermissions();
+      upgrades.stop();
+      clearTimeout(retryTimer);
+      retryTimer = null;
       const closeStarted = Date.now();
       const left = () => Math.max(0, deadline - UNLOCK_RESERVE_MS - Date.now());
       clearTimeout(restartTimer);
@@ -840,7 +1045,7 @@ export const createSharedBrowser = ({
           current.stopping = true;
           stopping = true;
           await flush().catch(() => {});
-          if (!await closeChrome(current, left())) {
+          if (!await stopChrome(current, left())) {
             failure = new Error(`Chrome (PID ${current.pid}) did not confirm that it stopped within ${Math.round((deadline - UNLOCK_RESERVE_MS - closeStarted) / 100) / 10} s`);
           }
         }
@@ -850,7 +1055,8 @@ export const createSharedBrowser = ({
       finished = true;
       browser?.cdp.close();
       browser = null;
-      if (locked()) await Promise.resolve().then(() => beforeUnlock?.({ deadline })).catch(() => {});
+      chromeState = 'stopped';
+      if (locked()) await Promise.resolve().then(() => beforeUnlock?.({ deadline, failure })).catch(() => {});
       await proxy.close();
       if (failure) throw failure;
     },

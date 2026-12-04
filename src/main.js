@@ -7,6 +7,9 @@ import { agentInstructions } from './agent-instructions.js';
 import { createConfigWatcher, createLivePolicy } from './config-watch.js';
 import { launchPersistentChrome } from './persistent-chrome.js';
 import { createSetupNotice } from './setup-notice.js';
+import { createDenialLog, createServiceLog } from './service-log.js';
+import { collectStatus, createStatusFile, packageVersion } from './status-file.js';
+import { createMemoryReader } from './status-section.js';
 import { connectSharedDownloads, createDownloads } from './downloads.js';
 import { createPermissionStore } from './permissions.js';
 import { createService } from './service.js';
@@ -37,8 +40,12 @@ const createSharedWithDownloads = (options) => {
     onLocked: () => {
       options.permissionStore?.open();
       downloads.open();
+      options.onLocked?.();
     },
-    beforeUnlock: (finalization) => downloads.finalize(finalization),
+    beforeUnlock: async (finalization) => {
+      await downloads.finalize(finalization);
+      await options.beforeUnlock?.(finalization);
+    },
   });
   connectSharedDownloads(shared, downloads);
   return { shared, downloads };
@@ -50,7 +57,6 @@ export const startService = async ({
   env = process.env,
   configPath,
   runtime,
-  log = () => {},
 } = {}) => {
   const token = env.OPENCHAMBER_SERVICE_TOKEN;
   if (typeof token !== 'string' || token.length === 0) {
@@ -59,20 +65,30 @@ export const startService = async ({
   const dataDir = env.OPENCHAMBER_SERVICE_DATA_DIR || null;
   // Outside OpenChamber, as in tests, there is no host to call back.
   const host = env[OPENCHAMBER_HOST_CALLBACK_URL_ENV] ? createServiceHost({ env }) : null;
+  const serviceLog = dataDir && !runtime ? createServiceLog({ dataDir }) : null;
+  const log = serviceLog ? serviceLog.log : () => {};
+  let statusFile = null;
+  let denialLog = null;
+  const version = packageVersion();
+  const serviceStartedAt = new Date().toISOString();
+  log(`Service ${version ?? ''} starting (PID ${process.pid})`);
   const watcher = createConfigWatcher({ entryUrl: import.meta.url, dataDir, configPath: configPath ?? null, log });
   const config = watcher.config;
-  const notice = host ? createSetupNotice({ host, configPath: () => watcher.state().path }) : null;
-  let configNotice = false;
-  const showConfigNotice = (error) => {
-    configNotice = true;
-    void notice?.report(error);
+  const notice = host
+    ? createSetupNotice({ host, configPath: () => watcher.state().path, onChange: (message) => log(message ? `Setup notice: ${message}` : 'Setup notice cleared') })
+    : null;
+  let configProblem = null;
+  let chromeProblem = null;
+  const syncNotice = () => {
+    const problem = configProblem ?? chromeProblem;
+    void (problem ? notice?.report(problem) : notice?.clear());
   };
-  if (!watcher.state().valid) showConfigNotice(new Error(watcher.state().error));
+  const statusChanged = () => statusFile?.changed();
+  if (!watcher.state().valid) configProblem = new Error(watcher.state().error);
   watcher.onError((error) => {
-    if (error) return showConfigNotice(error);
-    if (!configNotice) return;
-    configNotice = false;
-    void notice?.clear();
+    configProblem = error ?? (watcher.config.profile !== watcher.startupProfile ? new Error(PROFILE_RESTART_MESSAGE) : null);
+    syncNotice();
+    statusChanged();
   });
   const live = createLivePolicy();
   live.apply(config);
@@ -88,11 +104,53 @@ export const startService = async ({
       policy: live.policy,
       dataDir: env.OPENCHAMBER_SERVICE_DATA_DIR,
       permissionStore,
-      ...(notice ? { launch: (options) => launchPersistentChrome(options).catch((error) => { notice.report(error); throw error; }) } : {}),
+      log,
+      onLocked: () => {
+        serviceLog?.open();
+        statusFile?.open();
+      },
+      beforeUnlock: async ({ failure }) => {
+        denialLog?.flush();
+        log(failure ? `Service stopped: ${failure.message}` : 'Service stopped');
+        await statusFile?.close();
+        serviceLog?.close();
+      },
+      ...(notice ? { launch: (options) => launchPersistentChrome(options).catch((error) => { chromeProblem = error; syncNotice(); throw error; }) } : {}),
     })
     : { shared: null, downloads: null };
-  if (notice && shared) shared.subscribe((event) => { if (event.type === 'ready' && !configNotice) notice.clear(); });
-  else if (!configNotice) notice?.clear();
+  if (notice && shared) {
+    shared.subscribe((event) => {
+      if (event.type !== 'ready' || !chromeProblem) return;
+      chromeProblem = null;
+      syncNotice();
+    });
+  }
+  syncNotice();
+  if (shared) {
+    const readMemory = createMemoryReader();
+    statusFile = createStatusFile({
+      dataDir,
+      collect: () => collectStatus({
+        shared,
+        version,
+        service: { pid: process.pid, startedAt: serviceStartedAt },
+        readMemory,
+        sources: {
+          config: () => {
+            const state = watcher.state();
+            return { ...state, loadedAt: state.loadedAt === null ? null : new Date(state.loadedAt).toISOString(), maxTabs: watcher.config.maxTabs };
+          },
+          denials: () => shared.recentDenials(),
+        },
+      }),
+    });
+    shared.subscribe(statusChanged);
+    denialLog = createDenialLog({ log });
+    shared.onDenial((denial) => {
+      denialLog.record(denial);
+      statusChanged();
+    });
+  }
   if (dataDir && !runtime && !shared) await sweepUploads(dataDir);
   const uploads = runtime ? null : createUploads({ dataDir, maxBytes: config.maxUploadBytes });
   const browserRuntime = runtime ?? createBrowserManager({
@@ -113,15 +171,13 @@ export const startService = async ({
     uploads?.setMaxBytes(next.maxUploadBytes);
     downloads?.setLimits({ maxAgeDays: next.downloadsMaxAgeDays, maxBytes: next.downloadsMaxBytes });
     if (JSON.stringify(next.permissions) !== JSON.stringify(previous.permissions)) void permissionStore?.setDefaults(next.permissions);
-    if (next.maxTabs !== previous.maxTabs) shared?.setMaxTabs?.(next.maxTabs);
-    if (next.chromePath !== previous.chromePath) shared?.setChromePath?.(next.chromePath);
+    if (next.maxTabs !== previous.maxTabs) shared?.setMaxTabs(next.maxTabs);
+    if (next.chromePath !== previous.chromePath) void shared?.setChromePath(next.chromePath).catch(() => {});
     if (next.profile !== previous.profile) {
-      if (next.profile !== watcher.startupProfile) showConfigNotice(new Error(PROFILE_RESTART_MESSAGE));
-      else if (configNotice) {
-        configNotice = false;
-        void notice?.clear();
-      }
+      configProblem = next.profile !== watcher.startupProfile ? new Error(PROFILE_RESTART_MESSAGE) : null;
+      syncNotice();
     }
+    statusChanged();
   });
   service.configState = () => watcher.state();
   try {
@@ -143,10 +199,12 @@ export const startService = async ({
     watcher.close();
     const deadline = Date.now() + SHUTDOWN_DEADLINE_MS;
     uploads?.stop();
+    log('Service stopping');
     const [closing] = await Promise.allSettled([closeService({ deadline })]);
     await Promise.allSettled([
       downloads?.close({ deadline }),
       uploads?.close({ timeoutMs: Math.max(0, deadline - Date.now()) }),
+      statusFile?.close(),
     ]);
     if (closing.status === 'rejected') throw closing.reason;
   };

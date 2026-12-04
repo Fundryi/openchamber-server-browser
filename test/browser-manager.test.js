@@ -353,6 +353,28 @@ test('applies the current viewer size before publishing a newly selected scope',
   assert.equal(manager.state().selectedScopeId, manager.state().scopes[1].id);
 });
 
+test('gives agent tabs the desktop size once no viewer is attached, and the panel size again when a viewer comes back', async () => {
+  const { factory, runtimes } = createRuntimeFactory();
+  let clock = 1_000_000;
+  const manager = createBrowserManager({ createRuntime: factory, now: () => clock });
+  await manager.perform('browser.snapshot', {}, undefined, context('/repo', 'ses_one'));
+  const one = runtimes.get('ses_one');
+  one.releasePanel = async () => { one.calls.push(['release']); return true; };
+  await manager.surfaceResize({ width: 482, height: 1041 });
+  await manager.perform('browser.snapshot', {}, undefined, context('/repo', 'ses_one'));
+  assert.equal(one.calls.some(([kind]) => kind === 'release'), false);
+
+  clock += 60_000;
+  await manager.perform('browser.snapshot', {}, undefined, context('/repo', 'ses_one'));
+  await manager.closeScope(manager.state().scopes[0].id);
+  await manager.perform('browser.open', { url: 'https://two.test' }, undefined, context('/repo', 'ses_two'));
+  assert.equal(one.calls.filter(([kind]) => kind === 'release').length, 1);
+  assert.equal(runtimes.get('ses_two').calls.some(([kind]) => kind === 'resize'), false);
+
+  await manager.surfaceFrame({ after: 0, wait: 0 });
+  assert.deepEqual(runtimes.get('ses_two').calls.filter(([kind]) => kind === 'resize'), [['resize', { width: 482, height: 1041, scale: 1 }]]);
+});
+
 test('keeps the old view when input arrives during scope resize', async () => {
   // Given a scope switch waiting for the target runtime to resize.
   const resizeStarted = Promise.withResolvers();

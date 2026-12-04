@@ -4,6 +4,7 @@ import http from 'node:http';
 import net from 'node:net';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { createLivePolicy } from '../src/config-watch.js';
 import { blockedMessage, classifyProxyTarget, createPolicyProxy } from '../src/policy-proxy.js';
 
 const listen = (server) => new Promise((resolve, reject) => {
@@ -317,4 +318,11 @@ test('takes grants swapped into its policy at once and keeps the newest denials 
   const denials = proxy.recentDenials();
   assert.equal(denials.length, 20);
   assert.equal(denials[0].port, 1024);
+
+  const live = createLivePolicy({ createScanner: () => null, now: () => 2_000 });
+  live.apply({ allowedOrigins: [], allowedNetworks: [], discoverDevServers: false, configPath: '/data/config.json' });
+  assert.equal(live.policy.grantsChangedAt, null);
+  live.apply({ allowedOrigins: ['https://127.0.0.1:1024'], allowedNetworks: [], discoverDevServers: false, configPath: '/data/config.json' });
+  policy.grantsChangedAt = live.policy.grantsChangedAt;
+  assert.deepEqual(proxy.recentDenials(), []);
 });
