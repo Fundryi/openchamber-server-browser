@@ -35,6 +35,7 @@ import { readMenuTheme } from './context-menu.js';
 import { checkHandbackWait, startHandbackWait } from './handback-wait.js';
 import { InspectorError } from './inspector.js';
 import { createStatusSection } from './status-section.js';
+import { UPLOAD_CHUNK_BASE64_MAX, UPLOAD_MAX_FILES, UPLOAD_NAME_MAX } from './upload-limits.js';
 import { MAX_VIEWPORT_DIMENSION } from './viewports.js';
 
 const BODY_MAX_BYTES = 17 * 1024 * 1024;
@@ -153,6 +154,30 @@ const INSPECTOR_STATUS = Object.freeze({
 const identityProperty = (value, name) => {
   const text = stringProperty(value, name);
   return text && text.length <= 128 ? text : null;
+};
+
+const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+const readUploadRequest = (operation, body) => {
+  const uploadId = identityProperty(body, 'uploadId');
+  if (operation === 'start' || (operation === 'cancel' && !uploadId)) {
+    const chooserId = identityProperty(body, 'chooserId');
+    const generation = generationProperty(body);
+    if (!chooserId || generation === null) return null;
+    if (operation === 'cancel') return { chooserId, generation };
+    const files = Array.isArray(body.files) && body.files.length > 0 && body.files.length <= UPLOAD_MAX_FILES
+      && body.files.every((file) => typeof file?.name === 'string' && file.name.length > 0 && file.name.length <= UPLOAD_NAME_MAX
+        && Number.isSafeInteger(file.size) && file.size >= 0)
+      ? body.files.map(({ name, size }) => ({ name, size }))
+      : null;
+    return files ? { chooserId, generation, files } : null;
+  }
+  if (!uploadId) return null;
+  if (operation === 'finish' || operation === 'cancel') return { uploadId };
+  const { file, offset, data } = body;
+  if (!Number.isSafeInteger(file) || file < 0 || !Number.isSafeInteger(offset) || offset < 0) return null;
+  if (typeof data !== 'string' || data.length === 0 || data.length > UPLOAD_CHUNK_BASE64_MAX || !BASE64.test(data)) return null;
+  return { uploadId, file, offset, bytes: Buffer.from(data, 'base64') };
 };
 
 // The host sets these on requests from a window with a live viewer: which
@@ -436,6 +461,22 @@ export const createService = ({ runtime, token, port = 0 }) => {
       }
       try {
         await runtime.setNativeSelectCompatibility(enabled, generation, access);
+        return json(response, 200, runtime.state(access));
+      } catch (error) {
+        return json(response, dockErrorStatus(error), { ok: false, error: errorMessage(error) });
+      }
+    }
+
+    const uploadOperation = request.method === 'POST' ? /^\/browser\/upload\/(start|chunk|finish|cancel)$/.exec(url.pathname)?.[1] : null;
+    if (uploadOperation) {
+      const parsed = readUploadRequest(uploadOperation, await readObjectBody(request));
+      if (!parsed) {
+        return text(response, 400, `Send chooserId, generation, and up to ${UPLOAD_MAX_FILES} files with name and size to start; uploadId with file, offset, and base64 data for a chunk; uploadId to finish; chooserId and generation, or uploadId, to cancel\n`);
+      }
+      try {
+        const result = await runtime.upload(uploadOperation, parsed, access);
+        if (uploadOperation === 'start') return json(response, 200, { ok: true, uploadId: result });
+        if (uploadOperation === 'chunk') return json(response, 200, { ok: true });
         return json(response, 200, runtime.state(access));
       } catch (error) {
         return json(response, dockErrorStatus(error), { ok: false, error: errorMessage(error) });

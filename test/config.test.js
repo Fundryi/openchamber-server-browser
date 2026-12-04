@@ -5,8 +5,10 @@ import { networkGrants, originGrants, parseConfig } from '../src/config.js';
 test('defaults to no private origin grants', () => {
   const config = parseConfig({});
 
-  assert.deepEqual(config, { chromePath: null, allowedOrigins: [], allowedNetworks: [], discoverDevServers: false, profile: 'persistent', maxTabs: 20 });
+  assert.deepEqual(config, { chromePath: null, allowedOrigins: [], allowedNetworks: [], discoverDevServers: false, profile: 'persistent', maxTabs: 20, maxUploadBytes: 50 * 1024 * 1024 });
   assert.deepEqual(originGrants(config.allowedOrigins), []);
+  assert.equal(parseConfig({ maxUploadBytes: 1_000 }).maxUploadBytes, 1_000);
+  assert.throws(() => parseConfig({ maxUploadBytes: 0 }), /maxUploadBytes/);
 });
 
 test('takes a temporary or persistent profile and a bounded tab limit', () => {

@@ -326,6 +326,7 @@ export const createBrowserManager = ({
           chromePid: entry.runtime.chromePid ?? null,
           handbacks: shared ? shared.handbacks(entry.id) : entry.handbacks,
           dialog: entry.runtime.dialog ?? null,
+          fileChooser: entry.runtime.fileChooser ?? null,
         })),
       };
     },
@@ -432,6 +433,35 @@ export const createBrowserManager = ({
       const entry = requireSelected();
       touch(entry);
       return entry.runtime.answerDialog(accept, promptText);
+    },
+    async upload(operation, parameters, access) {
+      const requireUploader = () => {
+        if (controller !== 'user' || access?.viewer == null || access.viewer !== controllingViewer) {
+          throw new Error('Only the viewer in control of the page can upload files to it');
+        }
+        requireDockAccess(access);
+        return requireSelected();
+      };
+      const entry = requireUploader();
+      touch(entry);
+      if (parameters.uploadId === undefined) {
+        requireGeneration(parameters.generation);
+        if (operation === 'cancel') return entry.runtime.uploadCancel({ chooserId: parameters.chooserId });
+        const binding = { viewer: access.viewer, generation: viewGeneration, scopeId: entry.id };
+        return entry.runtime.uploadStart(parameters.chooserId, parameters.files, binding);
+      }
+      const binding = entry.runtime.uploadBinding(parameters.uploadId);
+      if (!binding) throw new Error('That upload is no longer open');
+      const stillBound = () => {
+        if (requireUploader() !== entry || binding.viewer !== access.viewer || binding.scopeId !== selectedScopeId) {
+          throw new Error('Only the viewer in control of the page can upload files to it');
+        }
+        requireGeneration(binding.generation);
+      };
+      stillBound();
+      if (operation === 'chunk') return entry.runtime.uploadChunk(parameters.uploadId, parameters.file, parameters.offset, parameters.bytes);
+      if (operation === 'finish') return entry.runtime.uploadFinish(parameters.uploadId, stillBound);
+      return entry.runtime.uploadCancel({ uploadId: parameters.uploadId });
     },
     setViewerTheme(theme) {
       viewerTheme = theme;

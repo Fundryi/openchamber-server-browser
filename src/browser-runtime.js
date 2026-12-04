@@ -11,6 +11,7 @@ import { createNativeSelectCompatibility } from './native-select-compatibility.j
 import { createPolicyProxy } from './policy-proxy.js';
 import { ownerKey } from './shared-browser.js';
 import { createSurface } from './surface.js';
+import { createUploads } from './uploads.js';
 import { applyViewport, presetViewport, viewerScale } from './viewports.js';
 
 const boundedText = (value, maximum = 1_000) => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, maximum);
@@ -34,6 +35,7 @@ const createTab = (targetId, sessionId, openerId) => ({
   lastActive: 0,
   // An alert, confirm, or prompt waiting for the viewer's answer in the dock.
   dialog: null,
+  fileChooser: null,
 });
 
 const isScopePage = (info, contextId) => info?.type === 'page'
@@ -48,7 +50,11 @@ export const createBrowserRuntime = ({
   devServers = null,
   shared = null,
   owner = null,
+  uploads: sharedUploads = null,
+  maxUploadBytes,
 } = {}) => {
+  const uploads = sharedUploads ?? createUploads({ maxBytes: maxUploadBytes });
+  const uploadOwner = crypto.randomUUID();
   const chrome = shared ? null : createChromeProcess({ chromePath });
   const proxy = shared ? null : createPolicyProxy({
     grants: [...originGrants(allowedOrigins), ...networkGrants(allowedNetworks)],
@@ -141,6 +147,10 @@ export const createBrowserRuntime = ({
     },
     get dialog() {
       return activeTab()?.dialog ?? null;
+    },
+    get fileChooser() {
+      const chooser = activeTab()?.fileChooser;
+      return chooser ? { id: chooser.id, multiple: chooser.multiple } : null;
     },
     get tabs() {
       return Array.from(tabs.values(), (current) => ({
@@ -257,6 +267,7 @@ export const createBrowserRuntime = ({
     agentTargets.delete(targetId);
     sessions.delete(current.sessionId);
     clearTimeout(current.navigationTimer);
+    void uploads.release(uploadOwner, targetId);
     contextMenu.forget(current.sessionId);
     inspector.endTab(current.sessionId);
     if (devtools?.targetId === targetId) void devtools.close();
@@ -291,6 +302,7 @@ export const createBrowserRuntime = ({
         cdp.sendSession(sessionId, 'Page.enable'),
         cdp.sendSession(sessionId, 'Runtime.enable'),
         cdp.sendSession(sessionId, 'Log.enable'),
+        cdp.sendSession(sessionId, 'Page.setInterceptFileChooserDialog', { enabled: true }),
         cdp.sendSession(sessionId, 'Runtime.addBinding', { name: MENU_BINDING, executionContextName: MENU_WORLD }),
       ]);
       await applyViewport(cdp, sessionId, runtime.viewport);
@@ -358,6 +370,14 @@ export const createBrowserRuntime = ({
     return () => dialogListeners.delete(listener);
   };
 
+  const AGENT_FILE_CHOOSER_NOTE = 'A file chooser is open on this page; agents cannot upload files; ask the person to take over and choose one.';
+  const openFileChooser = (current, { backendNodeId, mode }) => {
+    void uploads.discardUnfinished({ owner: uploadOwner, tabId: current.targetId });
+    current.fileChooser = Number.isInteger(backendNodeId)
+      ? { id: crypto.randomUUID(), multiple: mode === 'selectMultiple', backendNodeId }
+      : null;
+  };
+
   const handleEvent = (event) => {
     if (!event.sessionId) {
       handleTargetEvent(event);
@@ -371,6 +391,8 @@ export const createBrowserRuntime = ({
         current.mainFrameId = event.params.frame.id;
         // A new document starts with no problems, like the DevTools console.
         current.problems.length = 0;
+        current.fileChooser = null;
+        void uploads.release(uploadOwner, current.targetId);
         contextMenu.forget(current.sessionId);
         current.url = event.params.frame.url;
         void refreshNavigation(current);
@@ -393,6 +415,7 @@ export const createBrowserRuntime = ({
     }
     if (event.method === 'Page.screencastFrame') scheduleNavigationRefresh(current);
     if (event.method === 'Page.javascriptDialogOpening') openDialog(current, event.params);
+    if (event.method === 'Page.fileChooserOpened') openFileChooser(current, event.params);
     if (event.method === 'Page.javascriptDialogClosed') {
       current.dialog = null;
       if (current.viewportStale) void applyViewport(cdp, current.sessionId, effectiveViewport()).catch(() => {});
@@ -826,8 +849,13 @@ export const createBrowserRuntime = ({
       for (const current of tabs.values()) if (current.dialog) answerForAgent(current);
       try {
         const data = await execute(action, parameters, signal);
-        await (tabs.get(data?.tabId ?? parameters?.tabId ?? lastUsedTargetId) ?? activeTab())?.compatibility.whenIdle();
-        return dialogs.length > 0 ? { ...data, dialogs } : data;
+        const acted = tabs.get(data?.tabId ?? parameters?.tabId ?? lastUsedTargetId) ?? activeTab();
+        await acted?.compatibility.whenIdle();
+        return {
+          ...data,
+          ...(dialogs.length > 0 ? { dialogs } : {}),
+          ...(acted?.fileChooser ? { fileChooser: AGENT_FILE_CHOOSER_NOTE } : {}),
+        };
       } finally {
         runtime.agentActive = false;
         servingTargetId = null;
@@ -842,6 +870,56 @@ export const createBrowserRuntime = ({
     const current = activeTab();
     if (!current?.dialog) throw new Error('The page has no dialog open');
     await answerDialog(current, accept, current.dialog.type === 'prompt' && accept ? promptText ?? '' : undefined);
+  };
+  const chooserTab = (chooserId) => {
+    const current = activeTab();
+    if (!current?.fileChooser || current.fileChooser.id !== chooserId) throw new Error('The page\'s file chooser is no longer open');
+    return current;
+  };
+  const ownUpload = (uploadId) => {
+    const upload = uploads.get(uploadId);
+    if (upload?.owner !== uploadOwner) throw new Error('That upload is no longer open');
+    return upload;
+  };
+  runtime.uploadBinding = (uploadId) => {
+    const upload = uploads.get(uploadId);
+    return upload?.owner === uploadOwner ? upload.binding : null;
+  };
+  runtime.uploadStart = async (chooserId, files, binding = null) => {
+    const current = chooserTab(chooserId);
+    if (!current.fileChooser.multiple && files.length !== 1) throw new Error('This file input takes one file');
+    return uploads.start({ owner: uploadOwner, tabId: current.targetId, chooserId, binding }, files);
+  };
+  runtime.uploadChunk = async (uploadId, fileIndex, offset, bytes) => {
+    chooserTab(ownUpload(uploadId).chooserId);
+    await uploads.chunk(uploadId, fileIndex, offset, bytes);
+  };
+  runtime.uploadFinish = async (uploadId, stillAllowed = () => {}) => {
+    const upload = ownUpload(uploadId);
+    const current = chooserTab(upload.chooserId);
+    const chooser = current.fileChooser;
+    const files = await uploads.finish(uploadId);
+    try {
+      await stillAllowed();
+      if (closed || tabs.get(current.targetId) !== current || activeTab() !== current || current.fileChooser !== chooser) {
+        throw new Error('The page\'s file chooser is no longer open');
+      }
+      current.fileChooser = null;
+      await cdp.sendSession(current.sessionId, 'DOM.setFileInputFiles', { files, backendNodeId: chooser.backendNodeId });
+    } catch (error) {
+      await uploads.discard(uploadId);
+      throw error;
+    }
+  };
+  runtime.uploadCancel = async ({ chooserId, uploadId }) => {
+    if (uploadId !== undefined) {
+      ownUpload(uploadId);
+      await uploads.cancel(uploadId);
+      return;
+    }
+    const current = chooserTab(chooserId);
+    current.fileChooser = null;
+    await uploads.discardUnfinished({ owner: uploadOwner, chooserId });
   };
   runtime.surfaceFrame = (request) => surface.frame(request);
   runtime.surfaceInput = (events, theme) => surface.input(events, theme);
@@ -892,6 +970,8 @@ export const createBrowserRuntime = ({
     eventCleanup?.();
     for (const current of tabs.values()) clearTimeout(current.navigationTimer);
     await proxy?.close();
+    if (sharedUploads) await uploads.release(uploadOwner);
+    else await uploads.close();
     contextId = null;
     tabs.clear();
     sessions.clear();

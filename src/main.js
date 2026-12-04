@@ -7,7 +7,8 @@ import { loadConfig } from './config.js';
 import { createDevServerScanner } from './dev-servers.js';
 import { createService } from './service.js';
 import { createSessionMarks } from './session-marks.js';
-import { createSharedBrowser } from './shared-browser.js';
+import { SHUTDOWN_DEADLINE_MS, createSharedBrowser } from './shared-browser.js';
+import { createUploads, sweepUploads } from './uploads.js';
 
 const readPort = (value) => {
   const port = Number(value);
@@ -33,13 +34,16 @@ export const startService = async ({
   const devServers = config.discoverDevServers ? createDevServerScanner() : null;
   // Outside OpenChamber, as in tests, there is no host to call back.
   const marks = env[OPENCHAMBER_HOST_CALLBACK_URL_ENV] ? createSessionMarks({ host: createServiceHost({ env }) }) : null;
+  const dataDir = env.OPENCHAMBER_SERVICE_DATA_DIR || null;
   const shared = !runtime && config.profile === 'persistent'
     ? createSharedBrowser({ ...config, devServers, dataDir: env.OPENCHAMBER_SERVICE_DATA_DIR })
     : null;
+  if (dataDir && !runtime && !shared) await sweepUploads(dataDir);
+  const uploads = runtime ? null : createUploads({ dataDir, maxBytes: config.maxUploadBytes });
   const browserRuntime = runtime ?? createBrowserManager({
     createRuntime: shared
-      ? (owner) => createBrowserRuntime({ ...config, devServers, shared, owner })
-      : () => createBrowserRuntime({ ...config, devServers }),
+      ? (owner) => createBrowserRuntime({ ...config, devServers, uploads, shared, owner })
+      : () => createBrowserRuntime({ ...config, devServers, uploads }),
     ...(marks ? { onSessionsChanged: marks.sync } : {}),
     shared,
   });
@@ -50,6 +54,14 @@ export const startService = async ({
   });
   await service.listen();
   void browserRuntime.start?.().catch(() => {});
+  if (!uploads) return service;
+  const closeService = service.close.bind(service);
+  service.close = async () => {
+    const deadline = Date.now() + SHUTDOWN_DEADLINE_MS;
+    uploads.stop();
+    await closeService();
+    await uploads.close({ timeoutMs: deadline - Date.now() }).catch(() => {});
+  };
   return service;
 };
 

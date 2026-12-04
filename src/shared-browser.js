@@ -6,6 +6,7 @@ import { connectCdp } from './cdp-client.js';
 import { adoptChrome, closeChrome, isProcessAlive, launchPersistentChrome } from './persistent-chrome.js';
 import { networkGrants, originGrants } from './config.js';
 import { PROXY_IDENTITY_HEADER, PROXY_IDENTITY_PATH, createPolicyProxy } from './policy-proxy.js';
+import { sweepUploads } from './uploads.js';
 
 const STATE_VERSION = 1;
 const SAVE_DELAY_MS = 250;
@@ -16,7 +17,8 @@ const RESTORE_WINDOW_MS = 10_000;
 const SHUTDOWN_DROP_MS = 3_000;
 const LOCK_RETRY_MS = 3_000;
 const CLOSE_CONFIRM_MS = 5_000;
-const SHUTDOWN_DEADLINE_MS = 4_000;
+export const SHUTDOWN_DEADLINE_MS = 4_000;
+const STATE_RACE_READ_MS = 2_000;
 const PROFILE_SIZE_TTL_MS = 5 * 60_000;
 const STARTUP_BLANKS = new Set(['chrome://newtab/', 'chrome://new-tab-page/']);
 
@@ -485,7 +487,12 @@ export const createSharedBrowser = ({
       saved.token = token;
     } catch (error) {
       if (error?.code !== 'EEXIST') throw error;
-      const winner = readState(statePath);
+      const readDeadline = Date.now() + STATE_RACE_READ_MS;
+      let winner = readState(statePath);
+      while ((winner.problem || !winner.state.proxyPort) && Date.now() < readDeadline) {
+        await wait(50);
+        winner = readState(statePath);
+      }
       if (winner.problem) throw new Error(`Another start wrote ${path.basename(statePath)} at the same time and it cannot be read yet; retry`);
       if (winner.state.proxyPort) {
         Object.assign(saved, winner.state);
@@ -526,6 +533,7 @@ export const createSharedBrowser = ({
     saved.token ??= crypto.randomBytes(24).toString('hex');
     proxyPolicy.identity = saved.token;
     await flush();
+    await sweepUploads(dataDir).catch(() => {});
   };
 
   const lost = (current) => {

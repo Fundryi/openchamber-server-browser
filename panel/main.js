@@ -1987,6 +1987,11 @@ ${GUEST_UI_LOOK_CSS}`;
     return `${directory} \xB7 ${session.length > 12 ? `${session.slice(0, 12)}\u2026` : session}`;
   };
 
+  // src/upload-limits.js
+  var UPLOAD_CHUNK_BYTES = 45e3;
+  var UPLOAD_CHUNK_BASE64_MAX = Math.ceil(UPLOAD_CHUNK_BYTES / 3) * 4;
+  var DEFAULT_MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+
   // src/panel.js
   var host = connectHost();
   var root = document.querySelector("#root");
@@ -2223,6 +2228,23 @@ ${GUEST_UI_LOOK_CSS}`;
   dialogRow.setAttribute("aria-label", "The page asks");
   dialogRow.append(dialogMessage, dialogInput, dialogCancel, dialogAccept);
   var shownDialog = null;
+  var uploadMessage = document.createElement("span");
+  uploadMessage.className = "dialog-message";
+  var uploadInput = document.createElement("input");
+  uploadInput.type = "file";
+  uploadInput.hidden = true;
+  uploadInput.className = "upload-input";
+  uploadInput.setAttribute("aria-label", "File for the page");
+  var uploadCancel = dialogButton("Cancel");
+  var uploadChoose = dialogButton("Choose");
+  var uploadRow = document.createElement("div");
+  uploadRow.className = "row dialog-row upload-row";
+  uploadRow.hidden = true;
+  uploadRow.setAttribute("role", "group");
+  uploadRow.setAttribute("aria-label", "The page wants a file");
+  uploadRow.append(uploadInput, uploadMessage, uploadCancel, uploadChoose);
+  var shownChooser = null;
+  var uploading = null;
   var consoleSignature = "";
   var renderConsole = () => {
     root.classList.toggle("console-open", consoleOpen);
@@ -2360,12 +2382,13 @@ ${tab.url}`;
   var navigationRow = document.createElement("div");
   navigationRow.className = "row navigation-row";
   navigationRow.append(back, forward, reload, omnibox, customSize, divider(), viewportGroup, divider(), devtoolsToggle, selectCompatibility, keyboardToggle);
-  root.append(tabStrip, navigationRow, dialogRow, consolePanel);
+  root.append(tabStrip, navigationRow, dialogRow, uploadRow, consolePanel);
   document.body.append(typingField);
   var requestedHeight = null;
   var syncHeight = () => {
     if (!root.clientWidth) return;
-    const height = Math.ceil((dialogRow.hidden ? navigationRow : dialogRow).getBoundingClientRect().bottom) + (consoleOpen ? CONSOLE_HEIGHT : 0);
+    const lastRow = [uploadRow, dialogRow, navigationRow].find((row) => !row.hidden);
+    const height = Math.ceil(lastRow.getBoundingClientRect().bottom) + (consoleOpen ? CONSOLE_HEIGHT : 0);
     if (height === requestedHeight) return;
     requestedHeight = height;
     void host.setHeight(height).catch(() => {
@@ -2463,6 +2486,21 @@ ${tab.url}`;
     }
     shownDialog = dialog ? dialogSignature : null;
     dialogAccept.disabled = dialogCancel.disabled = dialogInput.disabled = requestPending || !usable;
+    const chooser = selected?.fileChooser ?? null;
+    uploadRow.hidden = !chooser;
+    if ((chooser?.id ?? null) !== shownChooser) {
+      shownChooser = chooser?.id ?? null;
+      if (uploading && uploading.chooserId !== shownChooser) {
+        uploading.stopped = true;
+        uploading = null;
+      }
+      uploadInput.value = "";
+      uploadInput.multiple = chooser?.multiple === true;
+    }
+    uploadMessage.textContent = uploading ? `Sending ${uploading.total ? Math.floor(uploading.sent / uploading.total * 100) : 100}%` : chooser?.multiple ? "This page wants files" : "This page wants a file";
+    uploadChoose.disabled = requestPending || !inControl || Boolean(uploading);
+    uploadChoose.title = inControl ? "" : "Click the page to take control, then choose a file";
+    uploadCancel.disabled = requestPending || !inControl;
     const viewport = selected?.viewport ?? null;
     const choice = viewportChoice(viewport);
     currentCustomOption.textContent = choice === "custom" ? `Custom ${viewport.width} \xD7 ${viewport.height}` : "";
@@ -2637,6 +2675,80 @@ ${tab.url}`;
     if (event.key !== "Enter" && event.key !== "Escape") return;
     event.preventDefault();
     answerDialog(event.key === "Enter");
+  });
+  var UPLOAD_PARALLEL_REQUESTS = 4;
+  var base64 = (bytes) => {
+    let binary = "";
+    for (let index = 0; index < bytes.length; index += 32768) binary += String.fromCharCode(...bytes.subarray(index, index + 32768));
+    return btoa(binary);
+  };
+  var uploadCall = async (path, payload) => {
+    const result = await host.serviceRequest({ method: "POST", path, body: JSON.stringify(payload) });
+    if (result.status < 200 || result.status >= 300) throw new Error(errorFromBody(result.body) ?? `Service returned ${result.status}`);
+    return JSON.parse(result.body);
+  };
+  var sendFiles = async (chooserId, generation, files) => {
+    const job = { chooserId, uploadId: null, stopped: false, sent: 0, total: files.reduce((sum, file) => sum + file.size, 0) };
+    uploading = job;
+    commandError = null;
+    render();
+    try {
+      const { uploadId } = await uploadCall("/browser/upload/start", {
+        chooserId,
+        generation,
+        files: files.map(({ name, size }) => ({ name, size }))
+      });
+      job.uploadId = uploadId;
+      const chunks = files.flatMap((file, index) => Array.from(
+        { length: Math.ceil(file.size / UPLOAD_CHUNK_BYTES) },
+        (_, number) => ({ file, index, offset: number * UPLOAD_CHUNK_BYTES })
+      ));
+      let next = 0;
+      const worker = async () => {
+        while (next < chunks.length && !job.stopped) {
+          const { file, index, offset } = chunks[next++];
+          const bytes = new Uint8Array(await file.slice(offset, offset + UPLOAD_CHUNK_BYTES).arrayBuffer());
+          await uploadCall("/browser/upload/chunk", { uploadId, file: index, offset, data: base64(bytes) });
+          job.sent += bytes.length;
+          render();
+        }
+      };
+      await Promise.all(Array.from({ length: UPLOAD_PARALLEL_REQUESTS }, () => worker().catch((error) => {
+        job.stopped = true;
+        throw error;
+      })));
+      if (job.stopped) return;
+      uploading = null;
+      await request("/browser/upload/finish", { uploadId });
+    } catch (error) {
+      if (job.uploadId) void uploadCall("/browser/upload/cancel", { uploadId: job.uploadId }).catch(() => {
+      });
+      if (uploading === job) commandError = error instanceof Error ? error.message : "The upload failed";
+    } finally {
+      if (uploading === job) uploading = null;
+      render();
+    }
+  };
+  var pickerFor = null;
+  uploadChoose.addEventListener("click", () => {
+    if (!shownChooser || uploading || !state) return;
+    pickerFor = { chooserId: shownChooser, generation: state.generation };
+    uploadInput.click();
+  });
+  uploadInput.addEventListener("change", () => {
+    const files = Array.from(uploadInput.files ?? []);
+    const picked = pickerFor;
+    pickerFor = null;
+    uploadInput.value = "";
+    if (!picked || picked.chooserId !== shownChooser || picked.generation !== state?.generation || uploading || files.length === 0) return;
+    void sendFiles(picked.chooserId, picked.generation, files);
+  });
+  uploadCancel.addEventListener("click", () => {
+    if (!shownChooser) return;
+    if (!state) return;
+    if (uploading) uploading.stopped = true;
+    uploading = null;
+    void request("/browser/upload/cancel", { chooserId: shownChooser, generation: state.generation });
   });
   chatButton.addEventListener("click", () => {
     const chat = currentChat();
@@ -2853,6 +2965,7 @@ ${tab.url}`;
     rows.observe(tabStrip);
     rows.observe(navigationRow);
     rows.observe(dialogRow);
+    rows.observe(uploadRow);
     void refresh();
     window.setInterval(() => {
       void refresh();

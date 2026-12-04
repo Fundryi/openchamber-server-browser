@@ -52,6 +52,11 @@ const createRuntime = () => {
     async setDevTools(open, generation) { calls.push(['devtools', open, generation]); },
     async typeText(events, generation) { calls.push(['type', events, generation]); },
     async answerDialog(accept, text, generation) { calls.push(['dialog', accept, text, generation]); },
+    async upload(operation, parameters) {
+      calls.push(['upload', operation, parameters]);
+      if (parameters.uploadId === 'gone') throw new Error('That upload is no longer open');
+      return operation === 'start' ? 'upload-1' : undefined;
+    },
     async surfaceFrame(request) {
       calls.push(['frame', request.after, request.wait]);
       return { sequence: 4, bytes: Buffer.from('jpeg'), mime: 'image/jpeg', width: 800, height: 600, title: 'Frame 😀\nTitle' };
@@ -147,6 +152,44 @@ test('answers the page\'s dialog from the dock, an empty prompt answer included'
 
   assert.deepEqual(statuses, [200, 200, 400, 400]);
   assert.deepEqual(fixture.runtime.calls, [['dialog', true, '', 1], ['dialog', false, undefined, 1]]);
+});
+
+test('takes upload chunks only in the shape the dock sends them', async (context) => {
+  const fixture = await startFixture();
+  context.after(() => fixture.service.close());
+  const post = async (operation, body) => {
+    const response = await fetch(`${fixture.origin}/browser/upload/${operation}`, { method: 'POST', headers: authorization, body: JSON.stringify(body) });
+    return [response.status, await response.json().catch(() => null)];
+  };
+  const data = Buffer.from('hello').toString('base64');
+
+  const started = await post('start', { chooserId: 'chooser-1', generation: 1, files: [{ name: 'a.txt', size: 5 }] });
+  const sent = await post('chunk', { uploadId: 'upload-1', file: 0, offset: 0, data });
+  const finished = await post('finish', { uploadId: 'upload-1' });
+  const cancelled = await post('cancel', { chooserId: 'chooser-1', generation: 1 });
+  const discarded = await post('cancel', { uploadId: 'upload-1' });
+  const gone = await post('finish', { uploadId: 'gone' });
+  const refused = await Promise.all([
+    post('start', { chooserId: 'chooser-1', generation: 1, files: [] }),
+    post('start', { chooserId: 'chooser-1', generation: 1, files: [{ name: 'a.txt', size: -1 }] }),
+    post('start', { generation: 1, files: [{ name: 'a.txt', size: 1 }] }),
+    post('start', { chooserId: 'chooser-1', files: [{ name: 'a.txt', size: 1 }] }),
+    post('cancel', { chooserId: 'chooser-1' }),
+    post('chunk', { uploadId: 'upload-1', file: 0, offset: 0, data: 'not base64!' }),
+    post('chunk', { uploadId: 'upload-1', file: 0, offset: 0, data: 'A'.repeat(60_004) }),
+    post('chunk', { uploadId: 'upload-1', file: -1, offset: 0, data }),
+    post('chunk', { uploadId: 'upload-1', file: 0, offset: 1.5, data }),
+    post('finish', {}),
+  ]);
+
+  assert.deepEqual(started, [200, { ok: true, uploadId: 'upload-1' }]);
+  assert.deepEqual([sent[0], finished[0], cancelled[0], discarded[0]], [200, 200, 200, 200]);
+  assert.deepEqual(gone, [404, { ok: false, error: 'That upload is no longer open' }]);
+  assert.deepEqual(refused.map(([status]) => status), refused.map(() => 400));
+  assert.deepEqual(fixture.runtime.calls.map(([, operation]) => operation), ['start', 'chunk', 'finish', 'cancel', 'cancel', 'finish']);
+  assert.deepEqual(fixture.runtime.calls[3][2], { chooserId: 'chooser-1', generation: 1 });
+  assert.deepEqual(fixture.runtime.calls[4][2], { uploadId: 'upload-1' });
+  assert.deepEqual(fixture.runtime.calls[1][2], { uploadId: 'upload-1', file: 0, offset: 0, bytes: Buffer.from('hello') });
 });
 
 test('starts and checks the handback wait over the waits wire', async (context) => {

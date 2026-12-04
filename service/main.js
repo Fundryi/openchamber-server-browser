@@ -3640,7 +3640,7 @@ var require_websocket_server = __commonJS({
 });
 
 // src/main.js
-import path5 from "node:path";
+import path6 from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // node_modules/@openchamber/sdk/dist/scrollbar-style.js
@@ -4988,7 +4988,8 @@ var createBrowserManager = ({
           agentActive: entry.runtime.agentActive === true,
           chromePid: entry.runtime.chromePid ?? null,
           handbacks: shared ? shared.handbacks(entry.id) : entry.handbacks,
-          dialog: entry.runtime.dialog ?? null
+          dialog: entry.runtime.dialog ?? null,
+          fileChooser: entry.runtime.fileChooser ?? null
         }))
       };
     },
@@ -5096,6 +5097,35 @@ var createBrowserManager = ({
       const entry = requireSelected();
       touch(entry);
       return entry.runtime.answerDialog(accept, promptText);
+    },
+    async upload(operation, parameters, access) {
+      const requireUploader = () => {
+        if (controller !== "user" || access?.viewer == null || access.viewer !== controllingViewer) {
+          throw new Error("Only the viewer in control of the page can upload files to it");
+        }
+        requireDockAccess(access);
+        return requireSelected();
+      };
+      const entry = requireUploader();
+      touch(entry);
+      if (parameters.uploadId === void 0) {
+        requireGeneration(parameters.generation);
+        if (operation === "cancel") return entry.runtime.uploadCancel({ chooserId: parameters.chooserId });
+        const binding2 = { viewer: access.viewer, generation: viewGeneration, scopeId: entry.id };
+        return entry.runtime.uploadStart(parameters.chooserId, parameters.files, binding2);
+      }
+      const binding = entry.runtime.uploadBinding(parameters.uploadId);
+      if (!binding) throw new Error("That upload is no longer open");
+      const stillBound = () => {
+        if (requireUploader() !== entry || binding.viewer !== access.viewer || binding.scopeId !== selectedScopeId) {
+          throw new Error("Only the viewer in control of the page can upload files to it");
+        }
+        requireGeneration(binding.generation);
+      };
+      stillBound();
+      if (operation === "chunk") return entry.runtime.uploadChunk(parameters.uploadId, parameters.file, parameters.offset, parameters.bytes);
+      if (operation === "finish") return entry.runtime.uploadFinish(parameters.uploadId, stillBound);
+      return entry.runtime.uploadCancel({ uploadId: parameters.uploadId });
     },
     setViewerTheme(theme) {
       viewerTheme = theme;
@@ -5279,7 +5309,7 @@ var createBrowserManager = ({
 };
 
 // src/browser-runtime.js
-import crypto5 from "node:crypto";
+import crypto6 from "node:crypto";
 
 // src/page-scripts.js
 var MAX_TEXT_CHARS = 6e3;
@@ -7453,6 +7483,14 @@ var createPolicyProxy = (policy = {}) => {
   };
 };
 
+// src/upload-limits.js
+var UPLOAD_CHUNK_BYTES = 45e3;
+var UPLOAD_CHUNK_BASE64_MAX = Math.ceil(UPLOAD_CHUNK_BYTES / 3) * 4;
+var UPLOAD_MAX_FILES = 100;
+var UPLOAD_NAME_MAX = 1024;
+var DEFAULT_MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+var UPLOAD_STAGED_FILES_MAX = 400;
+
 // src/config.js
 var HTTP_PROTOCOLS = /* @__PURE__ */ new Set(["http:", "https:"]);
 var PROFILE_MODES = /* @__PURE__ */ new Set(["persistent", "temporary"]);
@@ -7519,6 +7557,9 @@ var parseConfig = (value) => {
   if (value.maxTabs !== void 0 && (!Number.isInteger(value.maxTabs) || value.maxTabs < 1 || value.maxTabs > 500)) {
     throw new Error("config.maxTabs must be an integer from 1 to 500");
   }
+  if (value.maxUploadBytes !== void 0 && (!Number.isSafeInteger(value.maxUploadBytes) || value.maxUploadBytes < 1)) {
+    throw new Error("config.maxUploadBytes must be a positive whole number of bytes");
+  }
   const allowedOrigins = (value.allowedOrigins ?? []).map(parseAllowedOrigin);
   return Object.freeze({
     chromePath: chromePath?.trim() ?? null,
@@ -7526,7 +7567,8 @@ var parseConfig = (value) => {
     allowedNetworks: Object.freeze((value.allowedNetworks ?? []).map(parseAllowedNetwork)),
     discoverDevServers: value.discoverDevServers === true,
     profile: value.profile ?? "persistent",
-    maxTabs: value.maxTabs ?? DEFAULT_MAX_TABS
+    maxTabs: value.maxTabs ?? DEFAULT_MAX_TABS,
+    maxUploadBytes: value.maxUploadBytes ?? DEFAULT_MAX_UPLOAD_BYTES
   });
 };
 var loadConfig = ({ entryUrl = import.meta.url, configPath } = {}) => {
@@ -7679,10 +7721,10 @@ var createNativeSelectCompatibility = ({ ensurePage, reportError }) => {
 };
 
 // src/shared-browser.js
-import crypto4 from "node:crypto";
-import fs4 from "node:fs";
+import crypto5 from "node:crypto";
+import fs5 from "node:fs";
 import net3 from "node:net";
-import path4 from "node:path";
+import path5 from "node:path";
 
 // src/persistent-chrome.js
 import { execFile as execFile2, spawn as spawn2 } from "node:child_process";
@@ -7941,6 +7983,252 @@ var launchPersistentChrome = async ({ chromePath = null, profileDir, proxyServer
   }
 };
 
+// src/uploads.js
+import crypto4 from "node:crypto";
+import fs4 from "node:fs/promises";
+import os2 from "node:os";
+import path4 from "node:path";
+var UPLOAD_LIFETIME_MS = 60 * 60 * 1e3;
+var NAME_BYTES_MAX = 200;
+var WINDOWS_RESERVED = /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(\.|$)/i;
+var truncateBytes = (text2, budget) => {
+  let result = "";
+  let used = 0;
+  for (const character of text2) {
+    used += Buffer.byteLength(character);
+    if (used > budget) break;
+    result += character;
+  }
+  return result;
+};
+var trimTrailing = (text2) => text2.replace(/[ .]+$/, "");
+var safeFileName = (name) => {
+  const base = String(name).toWellFormed().split(/[\\/]/).at(-1).replace(/[\u0000-\u001f\u007f<>:"|?*]/g, "_");
+  let result = trimTrailing(truncateBytes(base, NAME_BYTES_MAX));
+  if (WINDOWS_RESERVED.test(result)) result = trimTrailing(truncateBytes(`_${result}`, NAME_BYTES_MAX));
+  return result || "file";
+};
+var megabytes = (bytes) => `${Math.round(bytes / (1024 * 1024) * 10) / 10} MB`;
+var gone = () => new Error("That upload is no longer open");
+var RETRYABLE_REMOVAL = /* @__PURE__ */ new Set(["EBUSY", "EPERM", "ENOTEMPTY"]);
+var removeDirectory2 = async (rm, directory) => {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await rm(directory, { recursive: true, force: true });
+      return true;
+    } catch (error) {
+      if (!RETRYABLE_REMOVAL.has(error?.code) || attempt >= 5) return false;
+      await new Promise((resolve) => setTimeout(resolve, 100 * attempt));
+    }
+  }
+};
+var writeAll = async (filePath, bytes, position) => {
+  const handle = await fs4.open(filePath, "r+");
+  try {
+    let written = 0;
+    while (written < bytes.length) {
+      const { bytesWritten } = await handle.write(bytes, written, bytes.length - written, position + written);
+      if (bytesWritten <= 0) throw new Error("The upload could not be saved");
+      written += bytesWritten;
+    }
+  } finally {
+    await handle.close();
+  }
+};
+var sweepUploads = async (dataDir) => {
+  const root = path4.join(dataDir, "uploads");
+  const rootStat = await fs4.lstat(root).catch(() => null);
+  if (!rootStat?.isDirectory()) return;
+  for (const entry of await fs4.readdir(root)) {
+    const entryPath = path4.join(root, entry);
+    const entryStat = await fs4.lstat(entryPath).catch(() => null);
+    if (!entryStat?.isDirectory()) continue;
+    await fs4.rm(entryPath, { recursive: true, force: true }).catch(() => {
+    });
+  }
+};
+var validFiles = (files) => Array.isArray(files) && files.length > 0 && files.length <= UPLOAD_MAX_FILES && files.every((file) => typeof file?.name === "string" && file.name.length > 0 && file.name.length <= UPLOAD_NAME_MAX && Number.isSafeInteger(file.size) && file.size >= 0);
+var createUploads = ({
+  dataDir = null,
+  maxBytes = DEFAULT_MAX_UPLOAD_BYTES,
+  totalBytes = maxBytes * 4,
+  totalFiles = UPLOAD_STAGED_FILES_MAX,
+  rm = fs4.rm
+} = {}) => {
+  const uploads = /* @__PURE__ */ new Map();
+  const undeleted = /* @__PURE__ */ new Set();
+  let staged = 0;
+  let stagedFiles = 0;
+  let rootPromise = null;
+  let ownRoot = null;
+  let closed2 = false;
+  const root = () => {
+    rootPromise ??= dataDir ? fs4.mkdir(path4.join(dataDir, "uploads"), { recursive: true }).then(() => path4.join(dataDir, "uploads")) : fs4.mkdtemp(path4.join(os2.tmpdir(), "openchamber-server-browser-uploads-")).then((directory) => {
+      ownRoot = directory;
+      return directory;
+    });
+    return rootPromise;
+  };
+  const remove = (upload, force = false) => {
+    if (upload.removal) return upload.removal;
+    if (closed2 && !force) return Promise.resolve();
+    upload.removed = true;
+    uploads.delete(upload.id);
+    clearTimeout(upload.timer);
+    upload.removal = (async () => {
+      await upload.ready.catch(() => {
+      });
+      await Promise.allSettled(upload.writes);
+      if (upload.directory && !await removeDirectory2(rm, upload.directory)) {
+        undeleted.add(upload.directory);
+        return;
+      }
+      staged -= upload.bytes;
+      stagedFiles -= upload.fileCount;
+    })();
+    return upload.removal;
+  };
+  const removeWhere = (predicate) => Promise.all([...uploads.values()].filter(predicate).map(remove));
+  const find = async (id) => {
+    const upload = uploads.get(id);
+    if (!upload) throw gone();
+    await upload.ready;
+    if (upload.removed) throw gone();
+    return upload;
+  };
+  const initialize = async (upload, files) => {
+    const directory = path4.join(await root(), upload.id);
+    upload.directory = directory;
+    for (const [index, file] of files.entries()) {
+      if (upload.removed) throw gone();
+      const folder = path4.join(directory, String(index));
+      await fs4.mkdir(folder, { recursive: true });
+      const filePath = path4.join(folder, safeFileName(file.name));
+      await fs4.writeFile(filePath, "");
+      upload.files.push({ path: filePath, size: file.size, received: /* @__PURE__ */ new Set(), receivedBytes: 0 });
+    }
+    if (upload.removed) throw gone();
+  };
+  return {
+    get stagedBytes() {
+      return staged;
+    },
+    get stagedFiles() {
+      return stagedFiles;
+    },
+    get undeleted() {
+      return [...undeleted];
+    },
+    get(id) {
+      const upload = uploads.get(id);
+      return upload ? { owner: upload.owner, tabId: upload.tabId, chooserId: upload.chooserId, binding: upload.binding } : null;
+    },
+    start({ owner, tabId, chooserId, binding = null }, files) {
+      if (closed2) return Promise.reject(new Error("The browser is closing"));
+      if (!validFiles(files)) return Promise.reject(new Error(`Send from 1 to ${UPLOAD_MAX_FILES} files, each with a name and a size in bytes`));
+      const bytes = files.reduce((sum, file) => sum + file.size, 0);
+      if (bytes > maxBytes) return Promise.reject(new Error(`The files are ${megabytes(bytes)}; the browser takes at most ${megabytes(maxBytes)} per upload`));
+      for (const upload2 of uploads.values()) if (upload2.chooserId === chooserId && !upload2.finished) void remove(upload2);
+      if (staged + bytes > totalBytes || stagedFiles + files.length > totalFiles) {
+        return Promise.reject(new Error(`Uploads already waiting in the browser take ${megabytes(staged)} of ${megabytes(totalBytes)} and ${stagedFiles} of ${totalFiles} files; finish or cancel them first`));
+      }
+      staged += bytes;
+      stagedFiles += files.length;
+      const upload = {
+        id: crypto4.randomUUID(),
+        owner,
+        tabId,
+        chooserId,
+        binding,
+        bytes,
+        fileCount: files.length,
+        directory: null,
+        files: [],
+        writes: /* @__PURE__ */ new Set(),
+        finished: false,
+        removed: false,
+        removal: null,
+        timer: null
+      };
+      uploads.set(upload.id, upload);
+      upload.timer = setTimeout(() => void remove(upload), UPLOAD_LIFETIME_MS);
+      upload.timer.unref?.();
+      upload.ready = initialize(upload, files);
+      return upload.ready.then(() => upload.id, async (error) => {
+        await remove(upload);
+        throw error;
+      });
+    },
+    async chunk(id, fileIndex, offset, bytes) {
+      const upload = await find(id);
+      if (upload.finished) throw new Error("That upload is already finished");
+      const file = Number.isInteger(fileIndex) ? upload.files[fileIndex] : void 0;
+      if (!file) throw new Error("That upload has no such file");
+      if (!Number.isSafeInteger(offset) || offset < 0 || offset >= file.size || offset % UPLOAD_CHUNK_BYTES !== 0) {
+        throw new Error("The chunk offset does not fit the file");
+      }
+      if (bytes.length !== Math.min(UPLOAD_CHUNK_BYTES, file.size - offset)) throw new Error("The chunk has the wrong length");
+      if (file.received.has(offset)) throw new Error("That chunk was already sent");
+      if (upload.removed) throw gone();
+      file.received.add(offset);
+      const write = writeAll(file.path, bytes, offset);
+      upload.writes.add(write);
+      try {
+        await write;
+      } catch (error) {
+        file.received.delete(offset);
+        throw upload.removed ? gone() : error;
+      } finally {
+        upload.writes.delete(write);
+      }
+      if (upload.removed) throw gone();
+      file.receivedBytes += bytes.length;
+    },
+    async finish(id) {
+      const upload = await find(id);
+      if (upload.removed) throw gone();
+      if (upload.finished) throw new Error("That upload is already finished");
+      if (upload.files.some((file) => file.receivedBytes !== file.size)) throw new Error("Some of the file has not arrived yet");
+      upload.finished = true;
+      return upload.files.map((file) => file.path);
+    },
+    discard(id) {
+      const upload = uploads.get(id);
+      return upload ? remove(upload) : Promise.resolve();
+    },
+    async cancel(id) {
+      const upload = uploads.get(id);
+      if (!upload) throw gone();
+      if (upload.finished) throw new Error("That upload is already finished");
+      await remove(upload);
+    },
+    discardUnfinished({ owner, tabId, chooserId }) {
+      return removeWhere((upload) => !upload.finished && upload.owner === owner && (tabId === void 0 || upload.tabId === tabId) && (chooserId === void 0 || upload.chooserId === chooserId));
+    },
+    release(owner, tabId) {
+      return removeWhere((upload) => upload.owner === owner && (tabId === void 0 || upload.tabId === tabId));
+    },
+    stop() {
+      closed2 = true;
+    },
+    async close({ timeoutMs = Infinity } = {}) {
+      closed2 = true;
+      const cleanup = (async () => {
+        await Promise.all([...uploads.values()].map((upload) => remove(upload, true)));
+        await rootPromise?.catch(() => {
+        });
+        if (ownRoot) await removeDirectory2(rm, ownRoot);
+      })();
+      if (timeoutMs === Infinity) return cleanup;
+      let timer;
+      await Promise.race([cleanup, new Promise((resolve) => {
+        timer = setTimeout(resolve, Math.max(0, timeoutMs));
+      })]);
+      clearTimeout(timer);
+    }
+  };
+};
+
 // src/shared-browser.js
 var STATE_VERSION = 1;
 var SAVE_DELAY_MS = 250;
@@ -7952,6 +8240,7 @@ var SHUTDOWN_DROP_MS = 3e3;
 var LOCK_RETRY_MS = 3e3;
 var CLOSE_CONFIRM_MS = 5e3;
 var SHUTDOWN_DEADLINE_MS = 4e3;
+var STATE_RACE_READ_MS = 2e3;
 var PROFILE_SIZE_TTL_MS = 5 * 6e4;
 var STARTUP_BLANKS = /* @__PURE__ */ new Set(["chrome://newtab/", "chrome://new-tab-page/"]);
 var ownerKey = (owner) => owner ? JSON.stringify([owner.directory, owner.sessionId]) : null;
@@ -7977,15 +8266,15 @@ var parseState = (value) => {
 var readState = (statePath) => {
   let text2;
   try {
-    text2 = fs4.readFileSync(statePath, "utf8");
+    text2 = fs5.readFileSync(statePath, "utf8");
   } catch (error) {
     if (error?.code === "ENOENT") return { state: emptyState(), problem: null };
-    return { state: emptyState(), problem: `could not read ${path4.basename(statePath)}: ${error?.message ?? error}` };
+    return { state: emptyState(), problem: `could not read ${path5.basename(statePath)}: ${error?.message ?? error}` };
   }
   try {
     return { state: parseState(JSON.parse(text2)), problem: null };
   } catch (error) {
-    return { state: emptyState(), problem: `${path4.basename(statePath)} was unreadable (${error?.message ?? error})` };
+    return { state: emptyState(), problem: `${path5.basename(statePath)} was unreadable (${error?.message ?? error})` };
   }
 };
 var takeMatch = (pending, url) => {
@@ -8028,14 +8317,14 @@ var directoryBytes = async (directory) => {
     const current = pending.pop();
     let entries = [];
     try {
-      entries = await fs4.promises.readdir(current, { withFileTypes: true });
+      entries = await fs5.promises.readdir(current, { withFileTypes: true });
     } catch {
       continue;
     }
     for (const entry of entries) {
-      const full = path4.join(current, entry.name);
+      const full = path5.join(current, entry.name);
       if (entry.isDirectory()) pending.push(full);
-      else if (entry.isFile()) total += await fs4.promises.stat(full).then((stat) => stat.size, () => 0);
+      else if (entry.isFile()) total += await fs5.promises.stat(full).then((stat) => stat.size, () => 0);
     }
   }
   return total;
@@ -8060,8 +8349,8 @@ var createSharedBrowser = ({
   if (typeof dataDir !== "string" || dataDir.length === 0) {
     throw new Error('The saved browser profile needs OPENCHAMBER_SERVICE_DATA_DIR. Run the service from OpenChamber, or set "profile": "temporary" in config.json.');
   }
-  const profileDir = path4.join(dataDir, "chrome-profile");
-  const statePath = path4.join(dataDir, "browser-state.json");
+  const profileDir = path5.join(dataDir, "chrome-profile");
+  const statePath = path5.join(dataDir, "browser-state.json");
   const proxyPolicy = {
     grants: [...originGrants(allowedOrigins), ...networkGrants(allowedNetworks)],
     configPath,
@@ -8143,16 +8432,16 @@ var createSharedBrowser = ({
     const contents = JSON.stringify(snapshot());
     saving = saving.catch(() => {
     }).then(async () => {
-      await fs4.promises.mkdir(dataDir, { recursive: true });
-      const temporary = `${statePath}.${process.pid}-${crypto4.randomBytes(4).toString("hex")}.tmp`;
-      await fs4.promises.writeFile(temporary, contents, { mode: 384 });
+      await fs5.promises.mkdir(dataDir, { recursive: true });
+      const temporary = `${statePath}.${process.pid}-${crypto5.randomBytes(4).toString("hex")}.tmp`;
+      await fs5.promises.writeFile(temporary, contents, { mode: 384 });
       for (let attempt = 0; ; attempt += 1) {
         try {
-          await fs4.promises.rename(temporary, statePath);
+          await fs5.promises.rename(temporary, statePath);
           return;
         } catch (error) {
           if (attempt >= 20 || !["EPERM", "EACCES", "EBUSY"].includes(error?.code)) {
-            await fs4.promises.rm(temporary, { force: true });
+            await fs5.promises.rm(temporary, { force: true });
             throw error;
           }
           await wait3(50);
@@ -8209,10 +8498,10 @@ var createSharedBrowser = ({
     const cdp = browser?.cdp;
     if (!cdp?.isOpen) throw new Error("Chrome is not connected, so the tab cannot close now");
     deliberate.add(targetId);
-    const gone = new Promise((resolve) => closeWaiters.set(targetId, resolve));
+    const gone2 = new Promise((resolve) => closeWaiters.set(targetId, resolve));
     await cdp.send("Target.closeTarget", { targetId }).catch(() => {
     });
-    await Promise.race([gone, wait3(CLOSE_CONFIRM_MS)]);
+    await Promise.race([gone2, wait3(CLOSE_CONFIRM_MS)]);
     closeWaiters.delete(targetId);
     if (records.has(targetId)) {
       deliberate.delete(targetId);
@@ -8387,20 +8676,25 @@ var createSharedBrowser = ({
   const reserveFreshState = async () => {
     if (stateProblemPending) {
       stateProblemPending = false;
-      await fs4.promises.rename(statePath, `${statePath}.corrupt-${Date.now()}`).catch(() => {
+      await fs5.promises.rename(statePath, `${statePath}.corrupt-${Date.now()}`).catch(() => {
       });
     }
     const proxyPort = await freePort();
-    const token = crypto4.randomBytes(24).toString("hex");
-    await fs4.promises.mkdir(dataDir, { recursive: true });
+    const token = crypto5.randomBytes(24).toString("hex");
+    await fs5.promises.mkdir(dataDir, { recursive: true });
     try {
-      await fs4.promises.writeFile(statePath, JSON.stringify({ ...snapshot(), proxyPort, token }), { flag: "wx", mode: 384 });
+      await fs5.promises.writeFile(statePath, JSON.stringify({ ...snapshot(), proxyPort, token }), { flag: "wx", mode: 384 });
       saved.proxyPort = proxyPort;
       saved.token = token;
     } catch (error) {
       if (error?.code !== "EEXIST") throw error;
-      const winner = readState(statePath);
-      if (winner.problem) throw new Error(`Another start wrote ${path4.basename(statePath)} at the same time and it cannot be read yet; retry`);
+      const readDeadline = Date.now() + STATE_RACE_READ_MS;
+      let winner = readState(statePath);
+      while ((winner.problem || !winner.state.proxyPort) && Date.now() < readDeadline) {
+        await wait3(50);
+        winner = readState(statePath);
+      }
+      if (winner.problem) throw new Error(`Another start wrote ${path5.basename(statePath)} at the same time and it cannot be read yet; retry`);
       if (winner.state.proxyPort) {
         Object.assign(saved, winner.state);
         unreconciled = [...saved.tabs];
@@ -8433,13 +8727,15 @@ var createSharedBrowser = ({
     }
     if (stateProblemPending) {
       stateProblemPending = false;
-      await fs4.promises.rename(statePath, `${statePath}.corrupt-${Date.now()}`).catch(() => {
+      await fs5.promises.rename(statePath, `${statePath}.corrupt-${Date.now()}`).catch(() => {
       });
     }
     saved.proxyPort = Number(proxy.address.split(":").pop());
-    saved.token ??= crypto4.randomBytes(24).toString("hex");
+    saved.token ??= crypto5.randomBytes(24).toString("hex");
     proxyPolicy.identity = saved.token;
     await flush();
+    await sweepUploads(dataDir).catch(() => {
+    });
   };
   const lost = (current) => {
     if (browser !== current) return;
@@ -9011,7 +9307,8 @@ var createTab = (targetId, sessionId, openerId) => ({
   compatibility: null,
   lastActive: 0,
   // An alert, confirm, or prompt waiting for the viewer's answer in the dock.
-  dialog: null
+  dialog: null,
+  fileChooser: null
 });
 var isScopePage = (info, contextId) => info?.type === "page" && info.browserContextId === contextId && info.subtype !== "prerender";
 var createBrowserRuntime = ({
@@ -9021,8 +9318,12 @@ var createBrowserRuntime = ({
   configPath = null,
   devServers = null,
   shared = null,
-  owner = null
+  owner = null,
+  uploads: sharedUploads = null,
+  maxUploadBytes
 } = {}) => {
+  const uploads = sharedUploads ?? createUploads({ maxBytes: maxUploadBytes });
+  const uploadOwner = crypto6.randomUUID();
   const chrome = shared ? null : createChromeProcess({ chromePath });
   const proxy = shared ? null : createPolicyProxy({
     grants: [...originGrants(allowedOrigins), ...networkGrants(allowedNetworks)],
@@ -9104,6 +9405,10 @@ var createBrowserRuntime = ({
     },
     get dialog() {
       return activeTab()?.dialog ?? null;
+    },
+    get fileChooser() {
+      const chooser = activeTab()?.fileChooser;
+      return chooser ? { id: chooser.id, multiple: chooser.multiple } : null;
     },
     get tabs() {
       return Array.from(tabs.values(), (current) => ({
@@ -9210,6 +9515,7 @@ var createBrowserRuntime = ({
     agentTargets.delete(targetId);
     sessions.delete(current.sessionId);
     clearTimeout(current.navigationTimer);
+    void uploads.release(uploadOwner, targetId);
     contextMenu.forget(current.sessionId);
     inspector.endTab(current.sessionId);
     if (devtools?.targetId === targetId) void devtools.close();
@@ -9242,6 +9548,7 @@ var createBrowserRuntime = ({
         cdp.sendSession(sessionId, "Page.enable"),
         cdp.sendSession(sessionId, "Runtime.enable"),
         cdp.sendSession(sessionId, "Log.enable"),
+        cdp.sendSession(sessionId, "Page.setInterceptFileChooserDialog", { enabled: true }),
         cdp.sendSession(sessionId, "Runtime.addBinding", { name: MENU_BINDING, executionContextName: MENU_WORLD })
       ]);
       await applyViewport(cdp, sessionId, runtime.viewport);
@@ -9302,6 +9609,11 @@ var createBrowserRuntime = ({
     dialogListeners.add(listener);
     return () => dialogListeners.delete(listener);
   };
+  const AGENT_FILE_CHOOSER_NOTE = "A file chooser is open on this page; agents cannot upload files; ask the person to take over and choose one.";
+  const openFileChooser = (current, { backendNodeId, mode }) => {
+    void uploads.discardUnfinished({ owner: uploadOwner, tabId: current.targetId });
+    current.fileChooser = Number.isInteger(backendNodeId) ? { id: crypto6.randomUUID(), multiple: mode === "selectMultiple", backendNodeId } : null;
+  };
   const handleEvent = (event) => {
     if (!event.sessionId) {
       handleTargetEvent(event);
@@ -9314,6 +9626,8 @@ var createBrowserRuntime = ({
       if (!event.params.frame.parentId) {
         current.mainFrameId = event.params.frame.id;
         current.problems.length = 0;
+        current.fileChooser = null;
+        void uploads.release(uploadOwner, current.targetId);
         contextMenu.forget(current.sessionId);
         current.url = event.params.frame.url;
         void refreshNavigation(current);
@@ -9336,6 +9650,7 @@ var createBrowserRuntime = ({
     }
     if (event.method === "Page.screencastFrame") scheduleNavigationRefresh(current);
     if (event.method === "Page.javascriptDialogOpening") openDialog(current, event.params);
+    if (event.method === "Page.fileChooserOpened") openFileChooser(current, event.params);
     if (event.method === "Page.javascriptDialogClosed") {
       current.dialog = null;
       if (current.viewportStale) void applyViewport(cdp, current.sessionId, effectiveViewport()).catch(() => {
@@ -9666,7 +9981,7 @@ var createBrowserRuntime = ({
   const surface = createSurface(runtime);
   let copyRequest = null;
   const offerCopy = (text2, { devtools: devtools2 = false } = {}) => {
-    copyRequest = { id: crypto5.randomUUID(), text: text2.length > GUEST_CLIPBOARD_TEXT_MAX ? null : text2, at: Date.now(), devtools: devtools2 };
+    copyRequest = { id: crypto6.randomUUID(), text: text2.length > GUEST_CLIPBOARD_TEXT_MAX ? null : text2, at: Date.now(), devtools: devtools2 };
   };
   const contextMenu = createContextMenu({
     navigationState: () => ({ canGoBack: runtime.canGoBack, canGoForward: runtime.canGoForward }),
@@ -9706,8 +10021,13 @@ var createBrowserRuntime = ({
       for (const current of tabs.values()) if (current.dialog) answerForAgent(current);
       try {
         const data = await execute(action, parameters, signal);
-        await (tabs.get(data?.tabId ?? parameters?.tabId ?? lastUsedTargetId) ?? activeTab())?.compatibility.whenIdle();
-        return dialogs.length > 0 ? { ...data, dialogs } : data;
+        const acted = tabs.get(data?.tabId ?? parameters?.tabId ?? lastUsedTargetId) ?? activeTab();
+        await acted?.compatibility.whenIdle();
+        return {
+          ...data,
+          ...dialogs.length > 0 ? { dialogs } : {},
+          ...acted?.fileChooser ? { fileChooser: AGENT_FILE_CHOOSER_NOTE } : {}
+        };
       } finally {
         runtime.agentActive = false;
         servingTargetId = null;
@@ -9721,6 +10041,57 @@ var createBrowserRuntime = ({
     const current = activeTab();
     if (!current?.dialog) throw new Error("The page has no dialog open");
     await answerDialog(current, accept, current.dialog.type === "prompt" && accept ? promptText ?? "" : void 0);
+  };
+  const chooserTab = (chooserId) => {
+    const current = activeTab();
+    if (!current?.fileChooser || current.fileChooser.id !== chooserId) throw new Error("The page's file chooser is no longer open");
+    return current;
+  };
+  const ownUpload = (uploadId) => {
+    const upload = uploads.get(uploadId);
+    if (upload?.owner !== uploadOwner) throw new Error("That upload is no longer open");
+    return upload;
+  };
+  runtime.uploadBinding = (uploadId) => {
+    const upload = uploads.get(uploadId);
+    return upload?.owner === uploadOwner ? upload.binding : null;
+  };
+  runtime.uploadStart = async (chooserId, files, binding = null) => {
+    const current = chooserTab(chooserId);
+    if (!current.fileChooser.multiple && files.length !== 1) throw new Error("This file input takes one file");
+    return uploads.start({ owner: uploadOwner, tabId: current.targetId, chooserId, binding }, files);
+  };
+  runtime.uploadChunk = async (uploadId, fileIndex, offset, bytes) => {
+    chooserTab(ownUpload(uploadId).chooserId);
+    await uploads.chunk(uploadId, fileIndex, offset, bytes);
+  };
+  runtime.uploadFinish = async (uploadId, stillAllowed = () => {
+  }) => {
+    const upload = ownUpload(uploadId);
+    const current = chooserTab(upload.chooserId);
+    const chooser = current.fileChooser;
+    const files = await uploads.finish(uploadId);
+    try {
+      await stillAllowed();
+      if (closed2 || tabs.get(current.targetId) !== current || activeTab() !== current || current.fileChooser !== chooser) {
+        throw new Error("The page's file chooser is no longer open");
+      }
+      current.fileChooser = null;
+      await cdp.sendSession(current.sessionId, "DOM.setFileInputFiles", { files, backendNodeId: chooser.backendNodeId });
+    } catch (error) {
+      await uploads.discard(uploadId);
+      throw error;
+    }
+  };
+  runtime.uploadCancel = async ({ chooserId, uploadId }) => {
+    if (uploadId !== void 0) {
+      ownUpload(uploadId);
+      await uploads.cancel(uploadId);
+      return;
+    }
+    const current = chooserTab(chooserId);
+    current.fileChooser = null;
+    await uploads.discardUnfinished({ owner: uploadOwner, chooserId });
   };
   runtime.surfaceFrame = (request) => surface.frame(request);
   runtime.surfaceInput = (events, theme) => surface.input(events, theme);
@@ -9767,6 +10138,8 @@ var createBrowserRuntime = ({
     eventCleanup?.();
     for (const current of tabs.values()) clearTimeout(current.navigationTimer);
     await proxy?.close();
+    if (sharedUploads) await uploads.release(uploadOwner);
+    else await uploads.close();
     contextId = null;
     tabs.clear();
     sessions.clear();
@@ -9778,7 +10151,7 @@ var createBrowserRuntime = ({
 
 // src/dev-servers.js
 import { spawn as spawnProcess } from "node:child_process";
-import fs5 from "node:fs/promises";
+import fs6 from "node:fs/promises";
 var SCAN_TIMEOUT_MS = 2500;
 var CACHE_TTL_MS = 3e3;
 var IGNORED_PORTS = /* @__PURE__ */ new Set([22, 53, 445, 631, 3306, 5432, 6379, 9229, 27017]);
@@ -9890,7 +10263,7 @@ var runCommand = (spawn3, command, args) => new Promise((resolve) => {
 var createDevServerScanner = ({
   platform = process.platform,
   spawn: spawn3 = spawnProcess,
-  files = fs5,
+  files = fs6,
   selfPid = process.pid,
   hostPid = process.ppid,
   now = Date.now
@@ -9938,8 +10311,8 @@ var createDevServerScanner = ({
       return devServerGrants(listeners, (listener) => listener.pid === null || excluded.has(listener.pid));
     }
     if (platform !== "linux") return [];
-    const tables = await Promise.all([["/proc/net/tcp", 4], ["/proc/net/tcp6", 6]].map(async ([path6, family]) => {
-      const table = await files.readFile(path6, "utf8").catch(() => null);
+    const tables = await Promise.all([["/proc/net/tcp", 4], ["/proc/net/tcp6", 6]].map(async ([path7, family]) => {
+      const table = await files.readFile(path7, "utf8").catch(() => null);
       return table === null ? null : parseProcListeners(table, family);
     }));
     if (tables.every((table) => table === null)) return [];
@@ -9960,13 +10333,13 @@ var createDevServerScanner = ({
 };
 
 // src/service.js
-import crypto8 from "node:crypto";
+import crypto9 from "node:crypto";
 import http2 from "node:http";
 import net4 from "node:net";
 
 // src/handback-wait.js
-import crypto6 from "node:crypto";
-var PROCESS_ID = crypto6.randomUUID();
+import crypto7 from "node:crypto";
+var PROCESS_ID = crypto7.randomUUID();
 var closed = (id) => ({ id, fired: true, summary: "The server browser of this chat closed before the user handed it back." });
 var startHandbackWait = (runtime, { type, session }) => {
   if (type !== "handback") return { ok: false, error: `This service has no wait "${type}".` };
@@ -9984,8 +10357,8 @@ var checkHandbackWait = (runtime, { id, state }) => {
 
 // src/status-section.js
 import { spawn as spawnProcess2 } from "node:child_process";
-import crypto7 from "node:crypto";
-import fs6 from "node:fs/promises";
+import crypto8 from "node:crypto";
+import fs7 from "node:fs/promises";
 
 // src/scope-label.js
 var scopeLabel = (scope) => {
@@ -10003,7 +10376,7 @@ var CHART_GAP_MS = 3 * STEP_SECONDS * 1e3;
 var LABEL_MAX = 60;
 var TEXT_MAX = 200;
 var clip = (text2, max) => text2.length > max ? `${text2.slice(0, max - 1)}\u2026` : text2;
-var scopeKey = (id) => crypto7.createHash("sha256").update(id).digest("hex").slice(0, 16);
+var scopeKey = (id) => crypto8.createHash("sha256").update(id).digest("hex").slice(0, 16);
 var formatBytes = (bytes) => bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1024 ** 2))} MB`;
 var pageHost = (url) => {
   try {
@@ -10047,7 +10420,7 @@ var parsePs = (output) => {
   }
   return processes;
 };
-var createMemoryReader = ({ platform = process.platform, spawn: spawn3 = spawnProcess2, files = fs6 } = {}) => async (roots) => {
+var createMemoryReader = ({ platform = process.platform, spawn: spawn3 = spawnProcess2, files = fs7 } = {}) => async (roots) => {
   if (platform === "darwin") {
     const output2 = await runCommand(spawn3, "top", ["-l", "1", "-stats", "pid,ppid,mem"]);
     return output2 === null ? null : treeBytes(parseTop(output2), roots);
@@ -10198,7 +10571,7 @@ var authorized = (request, token) => {
   if (typeof header !== "string" || !header.startsWith("Bearer ")) return false;
   const provided = Buffer.from(header.slice(7));
   const expected = Buffer.from(token);
-  return provided.length === expected.length && crypto8.timingSafeEqual(provided, expected);
+  return provided.length === expected.length && crypto9.timingSafeEqual(provided, expected);
 };
 var withScheme = (address) => {
   if (/^[a-z][a-z\d+.-]*:\/\//i.test(address)) return address;
@@ -10274,6 +10647,24 @@ var INSPECTOR_STATUS = Object.freeze({
 var identityProperty = (value, name) => {
   const text2 = stringProperty(value, name);
   return text2 && text2.length <= 128 ? text2 : null;
+};
+var BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+var readUploadRequest = (operation, body) => {
+  const uploadId = identityProperty(body, "uploadId");
+  if (operation === "start" || operation === "cancel" && !uploadId) {
+    const chooserId = identityProperty(body, "chooserId");
+    const generation = generationProperty(body);
+    if (!chooserId || generation === null) return null;
+    if (operation === "cancel") return { chooserId, generation };
+    const files = Array.isArray(body.files) && body.files.length > 0 && body.files.length <= UPLOAD_MAX_FILES && body.files.every((file2) => typeof file2?.name === "string" && file2.name.length > 0 && file2.name.length <= UPLOAD_NAME_MAX && Number.isSafeInteger(file2.size) && file2.size >= 0) ? body.files.map(({ name, size }) => ({ name, size })) : null;
+    return files ? { chooserId, generation, files } : null;
+  }
+  if (!uploadId) return null;
+  if (operation === "finish" || operation === "cancel") return { uploadId };
+  const { file, offset, data } = body;
+  if (!Number.isSafeInteger(file) || file < 0 || !Number.isSafeInteger(offset) || offset < 0) return null;
+  if (typeof data !== "string" || data.length === 0 || data.length > UPLOAD_CHUNK_BASE64_MAX || !BASE64.test(data)) return null;
+  return { uploadId, file, offset, bytes: Buffer.from(data, "base64") };
 };
 var viewerOf = (request) => {
   const viewer = request.headers[SURFACE_VIEWER_HEADER];
@@ -10533,6 +10924,22 @@ var createService = ({ runtime, token, port = 0 }) => {
         return json(response, dockErrorStatus(error), { ok: false, error: errorMessage(error) });
       }
     }
+    const uploadOperation = request.method === "POST" ? /^\/browser\/upload\/(start|chunk|finish|cancel)$/.exec(url.pathname)?.[1] : null;
+    if (uploadOperation) {
+      const parsed = readUploadRequest(uploadOperation, await readObjectBody(request));
+      if (!parsed) {
+        return text(response, 400, `Send chooserId, generation, and up to ${UPLOAD_MAX_FILES} files with name and size to start; uploadId with file, offset, and base64 data for a chunk; uploadId to finish; chooserId and generation, or uploadId, to cancel
+`);
+      }
+      try {
+        const result = await runtime.upload(uploadOperation, parsed, access);
+        if (uploadOperation === "start") return json(response, 200, { ok: true, uploadId: result });
+        if (uploadOperation === "chunk") return json(response, 200, { ok: true });
+        return json(response, 200, runtime.state(access));
+      } catch (error) {
+        return json(response, dockErrorStatus(error), { ok: false, error: errorMessage(error) });
+      }
+    }
     const inspectorOperation = /^\/inspector\/(start|events|clear|stop|evaluate|request)$/.exec(url.pathname)?.[1];
     if (inspectorOperation) {
       try {
@@ -10701,9 +11108,12 @@ var startService = async ({
   const config = loadConfig({ entryUrl: import.meta.url, configPath });
   const devServers = config.discoverDevServers ? createDevServerScanner() : null;
   const marks = env[OPENCHAMBER_HOST_CALLBACK_URL_ENV] ? createSessionMarks({ host: createServiceHost({ env }) }) : null;
+  const dataDir = env.OPENCHAMBER_SERVICE_DATA_DIR || null;
   const shared = !runtime && config.profile === "persistent" ? createSharedBrowser({ ...config, devServers, dataDir: env.OPENCHAMBER_SERVICE_DATA_DIR }) : null;
+  if (dataDir && !runtime && !shared) await sweepUploads(dataDir);
+  const uploads = runtime ? null : createUploads({ dataDir, maxBytes: config.maxUploadBytes });
   const browserRuntime = runtime ?? createBrowserManager({
-    createRuntime: shared ? (owner) => createBrowserRuntime({ ...config, devServers, shared, owner }) : () => createBrowserRuntime({ ...config, devServers }),
+    createRuntime: shared ? (owner) => createBrowserRuntime({ ...config, devServers, uploads, shared, owner }) : () => createBrowserRuntime({ ...config, devServers, uploads }),
     ...marks ? { onSessionsChanged: marks.sync } : {},
     shared
   });
@@ -10715,9 +11125,18 @@ var startService = async ({
   await service.listen();
   void browserRuntime.start?.().catch(() => {
   });
+  if (!uploads) return service;
+  const closeService = service.close.bind(service);
+  service.close = async () => {
+    const deadline = Date.now() + SHUTDOWN_DEADLINE_MS;
+    uploads.stop();
+    await closeService();
+    await uploads.close({ timeoutMs: deadline - Date.now() }).catch(() => {
+    });
+  };
   return service;
 };
-var isMain = process.argv[1] && path5.resolve(process.argv[1]) === fileURLToPath2(import.meta.url);
+var isMain = process.argv[1] && path6.resolve(process.argv[1]) === fileURLToPath2(import.meta.url);
 if (isMain) {
   startService().then((service) => {
     let stopping = false;

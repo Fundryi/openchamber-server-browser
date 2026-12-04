@@ -3,6 +3,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isPrivateAddress } from './policy-proxy.js';
+import { DEFAULT_MAX_UPLOAD_BYTES } from './upload-limits.js';
 
 const HTTP_PROTOCOLS = new Set(['http:', 'https:']);
 const PROFILE_MODES = new Set(['persistent', 'temporary']);
@@ -74,6 +75,9 @@ export const parseConfig = (value) => {
   if (value.maxTabs !== undefined && (!Number.isInteger(value.maxTabs) || value.maxTabs < 1 || value.maxTabs > 500)) {
     throw new Error('config.maxTabs must be an integer from 1 to 500');
   }
+  if (value.maxUploadBytes !== undefined && (!Number.isSafeInteger(value.maxUploadBytes) || value.maxUploadBytes < 1)) {
+    throw new Error('config.maxUploadBytes must be a positive whole number of bytes');
+  }
   const allowedOrigins = (value.allowedOrigins ?? []).map(parseAllowedOrigin);
   return Object.freeze({
     chromePath: chromePath?.trim() ?? null,
@@ -82,6 +86,7 @@ export const parseConfig = (value) => {
     discoverDevServers: value.discoverDevServers === true,
     profile: value.profile ?? 'persistent',
     maxTabs: value.maxTabs ?? DEFAULT_MAX_TABS,
+    maxUploadBytes: value.maxUploadBytes ?? DEFAULT_MAX_UPLOAD_BYTES,
   });
 };
 

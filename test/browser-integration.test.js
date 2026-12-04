@@ -1,18 +1,22 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { SURFACE_VIEWER_CONTROLS_HEADER, SURFACE_VIEWER_HEADER } from '@openchamber/sdk';
 import { WebSocket } from 'ws';
 import { createBrowserManager } from '../src/browser-manager.js';
 import { createBrowserRuntime } from '../src/browser-runtime.js';
 import { createChromeProcess, resolveChromePath } from '../src/chrome-process.js';
 import { adoptChrome, isProcessAlive } from '../src/persistent-chrome.js';
+import { createService } from '../src/service.js';
 import { createSharedBrowser } from '../src/shared-browser.js';
 import { createStatusSection, treeBytes } from '../src/status-section.js';
+import { createUploads } from '../src/uploads.js';
 
 const modifiers = Object.freeze({ alt: false, ctrl: false, meta: false, shift: false });
 
@@ -194,6 +198,24 @@ const startWebFixture = async () => {
       `, 'Dialogs'));
       return;
     }
+    if (request.url === '/upload') {
+      response.end(html(`
+        <input id="surface" type="file">
+        <input id="mark" type="file" multiple>
+        <div id="output">Waiting</div>
+        <script>
+          const show = async (event) => {
+            const files = await Promise.all(Array.from(event.target.files, async (file) => {
+              const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
+              return file.name + ':' + file.size + ':' + Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+            }));
+            document.querySelector('#output').textContent = files.join(' ');
+          };
+          for (const input of document.querySelectorAll('input')) input.addEventListener('change', show);
+        </script>
+      `, 'Upload'));
+      return;
+    }
     if (request.url === '/trusted') {
       response.end(html(`
         <button id="surface" onclick="document.querySelector('#output').textContent = 'trusted ' + event.isTrusted">Trusted</button>
@@ -358,6 +380,122 @@ test('answers page dialogs for the agent and leaves the viewer\'s for the dock',
   const next = await runtime.perform('browser.snapshot', {});
   assert.deepEqual(next.dialogs, [{ type: 'prompt', message: 'Your name?', answer: 'dismissed' }]);
   assert.equal(await output(), 'null');
+});
+
+test('uploads the viewer\'s files in chunks to the page\'s file chooser and tells an agent it cannot', { skip: chromePath ? false : 'Chrome is unavailable' }, async (context) => {
+  const web = await startWebFixture();
+  context.after(() => close(web.server));
+  const dataDir = fs.mkdtempSync(`${os.tmpdir()}/openchamber-server-browser-upload-test-`);
+  context.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const uploads = createUploads({ dataDir, maxBytes: 120_000 });
+  context.after(() => uploads.close());
+  const runtimes = [];
+  const manager = createBrowserManager({
+    createRuntime: () => {
+      const runtime = createBrowserRuntime({ chromePath, allowedOrigins: [web.origin], uploads });
+      runtimes.push(runtime);
+      return runtime;
+    },
+  });
+  const service = createService({ runtime: manager, token: 'upload-token', port: 0 });
+  const { port } = await service.listen();
+  context.after(() => service.close());
+  const post = async (path, body, viewer = 'viewer-a') => {
+    const response = await fetch(`http://127.0.0.1:${port}${path}`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer upload-token', [SURFACE_VIEWER_HEADER]: viewer, [SURFACE_VIEWER_CONTROLS_HEADER]: '1' },
+      body: JSON.stringify(body),
+    });
+    return { status: response.status, body: await response.json() };
+  };
+  const chat = { directory: '/repo', sessionId: 'ses_upload' };
+  await manager.perform('browser.open', { url: `${web.origin}/upload`, viewport: 'desktop' }, undefined, chat);
+  const [runtime] = runtimes;
+  const page = await runtime.ensurePage();
+  const evaluate = async (expression) => (await page.cdp.sendSession(page.sessionId, 'Runtime.evaluate', { expression, returnByValue: true })).result.value;
+  const output = () => evaluate('document.querySelector("#output").textContent');
+  const chooser = () => manager.state().scopes[0].fileChooser;
+  const generation = () => manager.state().generation;
+  const digest = (bytes) => crypto.createHash('sha256').update(bytes).digest('hex');
+
+  await manager.perform('browser.click', { selector: '#surface' }, undefined, chat);
+  const snapshot = await manager.perform('browser.snapshot', {}, undefined, chat);
+  assert.equal(snapshot.fileChooser, 'A file chooser is open on this page; agents cannot upload files; ask the person to take over and choose one.');
+  const single = chooser();
+  assert.equal(single.multiple, false);
+  const file = { name: '../../notes report.bin', size: 100_000 };
+  assert.equal((await post('/browser/upload/start', { chooserId: single.id, generation: generation(), files: [file] })).status, 400);
+
+  await runtime.configureViewport({ mode: 'auto', source: 'viewer', mobile: false });
+  await runtime.surfaceResize({ width: 800, height: 600, scale: 1 });
+  await runtime.surfaceFrame({ after: 0, wait: 10_000 });
+  await manager.surfaceControl('user', 'viewer-a');
+  const clickInput = async (selector) => {
+    const before = chooser()?.id;
+    const box = JSON.parse(await evaluate(`JSON.stringify(document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect())`));
+    const press = (action, buttons) => ({ type: 'pointer', action, x: (box.left + 5) * runtime.scale, y: (box.top + 5) * runtime.scale, button: 0, buttons, modifiers });
+    await manager.surfaceInput([press('down', 1), press('up', 0)], { viewer: 'viewer-a', frameSeq: 0 });
+    await waitFor(() => chooser() !== null && chooser().id !== before);
+    return chooser();
+  };
+
+  const bytes = crypto.randomBytes(100_000);
+  assert.equal((await post('/browser/upload/start', { chooserId: single.id, generation: generation(), files: [file] }, 'viewer-b')).status, 400);
+  assert.equal((await post('/browser/upload/start', { chooserId: single.id, generation: generation(), files: [file, file] })).status, 400);
+  const started = await post('/browser/upload/start', { chooserId: single.id, generation: generation(), files: [file] });
+  assert.equal(started.status, 200);
+  const { uploadId } = started.body;
+  const chunk = (offset, length = 45_000) => ({ uploadId, file: 0, offset, data: bytes.subarray(offset, offset + length).toString('base64') });
+  assert.equal((await post('/browser/upload/chunk', chunk(0), 'viewer-b')).status, 400);
+  assert.equal((await post('/browser/upload/chunk', chunk(1_000))).status, 400);
+  assert.equal((await post('/browser/upload/chunk', chunk(90_000, 9_000))).status, 400);
+  assert.equal((await post('/browser/upload/finish', { uploadId })).status, 400);
+  const sent = await Promise.all([chunk(90_000, 10_000), chunk(0), chunk(45_000)].map((body) => post('/browser/upload/chunk', body)));
+  assert.deepEqual(sent.map(({ status }) => status), [200, 200, 200]);
+  assert.equal((await post('/browser/upload/chunk', chunk(0))).status, 400);
+  const finished = await post('/browser/upload/finish', { uploadId });
+  assert.equal(finished.status, 200);
+  assert.equal(finished.body.scopes[0].fileChooser, null);
+  await waitFor(async () => await output() !== 'Waiting');
+  assert.equal(await output(), `notes report.bin:100000:${digest(bytes)}`);
+  assert.equal(fs.existsSync(`${dataDir}/uploads/${uploadId}`), true);
+
+  const multiple = await clickInput('#mark');
+  assert.equal(multiple.multiple, true);
+  const overCap = await post('/browser/upload/start', { chooserId: multiple.id, generation: generation(), files: [{ name: 'a.bin', size: 100_000 }, { name: 'b.bin', size: 30_000 }] });
+  assert.equal(overCap.status, 400);
+  assert.match(overCap.body.error, /at most/);
+  const small = Buffer.from('second file');
+  const many = await post('/browser/upload/start', { chooserId: multiple.id, generation: generation(), files: [{ name: 'one.txt', size: small.length }, { name: 'empty.txt', size: 0 }] });
+  await post('/browser/upload/chunk', { uploadId: many.body.uploadId, file: 0, offset: 0, data: small.toString('base64') });
+  assert.equal((await post('/browser/upload/finish', { uploadId: many.body.uploadId })).status, 200);
+  await waitFor(async () => (await output()).startsWith('one.txt'));
+  assert.equal(await output(), `one.txt:${small.length}:${digest(small)} empty.txt:0:${digest(Buffer.alloc(0))}`);
+
+  const replaced = await clickInput('#surface');
+  const late = await post('/browser/upload/start', { chooserId: replaced.id, generation: generation(), files: [{ name: 'late.txt', size: 4 }] });
+  await post('/browser/upload/chunk', { uploadId: late.body.uploadId, file: 0, offset: 0, data: Buffer.from('late').toString('base64') });
+  let replacement = null;
+  await assert.rejects(
+    runtime.uploadFinish(late.body.uploadId, async () => { replacement = await clickInput('#mark'); }),
+    /no longer open/,
+  );
+  assert.equal(await evaluate('document.querySelector("#mark").files.length + document.querySelector("#surface").files.length'), 3);
+  assert.equal(chooser().id, replacement.id);
+  assert.equal(uploads.get(late.body.uploadId), null);
+
+  const failed = await post('/browser/upload/start', { chooserId: replacement.id, generation: generation(), files: [{ name: 'x.txt', size: 1 }] });
+  assert.equal((await post('/browser/upload/cancel', { uploadId: failed.body.uploadId })).status, 200);
+  assert.equal(uploads.get(failed.body.uploadId), null);
+  assert.equal(chooser().id, replacement.id);
+  assert.equal((await post('/browser/upload/cancel', { chooserId: replacement.id, generation: generation() })).status, 200);
+  assert.equal(chooser(), null);
+  assert.equal((await post('/browser/upload/start', { chooserId: replacement.id, generation: generation(), files: [{ name: 'gone.txt', size: 1 }] })).status, 404);
+
+  await manager.surfaceControl('none');
+  await manager.perform('browser.open', { url: `${web.origin}/next`, tabId: runtime.tabs[0].id }, undefined, chat);
+  await waitFor(() => !fs.existsSync(`${dataDir}/uploads/${uploadId}`) && uploads.stagedBytes === 0);
+  assert.equal(uploads.stagedFiles, 0);
 });
 
 test('removes the temporary Chrome profile on shutdown', { skip: chromePath ? false : 'Chrome is unavailable' }, async () => {
@@ -1359,12 +1497,17 @@ test('lets one service own the saved browser, and brings tabs back after a hard 
   await saved.open('ses_a', '/a');
   const firstPid = saved.shared.pid;
 
-  // When a second service starts on the same profile, then it reports the other instance and touches neither Chrome nor the state file.
+  // When a second service starts on the same profile, then it reports the other instance and touches neither Chrome, the state file, nor the first one's staged uploads.
   const stateBefore = fs.readFileSync(saved.statePath, 'utf8');
+  const staged = path.join(saved.dataDir, 'uploads', 'staged-by-first', '0', 'file.bin');
+  fs.mkdirSync(path.dirname(staged), { recursive: true });
+  fs.writeFileSync(staged, 'still uploading');
   const second = createSharedBrowser({ chromePath, dataDir: saved.dataDir, lockRetryMs: 500 });
+  context.after(() => second.close());
   await assert.rejects(second.ensure(), /Another instance of the server browser service is running/);
   await second.close();
   assert.equal(fs.readFileSync(saved.statePath, 'utf8'), stateBefore);
+  assert.equal(fs.readFileSync(staged, 'utf8'), 'still uploading');
   assert.equal(saved.shared.pid, firstPid);
   assert.ok(isProcessAlive(firstPid));
 
@@ -1405,6 +1548,7 @@ test('two first starts on an empty data folder leave one owner and one Chrome; a
   const saved = await createSavedBrowser(context, web);
   const first = createSharedBrowser({ chromePath, dataDir: saved.dataDir, lockRetryMs: 500 });
   const second = createSharedBrowser({ chromePath, dataDir: saved.dataDir, lockRetryMs: 500 });
+  context.after(() => Promise.allSettled([first.close(), second.close()]));
   const results = await Promise.allSettled([first.ensure(), second.ensure()]);
 
   // Then exactly one owns the browser and the other reports the other instance.

@@ -84,6 +84,16 @@ A blocked plain-HTTP address opens a page that:
 
 HTTPS navigations to a blocked address end in Chrome's own `ERR_TUNNEL_CONNECTION_FAILED`.
 
+## Uploads
+
+Files you upload from the dock into a page are limited to 50 MB per upload, all chosen files together, and all uploads waiting in the browser together to four times that. To change the limit, set it in bytes:
+
+```json
+{
+  "maxUploadBytes": 104857600
+}
+```
+
 ## Chrome
 
 The service looks for Chrome or Chromium 109 or newer in standard locations. If it finds none, or picks the wrong one, set the path:
