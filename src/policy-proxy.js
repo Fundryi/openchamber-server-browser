@@ -112,7 +112,7 @@ export const classifyProxyTarget = async (target, { grants = [], devServerGrants
     const reason = permanentlyDenied(address);
     if (reason) return { allowed: false, reason };
     if (isPrivateAddress(address) && !hasGrant(await grantsFor(), hostname, address, port, url.protocol)) {
-      return { allowed: false, reason: 'Private or loopback address requires an allowed origin', grantable: true };
+      return { allowed: false, reason: 'Private or loopback address requires an allowed origin', grantable: true, address };
     }
   }
   const pinned = answers[0];
@@ -156,7 +156,7 @@ const deniedPage = (reason, { origin = null, grantable = false, configPath = nul
     `Blocked: ${origin}`,
     `<h1>This private address is blocked</h1>
 <p>${shownOrigin} points to the machine running OpenChamber or its local network. Server Browser blocks private and loopback addresses until you allow them, so pages and agents cannot reach those services without permission.</p>
-<p>To allow it, add the origin to <code>allowedOrigins</code> in ${configFile} and restart the extension:</p>
+<p>To allow it, add the origin to <code>allowedOrigins</code> in ${configFile}. The change applies within a few seconds, without a restart:</p>
 <pre>${escapeHtml(`{\n  "allowedOrigins": [${JSON.stringify(origin)}]\n}`)}</pre>
 <p>For several machines or ports, add a private CIDR block and its ports to <code>allowedNetworks</code> instead.</p>
 ${discovery}
@@ -207,10 +207,54 @@ const denySocket = (socket, reason, status = '403 Forbidden') => {
   socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\nForbidden: ${reason}\n`);
 };
 
+const DENIALS_KEPT = 20;
+const DEFAULT_PORTS = { http: 80, https: 443 };
+
+const denialReason = (decision) => {
+  if (!decision.grantable) return decision.reason;
+  return LOOPBACK_ADDRESSES.includes(decision.address) || decision.address?.startsWith('127.') ? 'loopback address' : 'private address';
+};
+
+const denialOf = (target, decision, now) => {
+  let url;
+  try {
+    url = new URL(target);
+  } catch {
+    return null;
+  }
+  const scheme = url.protocol === 'https:' || url.protocol === 'wss:' ? 'https' : 'http';
+  const host = normalizeHost(url.hostname);
+  const port = Number(url.port || DEFAULT_PORTS[scheme]);
+  const shownHost = net.isIP(host) === 6 ? `[${host}]` : host;
+  return {
+    at: now(),
+    scheme,
+    host,
+    port,
+    origin: `${scheme}://${shownHost}${port === DEFAULT_PORTS[scheme] ? '' : `:${port}`}`,
+    reason: denialReason(decision),
+    grantable: decision.grantable === true,
+  };
+};
+
+export const blockedMessage = (denial, configPath) => `blocked: ${denial.origin} is a ${denial.reason}. Add "${denial.origin}" to allowedOrigins in ${configPath ?? 'the extension\'s config.json'}.`;
+
 export const PROXY_IDENTITY_PATH = '/.openchamber-server-browser/identity';
 export const PROXY_IDENTITY_HEADER = 'x-openchamber-server-browser-identity';
 
-export const createPolicyProxy = (policy = {}) => {
+export const createPolicyProxy = (policy = {}, { now = Date.now } = {}) => {
+  let denials = [];
+  const denialListeners = new Set();
+  const recordDenial = (target, decision) => {
+    const denial = denialOf(target, decision, now);
+    if (!denial) return;
+    denials = [denial, ...denials].slice(0, DENIALS_KEPT);
+    for (const listener of [...denialListeners]) {
+      try {
+        listener(denial);
+      } catch {}
+    }
+  };
   const downstreamSockets = new Set();
   const upstreamSockets = new Set();
   let listening = false;
@@ -244,6 +288,7 @@ export const createPolicyProxy = (policy = {}) => {
       if (downstreamClosed || response.writableEnded) return;
       if (closed) return denyHttp(response, 'Browser proxy is closed');
       if (!decision.allowed) {
+        recordDenial(request.url, decision);
         return denyHttp(response, decision.reason, {
           origin: originOf(request.url),
           grantable: decision.grantable,
@@ -288,6 +333,7 @@ export const createPolicyProxy = (policy = {}) => {
         upstream?.destroy();
       });
       const decision = await classifyProxyTarget(`https://${request.url}`, policy);
+      if (!decision.allowed) recordDenial(`https://${request.url}`, decision);
       await new Promise((resolve) => setImmediate(resolve));
       if (downstreamClosed) return;
       if (closed) return client.destroy();
@@ -316,6 +362,7 @@ export const createPolicyProxy = (policy = {}) => {
         upstream?.destroy();
       });
       const decision = await classifyProxyTarget(request.url, policy);
+      if (!decision.allowed) recordDenial(request.url, decision);
       await new Promise((resolve) => setImmediate(resolve));
       if (downstreamClosed) return;
       if (closed) return client.destroy();
@@ -343,6 +390,13 @@ export const createPolicyProxy = (policy = {}) => {
   });
 
   return {
+    recentDenials() {
+      return denials.map((denial) => ({ ...denial }));
+    },
+    onDenial(listener) {
+      denialListeners.add(listener);
+      return () => denialListeners.delete(listener);
+    },
     get address() {
       const value = server.address();
       return value && typeof value === 'object' ? `127.0.0.1:${value.port}` : null;

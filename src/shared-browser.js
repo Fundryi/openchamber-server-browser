@@ -144,18 +144,18 @@ export const createSharedBrowser = ({
   onLocked = null,
   beforeUnlock = null,
   permissionStore = null,
+  policy = null,
 } = {}) => {
   if (typeof dataDir !== 'string' || dataDir.length === 0) {
     throw new Error('The saved browser profile needs OPENCHAMBER_SERVICE_DATA_DIR. Run the service from OpenChamber, or set "profile": "temporary" in config.json.');
   }
   const profileDir = path.join(dataDir, 'chrome-profile');
   const statePath = path.join(dataDir, 'browser-state.json');
-  const proxyPolicy = {
+  const proxyPolicy = Object.assign(policy ?? {
     grants: [...originGrants(allowedOrigins), ...networkGrants(allowedNetworks)],
     configPath,
     devServerGrants: devServers ? () => devServers.grants() : null,
-    identity: null,
-  };
+  }, { identity: null });
   const proxy = createPolicyProxy(proxyPolicy);
   const loaded = readState(statePath);
   const saved = loaded.state;
@@ -710,6 +710,8 @@ export const createSharedBrowser = ({
     get identity() {
       return saved.token;
     },
+    recentDenials: () => proxy.recentDenials(),
+    onDenial: (listener) => proxy.onDenial(listener),
     get ready() {
       return browser?.ready === true;
     },

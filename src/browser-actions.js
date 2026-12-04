@@ -137,10 +137,16 @@ export const createBrowserActions = (runtime) => async (action, parameters, sign
     let navigation;
     try {
       navigation = await withAbort(signal, page.cdp.sendSession(page.sessionId, 'Page.navigate', { url: url.href }));
-      if (navigation.errorText) throw new Error(`Navigation failed: ${navigation.errorText}`);
+      if (navigation.errorText) {
+        const blocked = runtime.blockedFor?.(url.href, navigation.errorText) ?? null;
+        throw Object.assign(new Error(blocked ?? `Navigation failed: ${navigation.errorText}`), blocked ? { kind: 'blocked' } : {});
+      }
     } catch (error) {
       await load.cancel();
-      throw error;
+      if (!page.created) throw error;
+      const tabClosed = await runtime.agentCloseTab(page.targetId).then(() => true, () => false);
+      if (!tabClosed || !(error instanceof Error) || error instanceof DOMException) throw error;
+      throw Object.assign(new Error(`${error.message} The tab this open created was closed.`), error.kind ? { kind: error.kind } : {});
     }
     const settled = await load.promise && await waitForQuiet(page, OPEN_QUIET_MAX_MS, signal);
     const info = await readPageInfo(page, signal);

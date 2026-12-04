@@ -4,7 +4,7 @@ import http from 'node:http';
 import net from 'node:net';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { classifyProxyTarget, createPolicyProxy } from '../src/policy-proxy.js';
+import { blockedMessage, classifyProxyTarget, createPolicyProxy } from '../src/policy-proxy.js';
 
 const listen = (server) => new Promise((resolve, reject) => {
   server.once('error', reject);
@@ -271,4 +271,50 @@ test('points a blocked loopback address at development-server discovery', async 
     for await (const chunk of response) body += chunk;
     assert.match(body, expected);
   }
+});
+test('takes grants swapped into its policy at once and keeps the newest denials first', async (context) => {
+  const upstream = http.createServer((request, response) => response.end('upstream'));
+  const upstreamPort = await listen(upstream);
+  context.after(() => close(upstream));
+  const policy = { grants: [], configPath: '/data/config.json' };
+  const proxy = createPolicyProxy(policy, { now: () => 1_000 });
+  const proxyAddress = await proxy.listen();
+  context.after(() => proxy.close());
+  const proxyPort = Number(proxyAddress.split(':').at(-1));
+  const seen = [];
+  proxy.onDenial((denial) => seen.push(denial.origin));
+  const get = () => new Promise((resolve, reject) => {
+    http.get({ host: '127.0.0.1', port: proxyPort, path: `http://127.0.0.1:${upstreamPort}/` }, (response) => {
+      response.resume();
+      resolve(response.statusCode);
+    }).once('error', reject);
+  });
+  const connect = (target) => new Promise((resolve, reject) => {
+    http.request({ host: '127.0.0.1', port: proxyPort, method: 'CONNECT', path: target })
+      .once('connect', (response, socket) => {
+        socket.destroy();
+        resolve(response.statusCode);
+      })
+      .once('error', reject)
+      .end();
+  });
+
+  assert.equal(await get(), 403);
+  assert.equal(await connect('127.0.0.1:443'), 403);
+  assert.deepEqual(proxy.recentDenials(), [
+    { at: 1_000, scheme: 'https', host: '127.0.0.1', port: 443, origin: 'https://127.0.0.1', reason: 'loopback address', grantable: true },
+    { at: 1_000, scheme: 'http', host: '127.0.0.1', port: upstreamPort, origin: `http://127.0.0.1:${upstreamPort}`, reason: 'loopback address', grantable: true },
+  ]);
+  assert.deepEqual(seen, [`http://127.0.0.1:${upstreamPort}`, 'https://127.0.0.1']);
+  assert.equal(
+    blockedMessage(proxy.recentDenials()[0], policy.configPath),
+    'blocked: https://127.0.0.1 is a loopback address. Add "https://127.0.0.1" to allowedOrigins in /data/config.json.',
+  );
+
+  policy.grants = [{ host: '127.0.0.1', port: upstreamPort, protocol: 'http:' }];
+  assert.equal(await get(), 200);
+  for (let index = 0; index < 25; index += 1) await connect(`127.0.0.1:${1000 + index}`);
+  const denials = proxy.recentDenials();
+  assert.equal(denials.length, 20);
+  assert.equal(denials[0].port, 1024);
 });

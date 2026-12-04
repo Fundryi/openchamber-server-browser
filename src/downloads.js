@@ -291,6 +291,11 @@ export const createDownloads = ({
     get root() {
       return root();
     },
+    setLimits(limits) {
+      maxAgeDays = limits.maxAgeDays;
+      maxBytes = limits.maxBytes;
+      if (opened && !closed) void sweep().catch(() => {});
+    },
     get keptForDays() {
       return maxAgeDays;
     },

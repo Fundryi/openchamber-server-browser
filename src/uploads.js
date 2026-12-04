@@ -142,6 +142,10 @@ export const createUploads = ({
   };
 
   return {
+    setMaxBytes(value) {
+      maxBytes = value;
+      totalBytes = value * 4;
+    },
     get stagedBytes() {
       return staged;
     },

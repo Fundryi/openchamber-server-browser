@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { loadConfig, networkGrants, originGrants, parseConfig } from '../src/config.js';
+import { createConfigWatcher, createLivePolicy } from '../src/config-watch.js';
+import { agentInstructions } from '../src/agent-instructions.js';
 
 test('reads config.json from the data folder before the extension folder, and names the data folder for a new file', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'openchamber-server-browser-config-'));
@@ -104,4 +106,92 @@ test('takes default site permissions per normalized origin and rejects unknown n
   assert.throws(() => parseConfig({ permissions: { 'https://intranet.test': ['midi'] } }), /must list permissions/);
   assert.throws(() => parseConfig({ permissions: { 'file:///srv': ['clipboard'] } }), /http\(s\) origin/);
   assert.throws(() => parseConfig({ permissions: ['https://intranet.test'] }), /must be an object/);
+});
+
+test('applies config.json changes live, keeps the last good config when the file breaks, and lets a new data-folder file take over', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'openchamber-server-browser-config-'));
+  const extension = path.join(root, 'extension');
+  const dataDir = path.join(root, 'data');
+  fs.mkdirSync(path.join(extension, 'service'), { recursive: true });
+  fs.mkdirSync(dataDir);
+  const entryUrl = pathToFileURL(path.join(extension, 'service', 'main.js')).href;
+  const extensionPath = path.join(extension, 'config.json');
+  const dataPath = path.join(dataDir, 'config.json');
+  const replace = (filePath, text) => {
+    fs.writeFileSync(`${filePath}.tmp`, text);
+    fs.renameSync(`${filePath}.tmp`, filePath);
+  };
+  fs.writeFileSync(extensionPath, JSON.stringify({ allowedOrigins: ['http://one.test'] }));
+  const lines = [];
+  const watcher = createConfigWatcher({ entryUrl, dataDir, pollMs: 50, debounceMs: 20, log: (line) => lines.push(line) });
+  t.after(() => {
+    watcher.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const live = createLivePolicy({ createScanner: () => ({ grants: async () => [] }) });
+  live.apply(watcher.config);
+  watcher.subscribe((next) => live.apply(next));
+  const next = (subscribe) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('no config event within 3 s')), 3_000);
+    const stop = subscribe((value) => {
+      clearTimeout(timer);
+      stop();
+      resolve(value);
+    });
+  });
+
+  assert.deepEqual(live.policy.grants, [{ host: 'one.test', port: 80, protocol: 'http:' }]);
+  assert.equal(watcher.state().path, extensionPath);
+
+  let change = next((listener) => watcher.subscribe(listener));
+  replace(extensionPath, JSON.stringify({ allowedOrigins: ['https://two.test:8443'], discoverDevServers: true }));
+  assert.deepEqual((await change).allowedOrigins, ['https://two.test:8443']);
+  assert.deepEqual(live.policy.grants, [{ host: 'two.test', port: 8443, protocol: 'https:' }]);
+  assert.equal(typeof live.policy.devServerGrants, 'function');
+
+  const failure = next((listener) => watcher.onError(listener));
+  fs.writeFileSync(extensionPath, '{ "allowedOrigins": [');
+  assert.match((await failure).message, /^Invalid JSON in /);
+  assert.deepEqual(watcher.config.allowedOrigins, ['https://two.test:8443']);
+  assert.equal(watcher.state().valid, false);
+  assert.deepEqual(watcher.state().allowedOrigins, ['https://two.test:8443']);
+
+  const cleared = next((listener) => watcher.onError(listener));
+  change = next((listener) => watcher.subscribe(listener));
+  replace(dataPath, JSON.stringify({ allowedNetworks: [{ cidr: '10.0.0.0/8', ports: [443] }], profile: 'temporary' }));
+  assert.equal(await cleared, null);
+  assert.equal((await change).configPath, dataPath);
+  assert.equal(live.policy.devServerGrants, null);
+  assert.equal(live.policy.configPath, dataPath);
+  const state = watcher.state();
+  assert.equal(state.path, dataPath);
+  assert.equal(state.valid, true);
+  assert.equal(state.error, null);
+  assert.deepEqual(state.restartNeeded, ['profile']);
+  assert.deepEqual(state.allowedOrigins, []);
+  assert.deepEqual(state.allowedNetworks, [{ cidr: '10.0.0.0/8', ports: [[443, 443]] }]);
+  assert.equal(state.discoverDevServers, false);
+  assert.equal(typeof state.loadedAt, 'number');
+  assert.deepEqual(lines.map((line) => line.split(' ').slice(0, 2).join(' ')), ['config: loaded', 'config: reloaded', 'config: refused', 'config: reloaded']);
+});
+
+test('starts with the built-in defaults when config.json is broken from the start', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'openchamber-server-browser-config-'));
+  const configPath = path.join(root, 'config.json');
+  fs.writeFileSync(configPath, JSON.stringify({ maxTabs: 0 }));
+  const watcher = createConfigWatcher({ configPath });
+  t.after(() => {
+    watcher.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  assert.equal(watcher.state().valid, false);
+  assert.match(watcher.state().error, /config\.maxTabs/);
+  assert.deepEqual(watcher.config, { ...parseConfig({}), configPath });
+});
+
+test('tells agents that their tabs share the saved logins and how a blocked site fails', () => {
+  const text = agentInstructions('persistent');
+  assert.ok(text.length < 1_000);
+  assert.match(text, /Tabs you open use these shared logins too/);
+  assert.match(text, /fails with an error starting "blocked:" that names the allowedOrigins entry to add/);
 });

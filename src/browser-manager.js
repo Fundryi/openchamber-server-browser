@@ -353,6 +353,7 @@ export const createBrowserManager = ({
           handbacks: shared ? shared.handbacks(entry.id) : entry.handbacks,
           dialog: entry.runtime.dialog ?? null,
           fileChooser: entry.runtime.fileChooser ?? null,
+          blocked: entry.runtime.blocked ?? null,
           siteOrigin: entry.runtime.siteOrigin ?? null,
         })),
       };

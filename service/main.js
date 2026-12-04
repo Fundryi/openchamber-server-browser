@@ -3640,7 +3640,7 @@ var require_websocket_server = __commonJS({
 });
 
 // src/main.js
-import path8 from "node:path";
+import path9 from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // node_modules/@openchamber/sdk/dist/scrollbar-style.js
@@ -5012,6 +5012,7 @@ var createBrowserManager = ({
           handbacks: shared ? shared.handbacks(entry.id) : entry.handbacks,
           dialog: entry.runtime.dialog ?? null,
           fileChooser: entry.runtime.fileChooser ?? null,
+          blocked: entry.runtime.blocked ?? null,
           siteOrigin: entry.runtime.siteOrigin ?? null
         }))
       };
@@ -5891,10 +5892,16 @@ var createBrowserActions = (runtime) => async (action, parameters, signal) => {
     let navigation;
     try {
       navigation = await withAbort(signal, page2.cdp.sendSession(page2.sessionId, "Page.navigate", { url: url.href }));
-      if (navigation.errorText) throw new Error(`Navigation failed: ${navigation.errorText}`);
+      if (navigation.errorText) {
+        const blocked = runtime.blockedFor?.(url.href, navigation.errorText) ?? null;
+        throw Object.assign(new Error(blocked ?? `Navigation failed: ${navigation.errorText}`), blocked ? { kind: "blocked" } : {});
+      }
     } catch (error) {
       await load.cancel();
-      throw error;
+      if (!page2.created) throw error;
+      const tabClosed = await runtime.agentCloseTab(page2.targetId).then(() => true, () => false);
+      if (!tabClosed || !(error instanceof Error) || error instanceof DOMException) throw error;
+      throw Object.assign(new Error(`${error.message} The tab this open created was closed.`), error.kind ? { kind: error.kind } : {});
     }
     const settled = await load.promise && await waitForQuiet(page2, OPEN_QUIET_MAX_MS, signal);
     const info = await readPageInfo(page2, signal);
@@ -7365,6 +7372,23 @@ var createPermissionStore = ({ filePath = null, defaults = {}, deferred = false 
         return update(origin, name, value);
       });
     },
+    setDefaults(next) {
+      return this.exclusive(async () => {
+        const before = new Map(this.decisions().map(({ origin, name, setting: value }) => [keyOf(origin, name), value]));
+        defaults = next;
+        if (!opened) return;
+        const after = this.decisions();
+        const keys = new Set(after.map(({ origin, name }) => keyOf(origin, name)));
+        const removed = [...before].filter(([key]) => !keys.has(key)).map(([key]) => {
+          const [origin, name] = key.split(" ");
+          return { origin, name, setting: setting(origin, name) };
+        });
+        for (const decision of [...after, ...removed]) {
+          if (before.get(keyOf(decision.origin, decision.name)) === decision.setting) continue;
+          markApplied(decision.origin, decision.name, await applyEverywhere(decision).catch(() => false));
+        }
+      });
+    },
     onApply(applier) {
       appliers.add(applier);
       return () => appliers.delete(applier);
@@ -7481,7 +7505,7 @@ var classifyProxyTarget = async (target, { grants = [], devServerGrants: devServ
     const reason = permanentlyDenied(address);
     if (reason) return { allowed: false, reason };
     if (isPrivateAddress(address) && !hasGrant(await grantsFor(), hostname, address, port, url.protocol)) {
-      return { allowed: false, reason: "Private or loopback address requires an allowed origin", grantable: true };
+      return { allowed: false, reason: "Private or loopback address requires an allowed origin", grantable: true, address };
     }
   }
   const pinned = answers[0];
@@ -7517,7 +7541,7 @@ var deniedPage = (reason, { origin = null, grantable = false, configPath = null,
     `Blocked: ${origin}`,
     `<h1>This private address is blocked</h1>
 <p>${shownOrigin} points to the machine running OpenChamber or its local network. Server Browser blocks private and loopback addresses until you allow them, so pages and agents cannot reach those services without permission.</p>
-<p>To allow it, add the origin to <code>allowedOrigins</code> in ${configFile} and restart the extension:</p>
+<p>To allow it, add the origin to <code>allowedOrigins</code> in ${configFile}. The change applies within a few seconds, without a restart:</p>
 <pre>${escapeHtml(`{
   "allowedOrigins": [${JSON.stringify(origin)}]
 }`)}</pre>
@@ -7572,9 +7596,50 @@ Content-Type: text/plain\r
 Forbidden: ${reason}
 `);
 };
+var DENIALS_KEPT = 20;
+var DEFAULT_PORTS = { http: 80, https: 443 };
+var denialReason = (decision) => {
+  if (!decision.grantable) return decision.reason;
+  return LOOPBACK_ADDRESSES.includes(decision.address) || decision.address?.startsWith("127.") ? "loopback address" : "private address";
+};
+var denialOf = (target, decision, now) => {
+  let url;
+  try {
+    url = new URL(target);
+  } catch {
+    return null;
+  }
+  const scheme = url.protocol === "https:" || url.protocol === "wss:" ? "https" : "http";
+  const host = normalizeHost(url.hostname);
+  const port = Number(url.port || DEFAULT_PORTS[scheme]);
+  const shownHost = net.isIP(host) === 6 ? `[${host}]` : host;
+  return {
+    at: now(),
+    scheme,
+    host,
+    port,
+    origin: `${scheme}://${shownHost}${port === DEFAULT_PORTS[scheme] ? "" : `:${port}`}`,
+    reason: denialReason(decision),
+    grantable: decision.grantable === true
+  };
+};
+var blockedMessage = (denial, configPath) => `blocked: ${denial.origin} is a ${denial.reason}. Add "${denial.origin}" to allowedOrigins in ${configPath ?? "the extension's config.json"}.`;
 var PROXY_IDENTITY_PATH = "/.openchamber-server-browser/identity";
 var PROXY_IDENTITY_HEADER = "x-openchamber-server-browser-identity";
-var createPolicyProxy = (policy = {}) => {
+var createPolicyProxy = (policy = {}, { now = Date.now } = {}) => {
+  let denials = [];
+  const denialListeners = /* @__PURE__ */ new Set();
+  const recordDenial = (target, decision) => {
+    const denial = denialOf(target, decision, now);
+    if (!denial) return;
+    denials = [denial, ...denials].slice(0, DENIALS_KEPT);
+    for (const listener of [...denialListeners]) {
+      try {
+        listener(denial);
+      } catch {
+      }
+    }
+  };
   const downstreamSockets = /* @__PURE__ */ new Set();
   const upstreamSockets = /* @__PURE__ */ new Set();
   let listening = false;
@@ -7606,6 +7671,7 @@ var createPolicyProxy = (policy = {}) => {
       if (downstreamClosed || response.writableEnded) return;
       if (closed2) return denyHttp(response, "Browser proxy is closed");
       if (!decision.allowed) {
+        recordDenial(request.url, decision);
         return denyHttp(response, decision.reason, {
           origin: originOf(request.url),
           grantable: decision.grantable,
@@ -7649,6 +7715,7 @@ var createPolicyProxy = (policy = {}) => {
         upstream?.destroy();
       });
       const decision = await classifyProxyTarget(`https://${request.url}`, policy);
+      if (!decision.allowed) recordDenial(`https://${request.url}`, decision);
       await new Promise((resolve) => setImmediate(resolve));
       if (downstreamClosed) return;
       if (closed2) return client.destroy();
@@ -7676,6 +7743,7 @@ var createPolicyProxy = (policy = {}) => {
         upstream?.destroy();
       });
       const decision = await classifyProxyTarget(request.url, policy);
+      if (!decision.allowed) recordDenial(request.url, decision);
       await new Promise((resolve) => setImmediate(resolve));
       if (downstreamClosed) return;
       if (closed2) return client.destroy();
@@ -7704,6 +7772,13 @@ var createPolicyProxy = (policy = {}) => {
     })().catch(() => denySocket(client, "Proxy classification failed"));
   });
   return {
+    recentDenials() {
+      return denials.map((denial) => ({ ...denial }));
+    },
+    onDenial(listener) {
+      denialListeners.add(listener);
+      return () => denialListeners.delete(listener);
+    },
     get address() {
       const value = server.address();
       return value && typeof value === "object" ? `127.0.0.1:${value.port}` : null;
@@ -8393,6 +8468,10 @@ var createUploads = ({
     if (upload.removed) throw gone();
   };
   return {
+    setMaxBytes(value) {
+      maxBytes = value;
+      totalBytes = value * 4;
+    },
     get stagedBytes() {
       return staged;
     },
@@ -8632,19 +8711,19 @@ var createSharedBrowser = ({
   downloadPath = null,
   onLocked = null,
   beforeUnlock = null,
-  permissionStore = null
+  permissionStore = null,
+  policy = null
 } = {}) => {
   if (typeof dataDir !== "string" || dataDir.length === 0) {
     throw new Error('The saved browser profile needs OPENCHAMBER_SERVICE_DATA_DIR. Run the service from OpenChamber, or set "profile": "temporary" in config.json.');
   }
   const profileDir = path6.join(dataDir, "chrome-profile");
   const statePath = path6.join(dataDir, "browser-state.json");
-  const proxyPolicy = {
+  const proxyPolicy = Object.assign(policy ?? {
     grants: [...originGrants(allowedOrigins), ...networkGrants(allowedNetworks)],
     configPath,
-    devServerGrants: devServers ? () => devServers.grants() : null,
-    identity: null
-  };
+    devServerGrants: devServers ? () => devServers.grants() : null
+  }, { identity: null });
   const proxy = createPolicyProxy(proxyPolicy);
   const loaded = readState(statePath);
   const saved = loaded.state;
@@ -9190,6 +9269,8 @@ var createSharedBrowser = ({
     get identity() {
       return saved.token;
     },
+    recentDenials: () => proxy.recentDenials(),
+    onDenial: (listener) => proxy.onDenial(listener),
     get ready() {
       return browser?.ready === true;
     },
@@ -9913,6 +9994,12 @@ var createDownloads = ({
     get root() {
       return root();
     },
+    setLimits(limits) {
+      maxAgeDays = limits.maxAgeDays;
+      maxBytes = limits.maxBytes;
+      if (opened && !closed2) void sweep().catch(() => {
+      });
+    },
     get keptForDays() {
       return maxAgeDays;
     },
@@ -10129,6 +10216,8 @@ var connectSharedDownloads = (shared, downloads) => shared.subscribe((event) => 
 
 // src/browser-runtime.js
 var DOWNLOAD_BEGIN_GRACE_MS = 400;
+var BLOCKED_DENIAL_MS = 1e4;
+var BLOCKED_ERROR = /ERR_(?:TUNNEL|PROXY|CONNECTION)_/;
 var boundedText = (value, maximum = 1e3) => String(value ?? "").replace(/\s+/g, " ").trim().slice(0, maximum);
 var createTab = (targetId, sessionId, openerId) => ({
   targetId,
@@ -10149,7 +10238,8 @@ var createTab = (targetId, sessionId, openerId) => ({
   lastActive: 0,
   // An alert, confirm, or prompt waiting for the viewer's answer in the dock.
   dialog: null,
-  fileChooser: null
+  fileChooser: null,
+  blocked: null
 });
 var isScopePage = (info, contextId) => info?.type === "page" && info.browserContextId === contextId && info.subtype !== "prerender";
 var createBrowserRuntime = ({
@@ -10166,7 +10256,8 @@ var createBrowserRuntime = ({
   downloadsMaxAgeDays,
   downloadsMaxBytes,
   permissions: permissionDefaults = {},
-  permissionStore: sharedPermissionStore = null
+  permissionStore: sharedPermissionStore = null,
+  policy = null
 } = {}) => {
   const uploads = sharedUploads ?? createUploads({ maxBytes: maxUploadBytes });
   const downloads = sharedDownloads ?? createDownloads({ maxAgeDays: downloadsMaxAgeDays, maxBytes: downloadsMaxBytes });
@@ -10174,11 +10265,12 @@ var createBrowserRuntime = ({
   const permissionStore = sharedPermissionStore ?? createPermissionStore({ defaults: permissionDefaults });
   const uploadOwner = crypto8.randomUUID();
   const chrome = shared ? null : createChromeProcess({ chromePath });
-  const proxy = shared ? null : createPolicyProxy({
+  const proxyPolicy = policy ?? {
     grants: [...originGrants(allowedOrigins), ...networkGrants(allowedNetworks)],
     configPath,
     devServerGrants: devServers ? () => devServers.grants() : null
-  });
+  };
+  const proxy = shared ? null : createPolicyProxy(proxyPolicy);
   const key = ownerKey(owner);
   let sharedCleanup = [];
   const shutdownController = new AbortController();
@@ -10255,6 +10347,9 @@ var createBrowserRuntime = ({
     },
     get dialog() {
       return activeTab()?.dialog ?? null;
+    },
+    get blocked() {
+      return activeTab()?.blocked ?? null;
     },
     get fileChooser() {
       const chooser = activeTab()?.fileChooser;
@@ -10493,6 +10588,7 @@ var createBrowserRuntime = ({
         void uploads.release(uploadOwner, current.targetId);
         contextMenu.forget(current.sessionId);
         current.url = event.params.frame.url;
+        current.blocked = event.params.frame.unreachableUrl ? runtime.blockedFor(event.params.frame.unreachableUrl) : null;
         void refreshNavigation(current);
       }
       current.compatibility.frameNavigated(event.params.frame.id);
@@ -10701,6 +10797,20 @@ var createBrowserRuntime = ({
     const page = await runtime.ensurePage();
     return devtools?.targetId === page.targetId ? devtools.page : page;
   };
+  runtime.blockedFor = (target, errorText2 = null) => {
+    if (errorText2 !== null && !BLOCKED_ERROR.test(errorText2)) return null;
+    let url;
+    try {
+      url = new URL(target);
+    } catch {
+      return null;
+    }
+    const host = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    const port = Number(url.port || (url.protocol === "https:" ? 443 : 80));
+    const denials = shared ? shared.recentDenials?.() ?? [] : proxy.recentDenials();
+    const denial = denials.find((entry) => entry.grantable && entry.host === host && entry.port === port && Date.now() - entry.at <= BLOCKED_DENIAL_MS);
+    return denial ? blockedMessage(denial, proxyPolicy.configPath) : null;
+  };
   runtime.agentOpenPage = async (tabId) => {
     const current = await agentTab(tabId);
     if (tabId !== void 0) return useTab(current);
@@ -10709,7 +10819,7 @@ var createBrowserRuntime = ({
     agentTargets.delete(opened.targetId);
     agentTargets.add(opened.targetId);
     shared?.markAgentOpened(opened.targetId);
-    return useTab(opened);
+    return { ...useTab(opened), created: opened !== current };
   };
   runtime.agentCloseTab = async (tabId) => {
     const targetId = tabId ?? [...agentTargets].at(-1);
@@ -10831,7 +10941,14 @@ var createBrowserRuntime = ({
       if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("Open an absolute http(s) URL");
       runtime.clearConsoleProblems();
       const result = await send("Page.navigate", { url: url.href });
-      if (result.errorText) throw new Error(`Navigation failed: ${result.errorText}`);
+      if (result.errorText) {
+        const blocked = runtime.blockedFor(url.href, result.errorText);
+        if (blocked) {
+          current.blocked = blocked;
+          throw new Error(blocked);
+        }
+        throw new Error(`Navigation failed: ${result.errorText}`);
+      }
     } else if (name === "back" || name === "forward") {
       const history = await send("Page.getNavigationHistory");
       const entry = history.entries?.[history.currentIndex + (name === "back" ? -1 : 1)];
@@ -11064,7 +11181,7 @@ var createBrowserRuntime = ({
 
 // src/agent-instructions.js
 var BROWSER = {
-  persistent: "Server Browser is one Chrome on the OpenChamber host, shared by all chats. It keeps logins, cookies and site data, so never log out, clear site data or change browser settings.",
+  persistent: "Server Browser is one Chrome on the OpenChamber host, shared by all chats. It keeps logins, cookies and site data, so never log out, clear site data or change browser settings. Tabs you open use these shared logins too, whatever the browser tool's own description says about a separate profile.",
   temporary: "Server Browser gives this chat its own private Chrome on the OpenChamber host. Nothing is kept: logins and site data go when it closes."
 };
 var agentInstructions = (profile) => [
@@ -11072,64 +11189,12 @@ var agentInstructions = (profile) => [
   "For a sign-in, a captcha or a file upload, ask the person to take over in the Server Browser panel and wait until they hand it back: use the server-browser/handback wait if your tools offer it, otherwise ask them to say when they are done.",
   "If a page needs a site permission, ask the person to set it with the site button in the panel's address bar.",
   "Downloads are listed in the action result and in the panel, where the person can save them into the project.",
-  "Private network addresses are blocked unless the extension's config.json allows them; when a page is blocked, tell the person."
+  `Private network addresses are blocked unless the extension's config.json allows them. Opening one fails with an error starting "blocked:" that names the allowedOrigins entry to add; ask the person to add it.`
 ].join("\n");
 
-// src/setup-notice.js
-var SHORT_CONFIG = "the extension's config.json";
-var describe = (text2, where) => {
-  if (/^Chrome or Chromium was not found/.test(text2)) {
-    return `Chrome was not found. Install Google Chrome, or set chromePath in ${where}.`;
-  }
-  if (/^config\.chromePath is not an executable/.test(text2)) {
-    return `chromePath in ${where} does not point to Chrome. Fix it, or remove it to use the installed Chrome.`;
-  }
-  const tooOld = /^Chrome (\d+)\+ is required, but (.+) was found/.exec(text2);
-  if (tooOld) {
-    return `${tooOld[2]} is too old. Install Chrome ${tooOld[1]} or newer, or set chromePath in ${where}.`;
-  }
-  if (/^(Chrome failed to spawn|Chrome exited during startup|Timed out waiting for Chrome DevTools readiness)/.test(text2)) {
-    return `Chrome did not start (${text2.replace(/;.*$/, "")}). Start it once by hand to see why, or set chromePath in ${where}.`;
-  }
-  if (/^(Invalid JSON in |config\.)/.test(text2)) return `Fix ${where}: ${text2.replace(/^Invalid JSON in .*?\.json: /, "invalid JSON, ")}`;
-  return null;
-};
-var setupMessage = (error, configPath) => {
-  const text2 = error instanceof Error ? error.message : String(error);
-  const full = describe(text2, configPath);
-  if (full === null || full.length <= SERVICE_STATUS_MESSAGE_MAX) return full;
-  return describe(text2, SHORT_CONFIG).slice(0, SERVICE_STATUS_MESSAGE_MAX);
-};
-var createSetupNotice = ({ host, configPath }) => {
-  let wanted;
-  let sent;
-  let queue = Promise.resolve();
-  const sync = async () => {
-    while (wanted !== void 0 && wanted !== sent) {
-      const message = wanted;
-      try {
-        await host.needsConfiguration(message);
-      } catch {
-        return;
-      }
-      sent = message;
-    }
-  };
-  const show = (message) => {
-    wanted = message;
-    queue = queue.then(sync);
-    return queue;
-  };
-  return {
-    report(error) {
-      const message = setupMessage(error, configPath);
-      return message ? show(message) : queue;
-    },
-    clear() {
-      return show(null);
-    }
-  };
-};
+// src/config-watch.js
+import fs9 from "node:fs";
+import path8 from "node:path";
 
 // src/dev-servers.js
 import { spawn as spawnProcess } from "node:child_process";
@@ -11293,8 +11358,8 @@ var createDevServerScanner = ({
       return devServerGrants(listeners, (listener) => listener.pid === null || excluded.has(listener.pid));
     }
     if (platform !== "linux") return [];
-    const tables = await Promise.all([["/proc/net/tcp", 4], ["/proc/net/tcp6", 6]].map(async ([path9, family]) => {
-      const table = await files.readFile(path9, "utf8").catch(() => null);
+    const tables = await Promise.all([["/proc/net/tcp", 4], ["/proc/net/tcp6", 6]].map(async ([path10, family]) => {
+      const table = await files.readFile(path10, "utf8").catch(() => null);
       return table === null ? null : parseProcListeners(table, family);
     }));
     if (tables.every((table) => table === null)) return [];
@@ -11310,6 +11375,189 @@ var createDevServerScanner = ({
       const grants = await discover().catch(() => []);
       cache = { at: now(), grants };
       return grants;
+    }
+  };
+};
+
+// src/config-watch.js
+var POLL_MS = 1e3;
+var DEBOUNCE_MS = 300;
+var errorText = (error) => error instanceof Error ? error.message : String(error);
+var createLivePolicy = ({ createScanner = createDevServerScanner } = {}) => {
+  const policy = { grants: [], configPath: null, devServerGrants: null };
+  let scanner = null;
+  return {
+    policy,
+    apply(config) {
+      if (config.discoverDevServers && !scanner) scanner = createScanner();
+      if (!config.discoverDevServers) scanner = null;
+      const current = scanner;
+      policy.grants = [...originGrants(config.allowedOrigins), ...networkGrants(config.allowedNetworks)];
+      policy.configPath = config.configPath;
+      policy.devServerGrants = current ? () => current.grants() : null;
+    }
+  };
+};
+var createConfigWatcher = ({
+  entryUrl,
+  dataDir = null,
+  configPath = null,
+  log = () => {
+  },
+  pollMs = POLL_MS,
+  debounceMs = DEBOUNCE_MS,
+  now = Date.now
+} = {}) => {
+  const extensionPath = configPath ?? path8.join(extensionRootFrom(entryUrl), "config.json");
+  const dataPath = !configPath && dataDir ? path8.join(dataDir, "config.json") : null;
+  const candidates = [dataPath, extensionPath].filter(Boolean);
+  const pick = () => dataPath && (fs9.existsSync(dataPath) || !fs9.existsSync(extensionPath)) ? dataPath : extensionPath;
+  const listeners = /* @__PURE__ */ new Set();
+  const errorListeners = /* @__PURE__ */ new Set();
+  let current = null;
+  let startupProfile = null;
+  let state = null;
+  let timer = null;
+  let closed2 = false;
+  const notify = (set, ...values) => {
+    for (const listener of [...set]) {
+      try {
+        listener(...values);
+      } catch {
+      }
+    }
+  };
+  const describeConfig = (config) => `${config.allowedOrigins.length} allowed origins, ${config.allowedNetworks.length} allowed networks${config.discoverDevServers ? ", dev servers discovered" : ""}`;
+  const load = () => {
+    const filePath = pick();
+    let next;
+    try {
+      next = loadConfig({ configPath: filePath });
+    } catch (error) {
+      const message = errorText(error);
+      if (!current) {
+        current = Object.freeze({ ...parseConfig({}), configPath: filePath });
+        startupProfile = current.profile;
+      }
+      const repeated = state?.valid === false && state.error === message;
+      state = { ...state, path: filePath, valid: false, error: message };
+      if (!repeated) {
+        log(`config: refused ${filePath}: ${message}; keeping the last good config`);
+        notify(errorListeners, error);
+      }
+      return;
+    }
+    const previous = current;
+    const wasValid = state?.valid === true;
+    current = next;
+    startupProfile ??= next.profile;
+    state = { path: filePath, loadedAt: now(), valid: true, error: null };
+    if (!previous) {
+      log(`config: loaded ${filePath} (${describeConfig(next)})`);
+      return;
+    }
+    if (!wasValid) notify(errorListeners, null);
+    if (JSON.stringify(previous) === JSON.stringify(next)) return;
+    log(`config: reloaded ${filePath} (${describeConfig(next)})`);
+    notify(listeners, next, previous);
+  };
+  const schedule = () => {
+    if (closed2) return;
+    clearTimeout(timer);
+    timer = setTimeout(load, debounceMs);
+    timer.unref?.();
+  };
+  load();
+  for (const candidate of candidates) fs9.watchFile(candidate, { interval: pollMs, persistent: false }, schedule);
+  return {
+    get config() {
+      return current;
+    },
+    state() {
+      return {
+        path: state.path,
+        loadedAt: state.loadedAt ?? null,
+        valid: state.valid,
+        error: state.error,
+        restartNeeded: current.profile !== startupProfile ? ["profile"] : [],
+        allowedOrigins: [...current.allowedOrigins],
+        allowedNetworks: current.allowedNetworks.map(({ cidr, ports }) => ({ cidr, ports: ports.map((range) => [...range]) })),
+        discoverDevServers: current.discoverDevServers
+      };
+    },
+    get startupProfile() {
+      return startupProfile;
+    },
+    reload: load,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    onError(listener) {
+      errorListeners.add(listener);
+      return () => errorListeners.delete(listener);
+    },
+    close() {
+      closed2 = true;
+      clearTimeout(timer);
+      for (const candidate of candidates) fs9.unwatchFile(candidate, schedule);
+    }
+  };
+};
+
+// src/setup-notice.js
+var SHORT_CONFIG = "the extension's config.json";
+var describe = (text2, where) => {
+  if (/^Chrome or Chromium was not found/.test(text2)) {
+    return `Chrome was not found. Install Google Chrome, or set chromePath in ${where}.`;
+  }
+  if (/^config\.chromePath is not an executable/.test(text2)) {
+    return `chromePath in ${where} does not point to Chrome. Fix it, or remove it to use the installed Chrome.`;
+  }
+  const tooOld = /^Chrome (\d+)\+ is required, but (.+) was found/.exec(text2);
+  if (tooOld) {
+    return `${tooOld[2]} is too old. Install Chrome ${tooOld[1]} or newer, or set chromePath in ${where}.`;
+  }
+  if (/^(Chrome failed to spawn|Chrome exited during startup|Timed out waiting for Chrome DevTools readiness)/.test(text2)) {
+    return `Chrome did not start (${text2.replace(/;.*$/, "")}). Start it once by hand to see why, or set chromePath in ${where}.`;
+  }
+  if (/^config\.profile changed/.test(text2)) return `Restart the extension to switch the profile mode set in ${where}.`;
+  if (/^(Invalid JSON in |config\.)/.test(text2)) return `Fix ${where}: ${text2.replace(/^Invalid JSON in .*?\.json: /, "invalid JSON, ")}`;
+  return null;
+};
+var setupMessage = (error, configPath) => {
+  const text2 = error instanceof Error ? error.message : String(error);
+  const full = describe(text2, configPath);
+  if (full === null || full.length <= SERVICE_STATUS_MESSAGE_MAX) return full;
+  return describe(text2, SHORT_CONFIG).slice(0, SERVICE_STATUS_MESSAGE_MAX);
+};
+var createSetupNotice = ({ host, configPath }) => {
+  let wanted;
+  let sent;
+  let queue = Promise.resolve();
+  const sync = async () => {
+    while (wanted !== void 0 && wanted !== sent) {
+      const message = wanted;
+      try {
+        await host.needsConfiguration(message);
+      } catch {
+        return;
+      }
+      sent = message;
+    }
+  };
+  const show = (message) => {
+    wanted = message;
+    queue = queue.then(sync);
+    return queue;
+  };
+  return {
+    report(error) {
+      const message = setupMessage(error, typeof configPath === "function" ? configPath() : configPath);
+      return message ? show(message) : queue;
+    },
+    clear() {
+      return show(null);
     }
   };
 };
@@ -11340,7 +11588,7 @@ var checkHandbackWait = (runtime, { id, state }) => {
 // src/status-section.js
 import { spawn as spawnProcess2 } from "node:child_process";
 import crypto10 from "node:crypto";
-import fs9 from "node:fs/promises";
+import fs10 from "node:fs/promises";
 
 // src/scope-label.js
 var scopeLabel = (scope) => {
@@ -11402,7 +11650,7 @@ var parsePs = (output) => {
   }
   return processes;
 };
-var createMemoryReader = ({ platform = process.platform, spawn: spawn3 = spawnProcess2, files = fs9 } = {}) => async (roots) => {
+var createMemoryReader = ({ platform = process.platform, spawn: spawn3 = spawnProcess2, files = fs10 } = {}) => async (roots) => {
   if (platform === "darwin") {
     const output2 = await runCommand(spawn3, "top", ["-l", "1", "-stats", "pid,ppid,mem"]);
     return output2 === null ? null : treeBytes(parseTop(output2), roots);
@@ -12138,7 +12386,7 @@ var createSharedWithDownloads = (options) => {
   });
   const shared = createSharedBrowser({
     ...options,
-    downloadPath: options.dataDir ? path8.join(options.dataDir, "downloads") : null,
+    downloadPath: options.dataDir ? path9.join(options.dataDir, "downloads") : null,
     onLocked: () => {
       options.permissionStore?.open();
       downloads.open();
@@ -12148,10 +12396,13 @@ var createSharedWithDownloads = (options) => {
   connectSharedDownloads(shared, downloads);
   return { shared, downloads };
 };
+var PROFILE_RESTART_MESSAGE = "config.profile changed; restart the extension to switch the profile mode";
 var startService = async ({
   env = process.env,
   configPath,
-  runtime
+  runtime,
+  log = () => {
+  }
 } = {}) => {
   const token = env.OPENCHAMBER_SERVICE_TOKEN;
   if (typeof token !== "string" || token.length === 0) {
@@ -12159,24 +12410,31 @@ var startService = async ({
   }
   const dataDir = env.OPENCHAMBER_SERVICE_DATA_DIR || null;
   const host = env[OPENCHAMBER_HOST_CALLBACK_URL_ENV] ? createServiceHost({ env }) : null;
-  const resolvedConfigPath = configPath ?? resolveConfigPath({ entryUrl: import.meta.url, dataDir });
-  const notice = host ? createSetupNotice({ host, configPath: resolvedConfigPath }) : null;
-  let config;
-  try {
-    config = loadConfig({ entryUrl: import.meta.url, configPath: resolvedConfigPath });
-  } catch (error) {
-    notice?.report(error);
-    throw error;
-  }
+  const watcher = createConfigWatcher({ entryUrl: import.meta.url, dataDir, configPath: configPath ?? null, log });
+  const config = watcher.config;
+  const notice = host ? createSetupNotice({ host, configPath: () => watcher.state().path }) : null;
+  let configNotice = false;
+  const showConfigNotice = (error) => {
+    configNotice = true;
+    void notice?.report(error);
+  };
+  if (!watcher.state().valid) showConfigNotice(new Error(watcher.state().error));
+  watcher.onError((error) => {
+    if (error) return showConfigNotice(error);
+    if (!configNotice) return;
+    configNotice = false;
+    void notice?.clear();
+  });
+  const live = createLivePolicy();
+  live.apply(config);
   if (host) void Promise.resolve().then(() => host.setInstructions(null, agentInstructions(config.profile))).catch(() => {
   });
-  const devServers = config.discoverDevServers ? createDevServerScanner() : null;
   const marks = host ? createSessionMarks({ host }) : null;
   const persistent = !runtime && config.profile === "persistent";
-  const permissionStore = persistent && dataDir ? createPermissionStore({ filePath: path8.join(dataDir, "permissions.json"), defaults: config.permissions, deferred: true }) : null;
+  const permissionStore = persistent && dataDir ? createPermissionStore({ filePath: path9.join(dataDir, "permissions.json"), defaults: config.permissions, deferred: true }) : null;
   const { shared, downloads } = persistent ? createSharedWithDownloads({
     ...config,
-    devServers,
+    policy: live.policy,
     dataDir: env.OPENCHAMBER_SERVICE_DATA_DIR,
     permissionStore,
     ...notice ? { launch: (options) => launchPersistentChrome(options).catch((error) => {
@@ -12185,13 +12443,13 @@ var startService = async ({
     }) } : {}
   }) : { shared: null, downloads: null };
   if (notice && shared) shared.subscribe((event) => {
-    if (event.type === "ready") notice.clear();
+    if (event.type === "ready" && !configNotice) notice.clear();
   });
-  else notice?.clear();
+  else if (!configNotice) notice?.clear();
   if (dataDir && !runtime && !shared) await sweepUploads(dataDir);
   const uploads = runtime ? null : createUploads({ dataDir, maxBytes: config.maxUploadBytes });
   const browserRuntime = runtime ?? createBrowserManager({
-    createRuntime: shared ? (owner) => createBrowserRuntime({ ...config, devServers, uploads, shared, owner, downloads, permissionStore }) : (owner) => createBrowserRuntime({ ...config, devServers, uploads, owner }),
+    createRuntime: shared ? (owner) => createBrowserRuntime({ ...watcher.config, policy: live.policy, uploads, shared, owner, downloads, permissionStore }) : (owner) => createBrowserRuntime({ ...watcher.config, policy: live.policy, uploads, owner }),
     ...marks ? { onSessionsChanged: marks.sync } : {},
     shared,
     permissionStore
@@ -12201,12 +12459,40 @@ var startService = async ({
     token,
     port: readPort(env.OPENCHAMBER_SERVICE_PORT)
   });
-  await service.listen();
+  watcher.subscribe((next, previous) => {
+    live.apply(next);
+    uploads?.setMaxBytes(next.maxUploadBytes);
+    downloads?.setLimits({ maxAgeDays: next.downloadsMaxAgeDays, maxBytes: next.downloadsMaxBytes });
+    if (JSON.stringify(next.permissions) !== JSON.stringify(previous.permissions)) void permissionStore?.setDefaults(next.permissions);
+    if (next.maxTabs !== previous.maxTabs) shared?.setMaxTabs?.(next.maxTabs);
+    if (next.chromePath !== previous.chromePath) shared?.setChromePath?.(next.chromePath);
+    if (next.profile !== previous.profile) {
+      if (next.profile !== watcher.startupProfile) showConfigNotice(new Error(PROFILE_RESTART_MESSAGE));
+      else if (configNotice) {
+        configNotice = false;
+        void notice?.clear();
+      }
+    }
+  });
+  service.configState = () => watcher.state();
+  try {
+    await service.listen();
+  } catch (error) {
+    watcher.close();
+    throw error;
+  }
   void browserRuntime.start?.().catch(() => {
   });
-  if (!uploads && !downloads) return service;
   const closeService = service.close.bind(service);
+  if (!uploads && !downloads) {
+    service.close = async (...args) => {
+      watcher.close();
+      return closeService(...args);
+    };
+    return service;
+  }
   service.close = async () => {
+    watcher.close();
     const deadline = Date.now() + SHUTDOWN_DEADLINE_MS;
     uploads?.stop();
     const [closing] = await Promise.allSettled([closeService({ deadline })]);
@@ -12218,7 +12504,7 @@ var startService = async ({
   };
   return service;
 };
-var isMain = process.argv[1] && path8.resolve(process.argv[1]) === fileURLToPath2(import.meta.url);
+var isMain = process.argv[1] && path9.resolve(process.argv[1]) === fileURLToPath2(import.meta.url);
 if (isMain) {
   startService().then((service) => {
     let stopping = false;
@@ -12238,6 +12524,7 @@ if (isMain) {
   });
 }
 export {
+  PROFILE_RESTART_MESSAGE,
   createBrowserManager,
   createBrowserRuntime,
   createService,

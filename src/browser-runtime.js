@@ -9,7 +9,7 @@ import { createInspector } from './inspector.js';
 import { networkGrants, originGrants } from './config.js';
 import { createNativeSelectCompatibility } from './native-select-compatibility.js';
 import { applyPermission, applyStoredPermissions, createPermissionStore, pageOrigin } from './permissions.js';
-import { createPolicyProxy } from './policy-proxy.js';
+import { blockedMessage, createPolicyProxy } from './policy-proxy.js';
 import { ownerKey } from './shared-browser.js';
 import { createSurface } from './surface.js';
 import { createDownloads, downloadOwnerKey } from './downloads.js';
@@ -17,6 +17,8 @@ import { createUploads } from './uploads.js';
 import { applyViewport, presetViewport, viewerScale } from './viewports.js';
 
 const DOWNLOAD_BEGIN_GRACE_MS = 400;
+const BLOCKED_DENIAL_MS = 10_000;
+const BLOCKED_ERROR = /ERR_(?:TUNNEL|PROXY|CONNECTION)_/;
 
 const boundedText = (value, maximum = 1_000) => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, maximum);
 
@@ -40,6 +42,7 @@ const createTab = (targetId, sessionId, openerId) => ({
   // An alert, confirm, or prompt waiting for the viewer's answer in the dock.
   dialog: null,
   fileChooser: null,
+  blocked: null,
 });
 
 const isScopePage = (info, contextId) => info?.type === 'page'
@@ -61,6 +64,7 @@ export const createBrowserRuntime = ({
   downloadsMaxBytes,
   permissions: permissionDefaults = {},
   permissionStore: sharedPermissionStore = null,
+  policy = null,
 } = {}) => {
   const uploads = sharedUploads ?? createUploads({ maxBytes: maxUploadBytes });
   const downloads = sharedDownloads ?? createDownloads({ maxAgeDays: downloadsMaxAgeDays, maxBytes: downloadsMaxBytes });
@@ -68,11 +72,12 @@ export const createBrowserRuntime = ({
   const permissionStore = sharedPermissionStore ?? createPermissionStore({ defaults: permissionDefaults });
   const uploadOwner = crypto.randomUUID();
   const chrome = shared ? null : createChromeProcess({ chromePath });
-  const proxy = shared ? null : createPolicyProxy({
+  const proxyPolicy = policy ?? {
     grants: [...originGrants(allowedOrigins), ...networkGrants(allowedNetworks)],
     configPath,
     devServerGrants: devServers ? () => devServers.grants() : null,
-  });
+  };
+  const proxy = shared ? null : createPolicyProxy(proxyPolicy);
   const key = ownerKey(owner);
   let sharedCleanup = [];
   const shutdownController = new AbortController();
@@ -160,6 +165,9 @@ export const createBrowserRuntime = ({
     },
     get dialog() {
       return activeTab()?.dialog ?? null;
+    },
+    get blocked() {
+      return activeTab()?.blocked ?? null;
     },
     get fileChooser() {
       const chooser = activeTab()?.fileChooser;
@@ -422,6 +430,7 @@ export const createBrowserRuntime = ({
         void uploads.release(uploadOwner, current.targetId);
         contextMenu.forget(current.sessionId);
         current.url = event.params.frame.url;
+        current.blocked = event.params.frame.unreachableUrl ? runtime.blockedFor(event.params.frame.unreachableUrl) : null;
         void refreshNavigation(current);
       }
       current.compatibility.frameNavigated(event.params.frame.id);
@@ -649,6 +658,21 @@ export const createBrowserRuntime = ({
     return devtools?.targetId === page.targetId ? devtools.page : page;
   };
 
+  runtime.blockedFor = (target, errorText = null) => {
+    if (errorText !== null && !BLOCKED_ERROR.test(errorText)) return null;
+    let url;
+    try {
+      url = new URL(target);
+    } catch {
+      return null;
+    }
+    const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    const port = Number(url.port || (url.protocol === 'https:' ? 443 : 80));
+    const denials = shared ? shared.recentDenials?.() ?? [] : proxy.recentDenials();
+    const denial = denials.find((entry) => entry.grantable && entry.host === host && entry.port === port && Date.now() - entry.at <= BLOCKED_DENIAL_MS);
+    return denial ? blockedMessage(denial, proxyPolicy.configPath) : null;
+  };
+
   // browser.open without a tab never replaces the viewer's page: it opens a
   // background tab, unless the viewer is on an untouched blank tab. Either
   // way the page is the agent's, so browser.close may close it.
@@ -660,7 +684,7 @@ export const createBrowserRuntime = ({
     agentTargets.delete(opened.targetId);
     agentTargets.add(opened.targetId);
     shared?.markAgentOpened(opened.targetId);
-    return useTab(opened);
+    return { ...useTab(opened), created: opened !== current };
   };
 
   // Without a tab, browser.close closes the agent's most recent one. A tab the
@@ -815,7 +839,14 @@ export const createBrowserRuntime = ({
       if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('Open an absolute http(s) URL');
       runtime.clearConsoleProblems();
       const result = await send('Page.navigate', { url: url.href });
-      if (result.errorText) throw new Error(`Navigation failed: ${result.errorText}`);
+      if (result.errorText) {
+        const blocked = runtime.blockedFor(url.href, result.errorText);
+        if (blocked) {
+          current.blocked = blocked;
+          throw new Error(blocked);
+        }
+        throw new Error(`Navigation failed: ${result.errorText}`);
+      }
     } else if (name === 'back' || name === 'forward') {
       const history = await send('Page.getNavigationHistory');
       const entry = history.entries?.[history.currentIndex + (name === 'back' ? -1 : 1)];

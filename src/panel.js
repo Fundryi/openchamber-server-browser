@@ -315,6 +315,15 @@ uploadRow.append(uploadInput, uploadMessage, uploadCancel, uploadChoose);
 let shownChooser = null;
 let uploading = null;
 
+const blockedMessage = document.createElement('span');
+blockedMessage.className = 'dialog-message';
+const blockedRow = document.createElement('div');
+blockedRow.className = 'row dialog-row blocked-row';
+blockedRow.hidden = true;
+blockedRow.setAttribute('role', 'status');
+blockedRow.setAttribute('aria-label', 'The site is blocked');
+blockedRow.append(blockedMessage);
+
 let consoleSignature = '';
 const renderConsole = () => {
   root.classList.toggle('console-open', consoleOpen || !sheetSlot.hidden);
@@ -471,7 +480,7 @@ tabStrip.append(scopeSelect, divider(), pageTabs, newTab, status, chatButton);
 const navigationRow = document.createElement('div');
 navigationRow.className = 'row navigation-row';
 navigationRow.append(back, forward, reload, omnibox, customSize, divider(), viewportGroup, divider(), devtoolsToggle, selectCompatibility, keyboardToggle, divider(), downloadsButton);
-root.append(tabStrip, navigationRow, dialogRow, uploadRow, sheetSlot, consolePanel);
+root.append(tabStrip, navigationRow, dialogRow, uploadRow, blockedRow, sheetSlot, consolePanel);
 document.body.append(typingField);
 
 // The dock asks for the height its rows take, which grows when a narrow panel
@@ -480,7 +489,7 @@ let requestedHeight = null;
 const syncHeight = () => {
   // A hidden frame has no layout to measure.
   if (!root.clientWidth) return;
-  const lastRow = [uploadRow, dialogRow, navigationRow].find((row) => !row.hidden);
+  const lastRow = [blockedRow, uploadRow, dialogRow, navigationRow].find((row) => !row.hidden);
   const height = Math.ceil(lastRow.getBoundingClientRect().bottom) + (consoleOpen ? CONSOLE_HEIGHT : 0) + (sheetSlot.hidden ? 0 : SHEET_HEIGHT);
   if (height === requestedHeight) return;
   requestedHeight = height;
@@ -614,6 +623,11 @@ const render = () => {
   uploadChoose.disabled = requestPending || !inControl || Boolean(uploading);
   uploadChoose.title = inControl ? '' : 'Click the page to take control, then choose a file';
   uploadCancel.disabled = requestPending || !inControl;
+
+  const blocked = selected?.blocked ?? null;
+  blockedRow.hidden = !blocked;
+  blockedMessage.textContent = blocked ?? '';
+  blockedMessage.title = blocked ?? '';
 
   const viewport = selected?.viewport ?? null;
   const choice = viewportChoice(viewport);
@@ -1368,6 +1382,7 @@ host.onReady((context) => {
   rows.observe(navigationRow);
   rows.observe(dialogRow);
   rows.observe(uploadRow);
+  rows.observe(blockedRow);
   void refresh();
   window.setInterval(() => { void refresh(); }, 1_000);
 });

@@ -218,6 +218,23 @@ export const createPermissionStore = ({ filePath = null, defaults = {}, deferred
         return update(origin, name, value);
       });
     },
+    setDefaults(next) {
+      return this.exclusive(async () => {
+        const before = new Map(this.decisions().map(({ origin, name, setting: value }) => [keyOf(origin, name), value]));
+        defaults = next;
+        if (!opened) return;
+        const after = this.decisions();
+        const keys = new Set(after.map(({ origin, name }) => keyOf(origin, name)));
+        const removed = [...before].filter(([key]) => !keys.has(key)).map(([key]) => {
+          const [origin, name] = key.split(' ');
+          return { origin, name, setting: setting(origin, name) };
+        });
+        for (const decision of [...after, ...removed]) {
+          if (before.get(keyOf(decision.origin, decision.name)) === decision.setting) continue;
+          markApplied(decision.origin, decision.name, await applyEverywhere(decision).catch(() => false));
+        }
+      });
+    },
     onApply(applier) {
       appliers.add(applier);
       return () => appliers.delete(applier);

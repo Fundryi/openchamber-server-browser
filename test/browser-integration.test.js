@@ -1223,6 +1223,37 @@ test('closes only the tabs the agent opened, newest first', { skip: chromePath ?
   assert.deepEqual(runtime.tabs.map((tab) => [tab.id, tab.active]), [[viewerTab, true]]);
 });
 
+test('says a blocked https site is blocked, closes the tab that open created, and follows a live allowlist without a Chrome restart', { skip: chromePath ? false : 'Chrome is unavailable' }, async (context) => {
+  const web = await startWebFixture();
+  context.after(() => close(web.server));
+  const policy = { grants: [], configPath: '/data/config.json', devServerGrants: null };
+  const runtime = createBrowserRuntime({ chromePath, policy });
+  context.after(() => runtime.close());
+
+  const refused = await runtime.perform('browser.open', { url: `${web.origin}/next` });
+  assert.match(refused.title, /^Blocked: /);
+  const pid = runtime.chromePid;
+
+  policy.grants = [{ host: '127.0.0.1', port: Number(new URL(web.origin).port), protocol: 'http:' }];
+  const allowed = await runtime.perform('browser.open', { url: `${web.origin}/next`, tabId: refused.tabId });
+  assert.doesNotMatch(allowed.title, /^Blocked: /);
+  assert.equal(allowed.url, `${web.origin}/next`);
+  assert.equal(runtime.chromePid, pid);
+
+  const before = runtime.tabs.map((tab) => tab.id);
+  const target = `https://127.0.0.1:${new URL(web.origin).port}`;
+  const failure = await runtime.perform('browser.open', { url: `${target}/` }).then(() => null, (error) => error);
+  assert.equal(failure?.message, `blocked: ${target} is a loopback address. Add "${target}" to allowedOrigins in /data/config.json. The tab this open created was closed.`);
+  assert.equal(failure.kind, 'blocked');
+  assert.deepEqual(runtime.tabs.map((tab) => tab.id), before);
+
+  await runtime.command('navigate', { url: `${target}/` }).catch(() => {});
+  await waitFor(() => runtime.blocked !== null);
+  assert.equal(runtime.blocked, `blocked: ${target} is a loopback address. Add "${target}" to allowedOrigins in /data/config.json.`);
+  await runtime.command('navigate', { url: `${web.origin}/next` });
+  await waitFor(() => runtime.blocked === null);
+});
+
 test('selects native options by exact label or value and lists them in a scoped snapshot', { skip: chromePath ? false : 'Chrome is unavailable' }, async (context) => {
   // Given a page with a native select inside a dialog, a multiple select, a long select, and a custom control.
   const web = await startWebFixture();
