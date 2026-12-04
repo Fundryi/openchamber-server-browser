@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { createDownloads, downloadOwnerKey } from '../src/downloads.js';
 import { createUploads, safeFileName, sweepUploads } from '../src/uploads.js';
 
 const tempDir = (context) => {
@@ -160,4 +161,68 @@ test('caps the number of staged files, empty ones included', async (context) => 
   await uploads.cancel(ids[0]);
   assert.equal(uploads.stagedFiles, 300);
   assert.ok(await uploads.start(key('chooser-5'), [{ name: 'one.txt', size: 0 }]));
+});
+
+test('downloads expire by age and total size, never while running, keep a checked index across restarts, and come back from one as interrupted', async (context) => {
+  const dataDir = tempDir(context);
+  const day = 24 * 60 * 60_000;
+  let clock = 10 * day;
+  const owner = { directory: '/repo', sessionId: 'ses_1' };
+  const ownerKey = downloadOwnerKey(owner);
+  const downloads = createDownloads({ dataDir, maxAgeDays: 1, maxBytes: 100, now: () => clock });
+  const root = await downloads.root;
+  const finish = async (guid, bytes) => {
+    fs.writeFileSync(path.join(root, guid), Buffer.alloc(bytes));
+    downloads.progress({ guid, state: 'completed', receivedBytes: bytes, totalBytes: bytes });
+    await settled(() => downloads.list(ownerKey).find((item) => item.id === guid)?.state === 'done');
+  };
+  downloads.begin({ guid: 'old-done', url: 'https://example.test/a.pdf', suggestedFilename: 'a.pdf' }, owner);
+  await finish('old-done', 10);
+  downloads.begin({ guid: 'old-running', url: 'https://example.test/b.bin', suggestedFilename: '' }, owner, async () => {});
+  clock += 2 * day;
+  downloads.begin({ guid: 'big-older', url: 'https://example.test/c.bin', suggestedFilename: 'c.bin' }, owner);
+  await finish('big-older', 60);
+  clock += 1_000;
+  downloads.begin({ guid: 'big-newer', url: 'https://example.test/d.bin', suggestedFilename: 'd.bin' }, owner);
+  await finish('big-newer', 60);
+  fs.writeFileSync(path.join(root, 'stray-old'), 'x');
+  fs.utimesSync(path.join(root, 'stray-old'), new Date(0), new Date(0));
+  fs.writeFileSync(path.join(root, 'stray-new'), 'x');
+  fs.utimesSync(path.join(root, 'stray-new'), new Date(clock), new Date(clock));
+
+  await downloads.sweep();
+  assert.deepEqual(downloads.list(ownerKey).map((item) => [item.id, item.name, item.state]), [
+    ['big-newer', 'd.bin', 'done'],
+    ['old-running', 'b.bin', 'in_progress'],
+  ]);
+  assert.deepEqual(fs.readdirSync(root).sort(), ['big-newer', 'index.json', 'stray-new']);
+  assert.deepEqual(downloads.list(downloadOwnerKey(null)), []);
+  await downloads.close();
+
+  const indexPath = path.join(root, 'index.json');
+  const index = JSON.parse(fs.readFileSync(indexPath, 'utf8'));
+  const good = index.items.find((item) => item.id === 'big-newer');
+  index.items.push(
+    { ...good, id: 'renamed', name: '../escape.bin' },
+    { ...good, id: 'bad-owner', owner: { directory: '', sessionId: 'ses_1' } },
+    { ...good, id: 'bad-size', totalBytes: -1 },
+    { ...good, id: 'bad-saved', savedPath: '../outside.bin' },
+    { ...good, id: 'other-chat', owner: { directory: '/repo', sessionId: 'ses_2' } },
+  );
+  fs.writeFileSync(indexPath, JSON.stringify(index));
+  const reopened = createDownloads({ dataDir, maxAgeDays: 1, maxBytes: 100, now: () => clock });
+  assert.deepEqual(reopened.list(ownerKey).map((item) => [item.id, item.state, item.error]), [
+    ['big-newer', 'done', null],
+    ['old-running', 'failed', 'interrupted'],
+  ]);
+  assert.deepEqual(reopened.list(downloadOwnerKey({ directory: '/repo', sessionId: 'ses_2' })).map((item) => item.id), ['other-chat']);
+  await reopened.close();
+  assert.equal(JSON.parse(fs.readFileSync(indexPath, 'utf8')).items.find((item) => item.id === 'old-running').state, 'failed');
+
+  const deferred = createDownloads({ dataDir, deferred: true });
+  assert.deepEqual(deferred.list(ownerKey), []);
+  deferred.open();
+  assert.equal(deferred.list(ownerKey).length, 2);
+  await deferred.close();
+  assert.equal(fs.existsSync(path.join(root, 'big-newer')), true);
 });

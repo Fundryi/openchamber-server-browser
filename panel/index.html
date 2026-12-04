@@ -11,8 +11,8 @@
       html, body, #root { width: 100%; height: 100%; margin: 0; overflow: hidden; }
       button, input, select { font: inherit; }
       #root { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto; align-content: start; padding: 4px 8px 0; background: var(--oc-bg, transparent); color: var(--oc-fg, inherit); }
-      #root.console-open { grid-template-rows: auto auto auto minmax(0, 1fr); }
-      #root.console-open .console { grid-row: 4; }
+      #root.console-open { grid-template-rows: auto auto auto auto minmax(0, 1fr); }
+      #root.console-open .console { grid-row: 5; }
       .dialog-row { gap: 6px; padding: 0 0 6px; font-size: 12px; }
       .dialog-message { display: -webkit-box; flex: 1; min-width: 0; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow-wrap: anywhere; }
       .dialog-row .dialog-input { flex: 0 1 200px; }
@@ -58,7 +58,7 @@
       button:disabled, input:disabled, select:disabled { cursor: default; opacity: .55; }
       input { height: 28px; min-width: 0; flex: 1; padding: 0 12px; border: 1px solid var(--oc-border, currentColor); border-radius: 999px; background: var(--oc-elevated, transparent); color: var(--oc-elevated-fg, var(--oc-fg, inherit)); font-size: 12px; }
       input::placeholder { color: var(--oc-muted, currentColor); opacity: .8; }
-      .omnibox { display: flex; flex: 1; min-width: 96px; height: 28px; align-items: center; gap: 6px; margin: 0 2px 0 6px; padding: 0 3px 0 12px; border: 1px solid var(--oc-border, currentColor); border-radius: 999px; background: var(--oc-elevated, transparent); color: var(--oc-elevated-fg, var(--oc-fg, inherit)); }
+      .omnibox { display: flex; flex: 1; min-width: 96px; height: 28px; align-items: center; gap: 6px; margin: 0 2px 0 6px; padding: 0 3px; border: 1px solid var(--oc-border, currentColor); border-radius: 999px; background: var(--oc-elevated, transparent); color: var(--oc-elevated-fg, var(--oc-fg, inherit)); }
       .omnibox:has(input:focus) { outline: 2px solid var(--oc-focus, currentColor); outline-offset: 1px; }
       .omnibox input { height: 26px; padding: 0; border: 0; border-radius: 0; background: transparent; }
       .omnibox input:focus { outline: none; }
@@ -117,6 +117,71 @@
       @media (forced-colors: active) {
         .status::before, .select-compatibility[aria-pressed="true"], .mobile-toggle[aria-pressed="true"], .devtools-toggle[aria-pressed="true"], .keyboard-toggle[aria-pressed="true"], .problems[aria-expanded="true"], .page-tab[data-active="true"] { forced-color-adjust: none; background: Highlight; color: HighlightText; }
       }
+      .navigation-row .site-info { position: relative; width: 22px; height: 22px; flex: 0 0 22px; border-radius: 999px; }
+      .navigation-row .site-info svg { width: 14px; height: 14px; }
+      .navigation-row .site-info[data-decided="true"] { color: var(--oc-fg, inherit); }
+      .navigation-row .site-info[aria-expanded="true"], .navigation-row .downloads-button[aria-expanded="true"] { background: var(--oc-selection, var(--oc-hover, transparent)); color: var(--oc-selection-fg, var(--oc-fg, inherit)); }
+
+      .navigation-row .downloads-button { position: relative; }
+      .divider:has(+ .downloads-button[hidden]) { display: none; }
+      .downloads-button[data-state="active"] { color: var(--oc-fg, inherit); }
+      .downloads-button[data-state="active"] svg { translate: 0 -2px; }
+      .downloads-button[data-state="active"]::after { position: absolute; right: 6px; bottom: 4px; left: 6px; height: 2px; border-radius: 1px; background: linear-gradient(to right, var(--oc-primary, currentColor) var(--progress, 0%), var(--oc-border, currentColor) 0); content: ""; }
+      .downloads-button[data-state="unseen"]::before, .downloads-button[data-state="failed"]::before { position: absolute; top: 3px; right: 3px; width: 7px; height: 7px; border-radius: 50%; background: var(--oc-primary, currentColor); content: ""; }
+      .downloads-button[data-state="failed"]::before { background: var(--oc-error, currentColor); }
+
+
+      #root[data-surface="popover"] { display: block; padding: 0; overflow: auto; background: transparent; font-size: 12px; }
+      .sheet-header { display: flex; align-items: baseline; gap: 8px; margin: 0; padding: 10px 12px 8px; color: var(--oc-muted, currentColor); font-size: 11px; }
+      .sheet-header strong { overflow: hidden; color: var(--oc-fg, inherit); font-size: 12px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+      .sheet-header span { flex: 0 0 auto; }
+      .sheet-list { margin: 0; padding: 0; list-style: none; }
+      .sheet-empty { padding: 2px 12px 12px; color: var(--oc-muted, currentColor); }
+      .sheet-footer { display: flex; align-items: center; gap: 8px; margin: 6px 0 0; padding: 8px 8px 8px 12px; border-top: 1px solid var(--oc-subtle, var(--oc-border, currentColor)); color: var(--oc-muted, currentColor); font-size: 11px; }
+      .sheet-footer span { flex: 1; min-width: 0; }
+
+      .download { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; column-gap: 6px; padding: 8px 8px 8px 12px; border-top: 1px solid var(--oc-subtle, var(--oc-border, currentColor)); }
+      .download-text { min-width: 0; }
+      .download-name { display: flex; min-width: 0; color: var(--oc-fg, inherit); }
+      .download-name .stem { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .download-name .ext { flex: 0 0 auto; }
+      .download-meta { display: block; overflow: hidden; margin-top: 2px; color: var(--oc-muted, currentColor); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+      .download[data-state="failed"] .download-meta { color: var(--oc-error-text, var(--oc-error, currentColor)); }
+      .download-path { font-family: var(--oc-mono, ui-monospace, monospace); user-select: all; }
+      .download-bar { grid-column: 1 / -1; height: 2px; margin-top: 6px; border-radius: 1px; background: linear-gradient(to right, var(--oc-primary, currentColor) var(--progress, 0%), var(--oc-border, currentColor) 0); }
+      .download-bar[data-indeterminate="true"], .downloads-button[data-indeterminate="true"]::after { --progress: 100%; opacity: .5; }
+      .download-hint { grid-column: 1 / -1; margin: 6px 0 0; color: var(--oc-muted, currentColor); font-size: 11px; }
+      .download .page-tab-close { margin-right: 0; color: var(--oc-muted, currentColor); opacity: 1; }
+
+      .permission { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 3px 8px 3px 12px; }
+      .permission-name { min-width: 0; color: var(--oc-fg, inherit); }
+      .choice-group { display: flex; flex: 0 0 auto; height: 26px; align-items: center; gap: 1px; padding: 0 2px; border: 1px solid var(--oc-border, currentColor); border-radius: var(--oc-radius, 6px); }
+      .choice-group button { min-width: 46px; height: 20px; padding: 0 8px; border: 0; border-radius: calc(var(--oc-radius, 6px) - 2px); background: transparent; color: var(--oc-muted, currentColor); font-size: 11px; cursor: pointer; }
+      .choice-group button:hover:not(:disabled) { background: var(--oc-hover, transparent); color: var(--oc-fg, inherit); }
+      .choice-group button[aria-checked="true"] { background: var(--oc-selection, var(--oc-hover, transparent)); color: var(--oc-selection-fg, var(--oc-fg, inherit)); }
+
+      @media (max-width: 559px) {
+        .divider:has(+ .downloads-button) { display: none; }
+        .navigation-row .downloads-button { margin-left: auto; }
+      }
+      @media (pointer: coarse) {
+        .navigation-row .site-info { width: 28px; height: 28px; flex-basis: 28px; }
+        .downloads-button[data-state="active"]::after { right: 8px; bottom: 6px; left: 8px; }
+        .sheet-header { padding: 12px 16px 8px; font-size: 12px; }
+        .sheet-header strong, .download-name, .permission-name { font-size: 14px; }
+        .download-meta, .download-hint, .sheet-footer { font-size: 12px; }
+        .download { padding: 8px 6px 8px 16px; }
+        .download .page-tab-close { width: 36px; height: 36px; flex-basis: 36px; }
+        .download .page-tab-close svg { width: 14px; height: 14px; }
+        .permission { padding: 5px 12px 5px 16px; }
+        .sheet-footer { padding: 10px 12px 12px 16px; }
+        .choice-group { height: 36px; }
+        .choice-group button { min-width: 56px; height: 30px; font-size: 13px; }
+      }
+      @media (forced-colors: active) {
+        .downloads-button::before, .downloads-button::after, .download-bar, .choice-group button[aria-checked="true"] { forced-color-adjust: none; background: Highlight; color: HighlightText; }
+      }
+      .sheet-slot { overflow: auto; }
     </style>
   </head>
   <body>

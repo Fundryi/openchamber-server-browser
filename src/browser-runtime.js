@@ -11,8 +11,11 @@ import { createNativeSelectCompatibility } from './native-select-compatibility.j
 import { createPolicyProxy } from './policy-proxy.js';
 import { ownerKey } from './shared-browser.js';
 import { createSurface } from './surface.js';
+import { createDownloads, downloadOwnerKey } from './downloads.js';
 import { createUploads } from './uploads.js';
 import { applyViewport, presetViewport, viewerScale } from './viewports.js';
+
+const DOWNLOAD_BEGIN_GRACE_MS = 400;
 
 const boundedText = (value, maximum = 1_000) => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, maximum);
 
@@ -52,8 +55,13 @@ export const createBrowserRuntime = ({
   owner = null,
   uploads: sharedUploads = null,
   maxUploadBytes,
+  downloads: sharedDownloads = null,
+  downloadsMaxAgeDays,
+  downloadsMaxBytes,
 } = {}) => {
   const uploads = sharedUploads ?? createUploads({ maxBytes: maxUploadBytes });
+  const downloads = sharedDownloads ?? createDownloads({ maxAgeDays: downloadsMaxAgeDays, maxBytes: downloadsMaxBytes });
+  const downloadKey = downloadOwnerKey(owner);
   const uploadOwner = crypto.randomUUID();
   const chrome = shared ? null : createChromeProcess({ chromePath });
   const proxy = shared ? null : createPolicyProxy({
@@ -108,6 +116,7 @@ export const createBrowserRuntime = ({
       ? 'The connection to Chrome closed; retry the action'
       : 'Chrome for this chat stopped unexpectedly; retry the action to start a new browser');
     shutdownController.abort(dead);
+    if (!sharedDownloads) downloads.interrupt();
     for (const listener of deathListeners) listener(dead);
   };
   chrome?.onExit(markDead);
@@ -380,6 +389,10 @@ export const createBrowserRuntime = ({
 
   const handleEvent = (event) => {
     if (!event.sessionId) {
+      if (!shared && event.method?.startsWith('Browser.download')) {
+        downloads.handle(event.method, event.params ?? {}, owner, cancelOwnDownload);
+        return;
+      }
       handleTargetEvent(event);
       return;
     }
@@ -499,6 +512,15 @@ export const createBrowserRuntime = ({
     }
   };
 
+  const enableOwnDownloads = async (connection, browserContextId) => {
+    const downloadPath = await downloads.root;
+    await connection.send('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath, eventsEnabled: true, browserContextId });
+  };
+  const cancelOwnDownload = async (guid) => {
+    if (!cdp?.isOpen || !contextId) throw new Error('Chrome is not connected, so the download cannot be canceled now');
+    await cdp.send('Browser.cancelDownload', { guid, browserContextId: contextId });
+  };
+
   const start = async () => {
     if (shared) return startShared();
     let nextCdp = null;
@@ -526,6 +548,7 @@ export const createBrowserRuntime = ({
       cdp.onClose(markDead);
       eventCleanup = cdp.onEvent(handleEvent);
       await cdp.send('Target.setDiscoverTargets', { discover: true });
+      await enableOwnDownloads(nextCdp, nextContextId);
       await applyScale();
     } catch (error) {
       if (nextContextId && nextCdp?.isOpen) {
@@ -828,6 +851,27 @@ export const createBrowserRuntime = ({
     return inspector.start(activeTab());
   };
 
+  const agentDownloadNote = async (item) => {
+    const serverPath = item.state === 'done' ? await downloads.serverPath(downloadKey, item.id).catch(() => null) : null;
+    return {
+      name: item.name,
+      state: item.state,
+      receivedBytes: item.receivedBytes,
+      ...(item.totalBytes ? { totalBytes: item.totalBytes } : {}),
+      ...(serverPath ? { path: serverPath } : {}),
+      ...(item.savedPath ? { savedPath: item.savedPath } : {}),
+    };
+  };
+  const agentDownloadNotes = async (action, startedAt) => {
+    if (action === 'browser.click' || action === 'browser.open') await downloads.waitForBegin(downloadKey, startedAt, DOWNLOAD_BEGIN_GRACE_MS);
+    const started = downloads.since(downloadKey, startedAt);
+    const recent = action === 'browser.snapshot' ? downloads.list(downloadKey).slice(0, 10) : [];
+    return {
+      ...(started.length > 0 ? { downloadsStarted: await Promise.all(started.map(agentDownloadNote)) } : {}),
+      ...(recent.length > 0 ? { downloads: await Promise.all(recent.map(agentDownloadNote)) } : {}),
+    };
+  };
+
   runtime.perform = (action, parameters, callerSignal) => {
     if (closed) return Promise.reject(new Error('Browser runtime is closed'));
     if (runtime.controller === 'user') {
@@ -847,12 +891,23 @@ export const createBrowserRuntime = ({
       actionDialogs = dialogs;
       // A dialog nobody answered would stop the page under the agent.
       for (const current of tabs.values()) if (current.dialog) answerForAgent(current);
+      const actionStartedAt = Date.now();
       try {
-        const data = await execute(action, parameters, signal);
+        let data;
+        try {
+          data = await execute(action, parameters, signal);
+        } catch (error) {
+          if (action !== 'browser.open') throw error;
+          const notes = await agentDownloadNotes(action, actionStartedAt);
+          if (!notes.downloadsStarted) throw error;
+          return { opened: false, ...notes };
+        }
         const acted = tabs.get(data?.tabId ?? parameters?.tabId ?? lastUsedTargetId) ?? activeTab();
         await acted?.compatibility.whenIdle();
+        const downloadNotes = await agentDownloadNotes(action, actionStartedAt);
         return {
           ...data,
+          ...downloadNotes,
           ...(dialogs.length > 0 ? { dialogs } : {}),
           ...(acted?.fileChooser ? { fileChooser: AGENT_FILE_CHOOSER_NOTE } : {}),
         };
@@ -944,6 +999,13 @@ export const createBrowserRuntime = ({
     tabListeners.add(listener);
     return () => tabListeners.delete(listener);
   };
+  runtime.downloads = {
+    list: () => downloads.list(downloadKey),
+    keptForDays: downloads.keptForDays,
+    save: (id) => downloads.saveToProject(downloadKey, id),
+    remove: (id) => downloads.remove(downloadKey, id),
+    cancel: (id) => downloads.cancel(downloadKey, id),
+  };
   runtime.connect = ensureStarted;
   runtime.close = async ({ closeTabs = false } = {}) => {
     if (closed) return;
@@ -972,6 +1034,7 @@ export const createBrowserRuntime = ({
     await proxy?.close();
     if (sharedUploads) await uploads.release(uploadOwner);
     else await uploads.close();
+    if (!sharedDownloads) await downloads.close();
     contextId = null;
     tabs.clear();
     sessions.clear();

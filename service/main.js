@@ -2243,7 +2243,7 @@ var require_websocket = __commonJS({
     var {
       BINARY_TYPES,
       EMPTY_BUFFER,
-      GUID,
+      GUID: GUID2,
       kForOnEventAttribute,
       kListener,
       kStatusCode,
@@ -2890,7 +2890,7 @@ var require_websocket = __commonJS({
           abortHandshake(websocket, socket, "Invalid Upgrade header");
           return;
         }
-        const digest = createHash("sha1").update(key + GUID).digest("base64");
+        const digest = createHash("sha1").update(key + GUID2).digest("base64");
         if (res.headers["sec-websocket-accept"] !== digest) {
           abortHandshake(websocket, socket, "Invalid Sec-WebSocket-Accept header");
           return;
@@ -3262,7 +3262,7 @@ var require_websocket_server = __commonJS({
     var PerMessageDeflate = require_permessage_deflate();
     var subprotocol = require_subprotocol();
     var WebSocket2 = require_websocket();
-    var { GUID, kWebSocket } = require_constants();
+    var { GUID: GUID2, kWebSocket } = require_constants();
     var keyRegex = /^[+/0-9A-Za-z]{22}==$/;
     var RUNNING = 0;
     var CLOSING = 1;
@@ -3554,7 +3554,7 @@ var require_websocket_server = __commonJS({
           );
         }
         if (this._state > RUNNING) return abortHandshake(socket, 503);
-        const digest = createHash("sha1").update(key + GUID).digest("base64");
+        const digest = createHash("sha1").update(key + GUID2).digest("base64");
         const headers = [
           "HTTP/1.1 101 Switching Protocols",
           "Upgrade: websocket",
@@ -3640,7 +3640,7 @@ var require_websocket_server = __commonJS({
 });
 
 // src/main.js
-import path6 from "node:path";
+import path7 from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // node_modules/@openchamber/sdk/dist/scrollbar-style.js
@@ -3878,15 +3878,15 @@ var readWaitStartRequest = (body) => {
   const wire = parseBody(body);
   if (!wire || wire.v !== WAITS_WIRE_VERSION)
     return null;
-  const { requestId, wait: wait4 } = wire;
+  const { requestId, wait: wait5 } = wire;
   if (String(requestId) !== requestId || requestId.length === 0)
     return null;
-  if (Object(wait4) !== wait4 || wait4 === void 0)
+  if (Object(wait5) !== wait5 || wait5 === void 0)
     return null;
-  const { id, type, session } = wait4;
+  const { id, type, session } = wait5;
   if (String(id) !== id || id.length === 0 || String(type) !== type || type.length === 0)
     return null;
-  const args = argsOf(wait4.args);
+  const args = argsOf(wait5.args);
   if (!args)
     return null;
   if (Object(session) !== session || session === void 0)
@@ -4887,6 +4887,12 @@ var createBrowserManager = ({
     if (entry.runtime.dialog) throw error;
     return entry;
   };
+  const downloadsOf = (entry) => entry?.runtime.downloads ? { items: entry.runtime.downloads.list(), keptForDays: entry.runtime.downloads.keptForDays } : { items: [], keptForDays: null };
+  const downloadScope = (id) => {
+    const entry = scopes.get(id);
+    if (!entry?.runtime.downloads) throw new Error("That browser scope no longer exists");
+    return entry;
+  };
   const dockCommand = (name, parameters, expectedGeneration, access) => enqueue(async () => {
     requireDockAccess(access);
     requireGeneration(expectedGeneration);
@@ -4966,6 +4972,7 @@ var createBrowserManager = ({
         notice: notice ? { ...notice } : null,
         ...shared ? { browser: shared.status() } : {},
         copy: selected()?.runtime.copyRequest ?? null,
+        downloads: downloadsOf(selected()),
         // The visible tab's errors and warnings, only for a dock whose console is open.
         ...problems ? { consoleProblems: selected()?.runtime.consoleProblems?.() ?? [] } : {},
         scopes: Array.from(scopes.values(), (entry) => ({
@@ -5098,6 +5105,20 @@ var createBrowserManager = ({
       touch(entry);
       return entry.runtime.answerDialog(accept, promptText);
     },
+    downloads(id, { viewer = null } = {}) {
+      const canCancel = controller === "none" || controller === "user" && viewer !== null && viewer === controllingViewer;
+      return { ...downloadsOf(downloadScope(id)), canCancel };
+    },
+    async downloadOperation(operation, id, downloadId, expectedGeneration, access) {
+      requireGeneration(expectedGeneration);
+      if (selectedScopeId !== id) throw new Error("The browser view changed before the dock command ran");
+      const entry = downloadScope(id);
+      if (operation === "cancel") requireDockAccess(access);
+      if (operation === "save") return entry.runtime.downloads.save(downloadId);
+      if (operation === "remove") await entry.runtime.downloads.remove(downloadId);
+      else await entry.runtime.downloads.cancel(downloadId);
+      return { ok: true };
+    },
     async upload(operation, parameters, access) {
       const requireUploader = () => {
         if (controller !== "user" || access?.viewer == null || access.viewer !== controllingViewer) {
@@ -5158,19 +5179,19 @@ var createBrowserManager = ({
         }
       });
     },
-    async surfaceFrame({ after, wait: wait4, signal }) {
+    async surfaceFrame({ after, wait: wait5, signal }) {
       const entry = selected();
       if (closed2) return null;
       signal?.throwIfAborted();
       if (!entry) {
-        if (wait4 === 0) return null;
+        if (wait5 === 0) return null;
         return new Promise((resolve, reject2) => {
           const waiter = { signal, resolve, reject: reject2, timer: null, onAbort: null };
           waiter.onAbort = () => finishSelectionWaiter(
             waiter,
             signal.reason ?? new DOMException("Frame request cancelled", "AbortError")
           );
-          waiter.timer = setTimeout(() => finishSelectionWaiter(waiter), wait4);
+          waiter.timer = setTimeout(() => finishSelectionWaiter(waiter), wait5);
           waiter.timer.unref?.();
           signal?.addEventListener("abort", waiter.onAbort, { once: true });
           selectionWaiters.add(waiter);
@@ -5188,7 +5209,7 @@ var createBrowserManager = ({
       try {
         frame = await entry.runtime.surfaceFrame({
           after: current?.sourceSequence ?? 0,
-          wait: wait4,
+          wait: wait5,
           signal: combinedSignal
         });
       } catch (error) {
@@ -5309,7 +5330,7 @@ var createBrowserManager = ({
 };
 
 // src/browser-runtime.js
-import crypto6 from "node:crypto";
+import crypto7 from "node:crypto";
 
 // src/page-scripts.js
 var MAX_TEXT_CHARS = 6e3;
@@ -7534,6 +7555,20 @@ var parseAllowedNetwork = (value, index) => {
   return Object.freeze({ cidr: value.cidr, address: cidr[1], prefix, ports: parsePorts(value.ports, label) });
 };
 var extensionRootFrom = (entryUrl) => path2.resolve(path2.dirname(fileURLToPath(entryUrl)), "..");
+var DEFAULT_DOWNLOADS_MAX_AGE_DAYS = 7;
+var DEFAULT_DOWNLOADS_MAX_BYTES = 2 * 1024 ** 3;
+var parseDownloadLimits = (value) => {
+  if (value.downloadsMaxAgeDays !== void 0 && (typeof value.downloadsMaxAgeDays !== "number" || !(value.downloadsMaxAgeDays > 0) || !Number.isFinite(value.downloadsMaxAgeDays))) {
+    throw new Error("config.downloadsMaxAgeDays must be a positive number of days");
+  }
+  if (value.downloadsMaxBytes !== void 0 && (!Number.isSafeInteger(value.downloadsMaxBytes) || value.downloadsMaxBytes < 1)) {
+    throw new Error("config.downloadsMaxBytes must be a positive whole number of bytes");
+  }
+  return {
+    downloadsMaxAgeDays: value.downloadsMaxAgeDays ?? DEFAULT_DOWNLOADS_MAX_AGE_DAYS,
+    downloadsMaxBytes: value.downloadsMaxBytes ?? DEFAULT_DOWNLOADS_MAX_BYTES
+  };
+};
 var parseConfig = (value) => {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("config.json must contain an object");
@@ -7561,7 +7596,9 @@ var parseConfig = (value) => {
     throw new Error("config.maxUploadBytes must be a positive whole number of bytes");
   }
   const allowedOrigins = (value.allowedOrigins ?? []).map(parseAllowedOrigin);
+  const downloads = parseDownloadLimits(value);
   return Object.freeze({
+    ...downloads,
     chromePath: chromePath?.trim() ?? null,
     allowedOrigins: Object.freeze([...new Set(allowedOrigins)]),
     allowedNetworks: Object.freeze((value.allowedNetworks ?? []).map(parseAllowedNetwork)),
@@ -8252,7 +8289,7 @@ var parseState = (value) => {
     proxyPort: Number.isInteger(value.proxyPort) && value.proxyPort > 0 && value.proxyPort < 65536 ? value.proxyPort : null,
     token: typeof value.token === "string" && value.token.length > 0 ? value.token : null,
     browser: typeof value.browser === "string" ? value.browser : null,
-    handbacks: Object.fromEntries(Object.entries(value.handbacks ?? {}).filter(([, count]) => Number.isInteger(count) && count >= 0)),
+    handbacks: Object.fromEntries(Object.entries(value.handbacks ?? {}).filter(([, count2]) => Number.isInteger(count2) && count2 >= 0)),
     closing: (Array.isArray(value.closing) ? value.closing : []).filter((id) => typeof id === "string" && id.length > 0),
     tabs: (Array.isArray(value.tabs) ? value.tabs : []).filter((tab) => typeof tab?.targetId === "string" && validOwner(tab.owner)).map((tab) => ({
       targetId: tab.targetId,
@@ -8344,7 +8381,10 @@ var createSharedBrowser = ({
   launch = launchPersistentChrome,
   now = Date.now,
   lockRetryMs = LOCK_RETRY_MS,
-  restoreWindowMs = RESTORE_WINDOW_MS
+  restoreWindowMs = RESTORE_WINDOW_MS,
+  downloadPath = null,
+  onLocked = null,
+  beforeUnlock = null
 } = {}) => {
   if (typeof dataDir !== "string" || dataDir.length === 0) {
     throw new Error('The saved browser profile needs OPENCHAMBER_SERVICE_DATA_DIR. Run the service from OpenChamber, or set "profile": "temporary" in config.json.');
@@ -8557,8 +8597,65 @@ var createSharedBrowser = ({
       closeWaiters.get(event.params.targetId)?.();
     }
   };
+  const frameIdsOf = async (cdp, targetId) => {
+    const { sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
+    try {
+      const { frameTree } = await cdp.sendSession(sessionId, "Page.getFrameTree");
+      const ids = /* @__PURE__ */ new Set();
+      const pending = [frameTree];
+      while (pending.length > 0) {
+        const node = pending.pop();
+        if (node?.frame?.id) ids.add(node.frame.id);
+        pending.push(...node?.childFrames ?? []);
+      }
+      return ids;
+    } finally {
+      await cdp.send("Target.detachFromTarget", { sessionId }).catch(() => {
+      });
+    }
+  };
+  const tabOfFrame = async (cdp, frameId, depth = 0) => {
+    if (typeof frameId !== "string" || depth > 8) return null;
+    if (records.has(frameId)) return frameId;
+    const { targetInfos } = await cdp.send("Target.getTargets");
+    const candidates = targetInfos.filter((info) => records.has(info.targetId) || info.type === "iframe");
+    for (const info of candidates) {
+      const ids = await frameIdsOf(cdp, info.targetId).catch(() => /* @__PURE__ */ new Set());
+      if (!ids.has(frameId)) continue;
+      if (records.has(info.targetId)) return info.targetId;
+      if (info.targetId !== frameId) return tabOfFrame(cdp, info.targetId, depth + 1);
+    }
+    for (const info of targetInfos) {
+      if (info.type === "iframe" && info.targetId === frameId && typeof info.parentFrameId === "string") {
+        return tabOfFrame(cdp, info.parentFrameId, depth + 1);
+      }
+    }
+    return null;
+  };
+  let downloadQueue = Promise.resolve();
+  const forwardDownload = (event) => {
+    const cdp = browser?.cdp;
+    downloadQueue = downloadQueue.catch(() => {
+    }).then(async () => {
+      let owner = null;
+      if (event.method === "Browser.downloadWillBegin" && cdp?.isOpen) {
+        const targetId = await tabOfFrame(cdp, event.params?.frameId).catch(() => null);
+        owner = targetId ? records.get(targetId)?.owner ?? null : null;
+      }
+      emit({ type: "download", method: event.method, params: event.params ?? {}, owner });
+    });
+  };
+  const enableDownloads = async (cdp) => {
+    if (!downloadPath) return;
+    await fs5.promises.mkdir(downloadPath, { recursive: true });
+    await cdp.send("Browser.setDownloadBehavior", { behavior: "allowAndName", downloadPath, eventsEnabled: true });
+  };
   const handleEvent = (event) => {
     if (event.sessionId) return;
+    if (event.method === "Browser.downloadWillBegin" || event.method === "Browser.downloadProgress") {
+      forwardDownload(event);
+      return;
+    }
     if (holds > 0) held.push(event);
     else apply(event);
   };
@@ -8760,6 +8857,7 @@ var createSharedBrowser = ({
   };
   const start = async () => {
     await acquireLock();
+    await onLocked?.();
     if (closed2) throw new Error("The browser is shutting down");
     const proxyServer = `http://${proxy.address}`;
     const adopted = await adoptChrome({ profileDir, proxyServer });
@@ -8779,6 +8877,7 @@ var createSharedBrowser = ({
         stopping = false;
         cdp.onEvent(handleEvent);
         await cdp.send("Target.setDiscoverTargets", { discover: true });
+        await enableDownloads(cdp);
         await reconcile(cdp, defaultBrowserContextId, { sameBrowser: saved.browser === wsPath, launched: !adopted });
       } finally {
         release();
@@ -8920,6 +9019,10 @@ var createSharedBrowser = ({
       saved.handbacks = { ...saved.handbacks, [key]: (saved.handbacks[key] ?? 0) + 1 };
       await flush();
     },
+    async cancelDownload(guid) {
+      if (!browser?.cdp.isOpen) throw new Error("Chrome is not connected, so the download cannot be canceled now");
+      await browser.cdp.send("Browser.cancelDownload", { guid });
+    },
     subscribe(listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);
@@ -8972,6 +9075,8 @@ var createSharedBrowser = ({
       finished = true;
       browser?.cdp.close();
       browser = null;
+      if (locked()) await beforeUnlock?.().catch(() => {
+      });
       await proxy.close();
       if (failure) throw failure;
     }
@@ -9207,13 +9312,13 @@ var createSurface = (runtime) => {
     return startPromise;
   };
   return {
-    async frame({ after, wait: wait4, signal }) {
+    async frame({ after, wait: wait5, signal }) {
       if (closed2) return null;
       signal?.throwIfAborted();
       await start();
       signal?.throwIfAborted();
       if (latest && latest.sequence > after) return latest;
-      if (wait4 === 0) return null;
+      if (wait5 === 0) return null;
       return new Promise((resolve, reject2) => {
         const waiter = { after, signal, resolve, reject: reject2, timer: null, onAbort: null };
         waiter.onAbort = () => {
@@ -9221,7 +9326,7 @@ var createSurface = (runtime) => {
           clearTimeout(waiter.timer);
           reject2(signal.reason ?? new DOMException("Frame request cancelled", "AbortError"));
         };
-        waiter.timer = setTimeout(() => finishWaiter(waiter, null), wait4);
+        waiter.timer = setTimeout(() => finishWaiter(waiter, null), wait5);
         waiter.timer.unref?.();
         signal?.addEventListener("abort", waiter.onAbort, { once: true });
         waiters.add(waiter);
@@ -9287,7 +9392,441 @@ var createSurface = (runtime) => {
   };
 };
 
+// src/downloads.js
+import crypto6 from "node:crypto";
+import fsSync from "node:fs";
+import fs6 from "node:fs/promises";
+import os3 from "node:os";
+import path6 from "node:path";
+import { pipeline } from "node:stream/promises";
+var INDEX_VERSION = 1;
+var SWEEP_INTERVAL_MS = 60 * 6e4;
+var LIST_MAX = 20;
+var DAY_MS = 24 * 60 * 6e4;
+var GUID = /^[A-Za-z0-9-]{1,128}$/;
+var STATES = /* @__PURE__ */ new Set(["in_progress", "done", "failed", "canceled"]);
+var SAVED_PATH = /^downloads\/[^/\\]+$/;
+var INTERRUPTED = "interrupted";
+var OVER_LIMIT = "over the downloads size limit";
+var downloadOwnerKey = (owner) => JSON.stringify([owner?.directory ?? "", owner?.sessionId ?? ""]);
+var validOwner2 = (owner) => Boolean(owner) && typeof owner.directory === "string" && owner.directory.length > 0 && owner.directory.length <= 4096 && typeof owner.sessionId === "string" && owner.sessionId.length > 0 && owner.sessionId.length <= 256;
+var ownerOf = (owner) => validOwner2(owner) ? { directory: owner.directory, sessionId: owner.sessionId } : null;
+var wait4 = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+var count = (value) => Number.isSafeInteger(value) && value >= 0;
+var time = (value) => Number.isFinite(value) && value >= 0;
+var parseRecord = (value) => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const { id, owner, name, url, state, receivedBytes, totalBytes, startedAt, finishedAt, error, savedPath } = value;
+  if (typeof id !== "string" || !GUID.test(id)) return null;
+  if (owner !== null && !validOwner2(owner)) return null;
+  if (typeof name !== "string" || name.length === 0 || safeFileName(name) !== name) return null;
+  if (typeof url !== "string" || url.length > 2048) return null;
+  if (!STATES.has(state) || !count(receivedBytes) || !(totalBytes === null || count(totalBytes))) return null;
+  if (!time(startedAt) || !(finishedAt === null || time(finishedAt))) return null;
+  if (!(error === null || typeof error === "string" && error.length <= 500)) return null;
+  if (!(savedPath === null || typeof savedPath === "string" && SAVED_PATH.test(savedPath))) return null;
+  return { id, owner: ownerOf(owner), name, url, state, receivedBytes, totalBytes, startedAt, finishedAt, error, savedPath };
+};
+var readIndex = (indexPath) => {
+  try {
+    const value = JSON.parse(fsSync.readFileSync(indexPath, "utf8"));
+    if (value?.version !== INDEX_VERSION || !Array.isArray(value.items)) return [];
+    return value.items.map(parseRecord).filter(Boolean);
+  } catch {
+    return [];
+  }
+};
+var splitName = (name) => {
+  const extension = path6.extname(name);
+  return extension && extension !== name ? [name.slice(0, -extension.length), extension] : [name, ""];
+};
+var insideDirectory = (parent, child) => {
+  const relative = path6.relative(parent, child);
+  return relative === "" || !relative.startsWith("..") && !path6.isAbsolute(relative);
+};
+var urlName = (url) => {
+  try {
+    return path6.posix.basename(new URL(url).pathname);
+  } catch {
+    return "";
+  }
+};
+var createDownloads = ({
+  dataDir = null,
+  maxAgeDays = DEFAULT_DOWNLOADS_MAX_AGE_DAYS,
+  maxBytes = DEFAULT_DOWNLOADS_MAX_BYTES,
+  now = Date.now,
+  deferred = false
+} = {}) => {
+  const persistent = typeof dataDir === "string" && dataDir.length > 0;
+  const fixedRoot = persistent ? path6.join(dataDir, "downloads") : null;
+  const indexPath = fixedRoot ? path6.join(fixedRoot, "index.json") : null;
+  const items = /* @__PURE__ */ new Map();
+  const cancelers = /* @__PURE__ */ new Map();
+  const canceling = /* @__PURE__ */ new Set();
+  const listeners = /* @__PURE__ */ new Set();
+  let rootPromise = null;
+  let ownRoot = null;
+  let saving = Promise.resolve();
+  let sweepTimer = null;
+  let opened = false;
+  let closed2 = false;
+  const keyOf = (item) => downloadOwnerKey(item.owner);
+  const root = () => {
+    rootPromise ??= fixedRoot ? fs6.mkdir(fixedRoot, { recursive: true }).then(() => fixedRoot) : fs6.mkdtemp(path6.join(os3.tmpdir(), "openchamber-server-browser-downloads-")).then((directory) => {
+      ownRoot = directory;
+      return directory;
+    });
+    return rootPromise;
+  };
+  const filePath = async (id) => path6.join(await root(), id);
+  const save = () => {
+    if (!indexPath || closed2 || !opened) return saving;
+    const contents = JSON.stringify({ version: INDEX_VERSION, items: [...items.values()] });
+    saving = saving.catch(() => {
+    }).then(async () => {
+      await fs6.mkdir(fixedRoot, { recursive: true });
+      const temporary = `${indexPath}.${process.pid}-${crypto6.randomBytes(4).toString("hex")}.tmp`;
+      await fs6.writeFile(temporary, contents, { mode: 384 });
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          await fs6.rename(temporary, indexPath);
+          return;
+        } catch (error) {
+          if (attempt >= 20 || !["EPERM", "EACCES", "EBUSY"].includes(error?.code)) {
+            await fs6.rm(temporary, { force: true });
+            throw error;
+          }
+          await wait4(50);
+        }
+      }
+    });
+    return saving;
+  };
+  const changed = (item) => {
+    void save().catch(() => {
+    });
+    for (const listener of listeners) {
+      try {
+        listener(item);
+      } catch {
+      }
+    }
+  };
+  const view = (item) => ({
+    id: item.id,
+    name: item.name,
+    url: item.url,
+    state: item.state,
+    receivedBytes: item.receivedBytes,
+    totalBytes: item.totalBytes,
+    startedAt: item.startedAt,
+    finishedAt: item.finishedAt,
+    error: item.error,
+    ...item.savedPath ? { savedPath: item.savedPath } : {}
+  });
+  const ownedBy = (key, id) => {
+    const item = items.get(id);
+    if (!opened || !item || keyOf(item) !== key) throw new Error("That download no longer exists");
+    return item;
+  };
+  const removeFile = async (id) => {
+    await fs6.rm(await filePath(id), { force: true }).catch(() => {
+    });
+  };
+  const fail = (item, error) => {
+    cancelers.delete(item.id);
+    canceling.delete(item.id);
+    item.state = "failed";
+    item.error = error;
+    item.finishedAt = now();
+  };
+  const verifiedFile = async (item) => {
+    if (item.state !== "done" || !count(item.totalBytes)) return null;
+    const directory = await fs6.realpath(await root()).catch(() => null);
+    const candidate = path6.join(await root(), item.id);
+    const stat = await fs6.lstat(candidate).catch(() => null);
+    if (!directory || !stat?.isFile() || stat.isSymbolicLink() || stat.size !== item.totalBytes) return null;
+    const real = await fs6.realpath(candidate).catch(() => null);
+    return real && insideDirectory(directory, real) && path6.dirname(real) === directory ? candidate : null;
+  };
+  const complete = async (item) => {
+    try {
+      const stat = await fs6.lstat(await filePath(item.id));
+      if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("not a file");
+      item.state = "done";
+      item.receivedBytes = stat.size;
+      item.totalBytes = stat.size;
+    } catch {
+      item.state = "failed";
+      item.error = "Chrome reported the file finished, but it is not in the downloads folder";
+    }
+    item.finishedAt = now();
+    changed(item);
+  };
+  const usedBytes = () => [...items.values()].reduce((sum, item) => {
+    if (item.state === "done") return sum + (item.totalBytes ?? 0);
+    if (item.state === "in_progress") return sum + item.receivedBytes;
+    return sum;
+  }, 0);
+  const enforceLimit = (item) => {
+    if (usedBytes() <= maxBytes) return;
+    const finished = [...items.values()].filter((candidate) => candidate.state === "done" && candidate !== item).sort((a, b) => (a.finishedAt ?? a.startedAt) - (b.finishedAt ?? b.startedAt));
+    for (const candidate of finished) {
+      if (usedBytes() <= maxBytes) break;
+      items.delete(candidate.id);
+      void removeFile(candidate.id);
+    }
+    if (usedBytes() <= maxBytes || item.state !== "in_progress") return;
+    const cancel = cancelers.get(item.id);
+    fail(item, OVER_LIMIT);
+    void Promise.resolve(cancel?.(item.id)).catch(() => {
+    }).then(() => removeFile(item.id));
+  };
+  const interruptRunning = () => {
+    let any = false;
+    for (const item of items.values()) {
+      if (item.state !== "in_progress") continue;
+      fail(item, INTERRUPTED);
+      any = true;
+    }
+    return any;
+  };
+  const sweep = async () => {
+    if (closed2 || !opened) return;
+    const directory = await root();
+    const cutoff = now() - maxAgeDays * DAY_MS;
+    const removed = [];
+    for (const item of [...items.values()]) {
+      if (item.state === "in_progress") continue;
+      if ((item.finishedAt ?? item.startedAt) < cutoff) removed.push(item);
+    }
+    const kept = [...items.values()].filter((item) => item.state === "done" && !removed.includes(item)).sort((a, b) => b.finishedAt - a.finishedAt);
+    let total = 0;
+    for (const item of kept) {
+      total += item.totalBytes ?? 0;
+      if (total > maxBytes) removed.push(item);
+    }
+    for (const item of removed) {
+      items.delete(item.id);
+      await removeFile(item.id);
+    }
+    const entries = await fs6.readdir(directory, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (!entry.isFile() || entry.name === "index.json" || items.has(entry.name)) continue;
+      const full = path6.join(directory, entry.name);
+      const stat = await fs6.stat(full).catch(() => null);
+      if (stat && stat.mtimeMs < cutoff) await fs6.rm(full, { force: true }).catch(() => {
+      });
+    }
+    if (removed.length > 0) await save();
+  };
+  const open = () => {
+    if (opened || closed2) return;
+    opened = true;
+    for (const item of indexPath ? readIndex(indexPath) : []) items.set(item.id, item);
+    if (interruptRunning()) void save().catch(() => {
+    });
+  };
+  if (!deferred) open();
+  return {
+    get root() {
+      return root();
+    },
+    get keptForDays() {
+      return maxAgeDays;
+    },
+    get opened() {
+      return opened;
+    },
+    open,
+    begin({ guid, url, suggestedFilename }, owner, cancel = null) {
+      if (closed2 || !opened || typeof guid !== "string" || !GUID.test(guid) || items.has(guid)) return;
+      const item = {
+        id: guid,
+        owner: ownerOf(owner),
+        name: safeFileName(suggestedFilename || urlName(url) || "download"),
+        url: typeof url === "string" ? url.slice(0, 2048) : "",
+        state: "in_progress",
+        receivedBytes: 0,
+        totalBytes: null,
+        startedAt: now(),
+        finishedAt: null,
+        error: null,
+        savedPath: null
+      };
+      items.set(guid, item);
+      if (cancel) cancelers.set(guid, cancel);
+      changed(item);
+    },
+    progress({ guid, totalBytes, receivedBytes, state }) {
+      const item = items.get(guid);
+      if (!item || item.state !== "in_progress") return;
+      if (count(receivedBytes)) item.receivedBytes = receivedBytes;
+      if (count(totalBytes) && totalBytes > 0) item.totalBytes = totalBytes;
+      if (state === "completed") {
+        cancelers.delete(guid);
+        void complete(item).then(() => {
+          enforceLimit(item);
+          changed(item);
+        });
+        return;
+      }
+      if (state === "canceled") {
+        cancelers.delete(guid);
+        if (canceling.delete(guid)) item.state = "canceled";
+        else {
+          item.state = "failed";
+          item.error = INTERRUPTED;
+        }
+        item.finishedAt = now();
+        void removeFile(guid);
+      } else {
+        enforceLimit(item);
+      }
+      changed(item);
+    },
+    handle(method, params, owner, cancel) {
+      if (method === "Browser.downloadWillBegin") this.begin(params, owner, cancel);
+      else if (method === "Browser.downloadProgress") this.progress(params);
+    },
+    interrupt() {
+      if (!opened || !interruptRunning()) return;
+      changed(null);
+    },
+    list(key) {
+      return [...items.values()].filter((item) => keyOf(item) === key).sort((a, b) => b.startedAt - a.startedAt).slice(0, LIST_MAX).map(view);
+    },
+    since(key, startedAt) {
+      return [...items.values()].filter((item) => keyOf(item) === key && item.startedAt >= startedAt).map(view);
+    },
+    async waitForBegin(key, startedAt, timeoutMs) {
+      if (this.since(key, startedAt).length > 0) return;
+      await new Promise((resolve) => {
+        let timer = null;
+        const onChange = (item) => {
+          if (item && keyOf(item) === key && item.startedAt >= startedAt) finish();
+        };
+        const finish = () => {
+          clearTimeout(timer);
+          listeners.delete(onChange);
+          resolve();
+        };
+        timer = setTimeout(finish, timeoutMs);
+        listeners.add(onChange);
+      });
+    },
+    async serverPath(key, id) {
+      return verifiedFile(ownedBy(key, id));
+    },
+    async cancel(key, id) {
+      const item = ownedBy(key, id);
+      if (item.state !== "in_progress") throw new Error("That download is not running");
+      const cancel = cancelers.get(id);
+      if (!cancel) throw new Error("That download can no longer be canceled");
+      canceling.add(id);
+      try {
+        await cancel(id);
+      } catch (error) {
+        canceling.delete(id);
+        throw error;
+      }
+    },
+    async remove(key, id) {
+      const item = ownedBy(key, id);
+      if (item.state === "in_progress") throw new Error("Cancel the download before removing it");
+      items.delete(id);
+      await removeFile(id);
+      await save();
+    },
+    async saveToProject(key, id) {
+      const item = ownedBy(key, id);
+      if (item.state !== "done") throw new Error("Only a finished download can be saved");
+      if (!item.owner) throw new Error("This download belongs to no chat, so it has no project folder");
+      const sourcePath = await verifiedFile(item);
+      if (!sourcePath) throw new Error("The downloaded file is no longer on the server");
+      const project = await fs6.realpath(item.owner.directory).catch(() => null);
+      if (!project) throw new Error("The chat's project folder does not exist");
+      const folder = path6.join(project, "downloads");
+      await fs6.mkdir(folder, { recursive: true });
+      const folderStat = await fs6.lstat(folder);
+      const realFolder = await fs6.realpath(folder);
+      if (!folderStat.isDirectory() || folderStat.isSymbolicLink() || !insideDirectory(project, realFolder)) {
+        throw new Error("The project's downloads folder points outside the project");
+      }
+      const source = await fs6.open(sourcePath, fs6.constants.O_RDONLY | (fs6.constants.O_NOFOLLOW ?? 0));
+      try {
+        const sourceStat = await source.stat();
+        if (!sourceStat.isFile() || sourceStat.size !== item.totalBytes) throw new Error("The downloaded file changed on the server");
+        const [stem, extension] = splitName(item.name);
+        for (let attempt = 0; attempt < 1e3; attempt += 1) {
+          const name = attempt === 0 ? item.name : `${stem} (${attempt})${extension}`;
+          const target = path6.join(realFolder, name);
+          let destination;
+          try {
+            destination = await fs6.open(target, "wx");
+          } catch (error) {
+            if (error?.code === "EEXIST") continue;
+            throw new Error(`The file could not be copied (${error?.code ?? error?.message ?? error})`);
+          }
+          try {
+            await pipeline(source.createReadStream({ start: 0, autoClose: false }), destination.createWriteStream());
+          } catch (error) {
+            await destination.close().catch(() => {
+            });
+            await fs6.rm(target, { force: true }).catch(() => {
+            });
+            throw new Error(`The file could not be copied (${error?.code ?? error?.message ?? error})`);
+          }
+          item.savedPath = `downloads/${name}`;
+          changed(item);
+          return { path: item.savedPath };
+        }
+        throw new Error("The project's downloads folder has too many files with this name");
+      } finally {
+        await source.close().catch(() => {
+        });
+      }
+    },
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    sweep,
+    startSweeps() {
+      if (closed2 || sweepTimer || !opened) return;
+      void sweep().catch(() => {
+      });
+      sweepTimer = setInterval(() => {
+        void sweep().catch(() => {
+        });
+      }, SWEEP_INTERVAL_MS);
+      sweepTimer.unref?.();
+    },
+    async flush() {
+      await save().catch(() => {
+      });
+      await saving.catch(() => {
+      });
+    },
+    async close() {
+      if (closed2) return;
+      clearInterval(sweepTimer);
+      await this.flush();
+      closed2 = true;
+      if (ownRoot) await fs6.rm(ownRoot, { recursive: true, force: true }).catch(() => {
+      });
+    }
+  };
+};
+var connectSharedDownloads = (shared, downloads) => shared.subscribe((event) => {
+  if (event.type === "ready") downloads.startSweeps();
+  if (event.type === "lost") downloads.interrupt();
+  if (event.type === "download") downloads.handle(event.method, event.params, event.owner, (guid) => shared.cancelDownload(guid));
+});
+
 // src/browser-runtime.js
+var DOWNLOAD_BEGIN_GRACE_MS = 400;
 var boundedText = (value, maximum = 1e3) => String(value ?? "").replace(/\s+/g, " ").trim().slice(0, maximum);
 var createTab = (targetId, sessionId, openerId) => ({
   targetId,
@@ -9320,10 +9859,15 @@ var createBrowserRuntime = ({
   shared = null,
   owner = null,
   uploads: sharedUploads = null,
-  maxUploadBytes
+  maxUploadBytes,
+  downloads: sharedDownloads = null,
+  downloadsMaxAgeDays,
+  downloadsMaxBytes
 } = {}) => {
   const uploads = sharedUploads ?? createUploads({ maxBytes: maxUploadBytes });
-  const uploadOwner = crypto6.randomUUID();
+  const downloads = sharedDownloads ?? createDownloads({ maxAgeDays: downloadsMaxAgeDays, maxBytes: downloadsMaxBytes });
+  const downloadKey = downloadOwnerKey(owner);
+  const uploadOwner = crypto7.randomUUID();
   const chrome = shared ? null : createChromeProcess({ chromePath });
   const proxy = shared ? null : createPolicyProxy({
     grants: [...originGrants(allowedOrigins), ...networkGrants(allowedNetworks)],
@@ -9368,6 +9912,7 @@ var createBrowserRuntime = ({
     if (closed2 || dead) return;
     dead = new Error(shared ? "The connection to Chrome closed; retry the action" : "Chrome for this chat stopped unexpectedly; retry the action to start a new browser");
     shutdownController.abort(dead);
+    if (!sharedDownloads) downloads.interrupt();
     for (const listener of deathListeners) listener(dead);
   };
   chrome?.onExit(markDead);
@@ -9612,10 +10157,14 @@ var createBrowserRuntime = ({
   const AGENT_FILE_CHOOSER_NOTE = "A file chooser is open on this page; agents cannot upload files; ask the person to take over and choose one.";
   const openFileChooser = (current, { backendNodeId, mode }) => {
     void uploads.discardUnfinished({ owner: uploadOwner, tabId: current.targetId });
-    current.fileChooser = Number.isInteger(backendNodeId) ? { id: crypto6.randomUUID(), multiple: mode === "selectMultiple", backendNodeId } : null;
+    current.fileChooser = Number.isInteger(backendNodeId) ? { id: crypto7.randomUUID(), multiple: mode === "selectMultiple", backendNodeId } : null;
   };
   const handleEvent = (event) => {
     if (!event.sessionId) {
+      if (!shared && event.method?.startsWith("Browser.download")) {
+        downloads.handle(event.method, event.params ?? {}, owner, cancelOwnDownload);
+        return;
+      }
       handleTargetEvent(event);
       return;
     }
@@ -9730,6 +10279,14 @@ var createBrowserRuntime = ({
       throw error;
     }
   };
+  const enableOwnDownloads = async (connection, browserContextId) => {
+    const downloadPath = await downloads.root;
+    await connection.send("Browser.setDownloadBehavior", { behavior: "allowAndName", downloadPath, eventsEnabled: true, browserContextId });
+  };
+  const cancelOwnDownload = async (guid) => {
+    if (!cdp?.isOpen || !contextId) throw new Error("Chrome is not connected, so the download cannot be canceled now");
+    await cdp.send("Browser.cancelDownload", { guid, browserContextId: contextId });
+  };
   const start = async () => {
     if (shared) return startShared();
     let nextCdp = null;
@@ -9757,6 +10314,7 @@ var createBrowserRuntime = ({
       cdp.onClose(markDead);
       eventCleanup = cdp.onEvent(handleEvent);
       await cdp.send("Target.setDiscoverTargets", { discover: true });
+      await enableOwnDownloads(nextCdp, nextContextId);
       await applyScale();
     } catch (error) {
       if (nextContextId && nextCdp?.isOpen) {
@@ -9981,7 +10539,7 @@ var createBrowserRuntime = ({
   const surface = createSurface(runtime);
   let copyRequest = null;
   const offerCopy = (text2, { devtools: devtools2 = false } = {}) => {
-    copyRequest = { id: crypto6.randomUUID(), text: text2.length > GUEST_CLIPBOARD_TEXT_MAX ? null : text2, at: Date.now(), devtools: devtools2 };
+    copyRequest = { id: crypto7.randomUUID(), text: text2.length > GUEST_CLIPBOARD_TEXT_MAX ? null : text2, at: Date.now(), devtools: devtools2 };
   };
   const contextMenu = createContextMenu({
     navigationState: () => ({ canGoBack: runtime.canGoBack, canGoForward: runtime.canGoForward }),
@@ -10002,6 +10560,26 @@ var createBrowserRuntime = ({
     await runtime.ensurePage();
     return inspector.start(activeTab());
   };
+  const agentDownloadNote = async (item) => {
+    const serverPath = item.state === "done" ? await downloads.serverPath(downloadKey, item.id).catch(() => null) : null;
+    return {
+      name: item.name,
+      state: item.state,
+      receivedBytes: item.receivedBytes,
+      ...item.totalBytes ? { totalBytes: item.totalBytes } : {},
+      ...serverPath ? { path: serverPath } : {},
+      ...item.savedPath ? { savedPath: item.savedPath } : {}
+    };
+  };
+  const agentDownloadNotes = async (action, startedAt) => {
+    if (action === "browser.click" || action === "browser.open") await downloads.waitForBegin(downloadKey, startedAt, DOWNLOAD_BEGIN_GRACE_MS);
+    const started = downloads.since(downloadKey, startedAt);
+    const recent = action === "browser.snapshot" ? downloads.list(downloadKey).slice(0, 10) : [];
+    return {
+      ...started.length > 0 ? { downloadsStarted: await Promise.all(started.map(agentDownloadNote)) } : {},
+      ...recent.length > 0 ? { downloads: await Promise.all(recent.map(agentDownloadNote)) } : {}
+    };
+  };
   runtime.perform = (action, parameters, callerSignal) => {
     if (closed2) return Promise.reject(new Error("Browser runtime is closed"));
     if (runtime.controller === "user") {
@@ -10019,12 +10597,23 @@ var createBrowserRuntime = ({
       const dialogs = [];
       actionDialogs = dialogs;
       for (const current of tabs.values()) if (current.dialog) answerForAgent(current);
+      const actionStartedAt = Date.now();
       try {
-        const data = await execute(action, parameters, signal);
+        let data;
+        try {
+          data = await execute(action, parameters, signal);
+        } catch (error) {
+          if (action !== "browser.open") throw error;
+          const notes = await agentDownloadNotes(action, actionStartedAt);
+          if (!notes.downloadsStarted) throw error;
+          return { opened: false, ...notes };
+        }
         const acted = tabs.get(data?.tabId ?? parameters?.tabId ?? lastUsedTargetId) ?? activeTab();
         await acted?.compatibility.whenIdle();
+        const downloadNotes = await agentDownloadNotes(action, actionStartedAt);
         return {
           ...data,
+          ...downloadNotes,
           ...dialogs.length > 0 ? { dialogs } : {},
           ...acted?.fileChooser ? { fileChooser: AGENT_FILE_CHOOSER_NOTE } : {}
         };
@@ -10113,6 +10702,13 @@ var createBrowserRuntime = ({
     tabListeners.add(listener);
     return () => tabListeners.delete(listener);
   };
+  runtime.downloads = {
+    list: () => downloads.list(downloadKey),
+    keptForDays: downloads.keptForDays,
+    save: (id) => downloads.saveToProject(downloadKey, id),
+    remove: (id) => downloads.remove(downloadKey, id),
+    cancel: (id) => downloads.cancel(downloadKey, id)
+  };
   runtime.connect = ensureStarted;
   runtime.close = async ({ closeTabs = false } = {}) => {
     if (closed2) return;
@@ -10140,6 +10736,7 @@ var createBrowserRuntime = ({
     await proxy?.close();
     if (sharedUploads) await uploads.release(uploadOwner);
     else await uploads.close();
+    if (!sharedDownloads) await downloads.close();
     contextId = null;
     tabs.clear();
     sessions.clear();
@@ -10151,7 +10748,7 @@ var createBrowserRuntime = ({
 
 // src/dev-servers.js
 import { spawn as spawnProcess } from "node:child_process";
-import fs6 from "node:fs/promises";
+import fs7 from "node:fs/promises";
 var SCAN_TIMEOUT_MS = 2500;
 var CACHE_TTL_MS = 3e3;
 var IGNORED_PORTS = /* @__PURE__ */ new Set([22, 53, 445, 631, 3306, 5432, 6379, 9229, 27017]);
@@ -10263,7 +10860,7 @@ var runCommand = (spawn3, command, args) => new Promise((resolve) => {
 var createDevServerScanner = ({
   platform = process.platform,
   spawn: spawn3 = spawnProcess,
-  files = fs6,
+  files = fs7,
   selfPid = process.pid,
   hostPid = process.ppid,
   now = Date.now
@@ -10311,8 +10908,8 @@ var createDevServerScanner = ({
       return devServerGrants(listeners, (listener) => listener.pid === null || excluded.has(listener.pid));
     }
     if (platform !== "linux") return [];
-    const tables = await Promise.all([["/proc/net/tcp", 4], ["/proc/net/tcp6", 6]].map(async ([path7, family]) => {
-      const table = await files.readFile(path7, "utf8").catch(() => null);
+    const tables = await Promise.all([["/proc/net/tcp", 4], ["/proc/net/tcp6", 6]].map(async ([path8, family]) => {
+      const table = await files.readFile(path8, "utf8").catch(() => null);
       return table === null ? null : parseProcListeners(table, family);
     }));
     if (tables.every((table) => table === null)) return [];
@@ -10333,13 +10930,13 @@ var createDevServerScanner = ({
 };
 
 // src/service.js
-import crypto9 from "node:crypto";
+import crypto10 from "node:crypto";
 import http2 from "node:http";
 import net4 from "node:net";
 
 // src/handback-wait.js
-import crypto7 from "node:crypto";
-var PROCESS_ID = crypto7.randomUUID();
+import crypto8 from "node:crypto";
+var PROCESS_ID = crypto8.randomUUID();
 var closed = (id) => ({ id, fired: true, summary: "The server browser of this chat closed before the user handed it back." });
 var startHandbackWait = (runtime, { type, session }) => {
   if (type !== "handback") return { ok: false, error: `This service has no wait "${type}".` };
@@ -10357,8 +10954,8 @@ var checkHandbackWait = (runtime, { id, state }) => {
 
 // src/status-section.js
 import { spawn as spawnProcess2 } from "node:child_process";
-import crypto8 from "node:crypto";
-import fs7 from "node:fs/promises";
+import crypto9 from "node:crypto";
+import fs8 from "node:fs/promises";
 
 // src/scope-label.js
 var scopeLabel = (scope) => {
@@ -10376,7 +10973,7 @@ var CHART_GAP_MS = 3 * STEP_SECONDS * 1e3;
 var LABEL_MAX = 60;
 var TEXT_MAX = 200;
 var clip = (text2, max) => text2.length > max ? `${text2.slice(0, max - 1)}\u2026` : text2;
-var scopeKey = (id) => crypto8.createHash("sha256").update(id).digest("hex").slice(0, 16);
+var scopeKey = (id) => crypto9.createHash("sha256").update(id).digest("hex").slice(0, 16);
 var formatBytes = (bytes) => bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1024 ** 2))} MB`;
 var pageHost = (url) => {
   try {
@@ -10420,7 +11017,7 @@ var parsePs = (output) => {
   }
   return processes;
 };
-var createMemoryReader = ({ platform = process.platform, spawn: spawn3 = spawnProcess2, files = fs7 } = {}) => async (roots) => {
+var createMemoryReader = ({ platform = process.platform, spawn: spawn3 = spawnProcess2, files = fs8 } = {}) => async (roots) => {
   if (platform === "darwin") {
     const output2 = await runCommand(spawn3, "top", ["-l", "1", "-stats", "pid,ppid,mem"]);
     return output2 === null ? null : treeBytes(parseTop(output2), roots);
@@ -10571,7 +11168,7 @@ var authorized = (request, token) => {
   if (typeof header !== "string" || !header.startsWith("Bearer ")) return false;
   const provided = Buffer.from(header.slice(7));
   const expected = Buffer.from(token);
-  return provided.length === expected.length && crypto9.timingSafeEqual(provided, expected);
+  return provided.length === expected.length && crypto10.timingSafeEqual(provided, expected);
 };
 var withScheme = (address) => {
   if (/^[a-z][a-z\d+.-]*:\/\//i.test(address)) return address;
@@ -10707,6 +11304,27 @@ var handleInspector = async (runtime, operation, request, url) => {
   if (!entryId || typeof body.includeBody !== "boolean") return null;
   return runtime.inspectorRequest(captureId, entryId, body.includeBody);
 };
+var handleDownloads = async (runtime, request, response, url, access) => {
+  try {
+    if (request.method === "GET" && url.pathname === "/browser/downloads") {
+      const scopeId3 = url.searchParams.get("scopeId");
+      if (!scopeId3 || scopeId3.length > 8192) return text(response, 400, "scopeId is required\n");
+      return json(response, 200, runtime.downloads(scopeId3, access));
+    }
+    const operation = request.method === "POST" ? /^\/browser\/downloads\/(save|remove|cancel)$/.exec(url.pathname)?.[1] : null;
+    if (!operation) return text(response, 404, "Not found\n");
+    if (!viewerOf(request)) return text(response, 403, "Download commands come only from a viewer of the panel\n");
+    const body = await readObjectBody(request);
+    const scopeId2 = stringProperty(body, "scopeId");
+    const id = identityProperty(body, "id");
+    const generation = generationProperty(body);
+    if (!scopeId2 || scopeId2.length > 8192 || !id || generation === null) return text(response, 400, "scopeId, id, and generation are required\n");
+    const result = await runtime.downloadOperation(operation, scopeId2, id, generation, access);
+    return json(response, 200, { ok: true, ...result });
+  } catch (error) {
+    return json(response, dockErrorStatus(error), { ok: false, error: errorMessage(error) });
+  }
+};
 var createService = ({ runtime, token, port = 0 }) => {
   if (!runtime?.perform || !runtime?.close) throw new Error("createService requires a browser runtime");
   if (typeof token !== "string" || token.length === 0) throw new Error("createService requires a bearer token");
@@ -10753,7 +11371,7 @@ var createService = ({ runtime, token, port = 0 }) => {
     if (request.method === "POST" && url.pathname === WAITS_CHECK_PATH) {
       const parsed = readWaitCheckRequest(await readBody(request));
       if (!parsed) return text(response, 400, "Invalid wait check request\n");
-      return json(response, 200, { results: parsed.waits.map((wait4) => checkHandbackWait(runtime, wait4)) });
+      return json(response, 200, { results: parsed.waits.map((wait5) => checkHandbackWait(runtime, wait5)) });
     }
     if (url.pathname === "/status" && request.method === "GET") {
       return json(response, 200, await status.view(url.searchParams.get("directory") || null));
@@ -10924,6 +11542,9 @@ var createService = ({ runtime, token, port = 0 }) => {
         return json(response, dockErrorStatus(error), { ok: false, error: errorMessage(error) });
       }
     }
+    if (url.pathname === "/browser/downloads" || url.pathname.startsWith("/browser/downloads/")) {
+      return handleDownloads(runtime, request, response, url, access);
+    }
     const uploadOperation = request.method === "POST" ? /^\/browser\/upload\/(start|chunk|finish|cancel)$/.exec(url.pathname)?.[1] : null;
     if (uploadOperation) {
       const parsed = readUploadRequest(uploadOperation, await readObjectBody(request));
@@ -10953,9 +11574,9 @@ var createService = ({ runtime, token, port = 0 }) => {
     }
     if (request.method === "GET" && url.pathname === SURFACE_FRAME_PATH) {
       const after = queryInteger(url, "after", 0, Number.MAX_SAFE_INTEGER);
-      const wait4 = queryInteger(url, "wait", 0, SURFACE_FRAME_WAIT_MS);
-      if (after === null || wait4 === null) return text(response, 400, "Invalid frame query\n");
-      const frame = await runtime.surfaceFrame({ after, wait: wait4, signal });
+      const wait5 = queryInteger(url, "wait", 0, SURFACE_FRAME_WAIT_MS);
+      if (after === null || wait5 === null) return text(response, 400, "Invalid frame query\n");
+      const frame = await runtime.surfaceFrame({ after, wait: wait5, signal });
       if (!frame) {
         response.writeHead(204);
         return response.end();
@@ -11096,6 +11717,22 @@ var readPort = (value) => {
   }
   return port;
 };
+var createSharedWithDownloads = (options) => {
+  const downloads = createDownloads({
+    dataDir: options.dataDir,
+    maxAgeDays: options.downloadsMaxAgeDays,
+    maxBytes: options.downloadsMaxBytes,
+    deferred: true
+  });
+  const shared = createSharedBrowser({
+    ...options,
+    downloadPath: options.dataDir ? path7.join(options.dataDir, "downloads") : null,
+    onLocked: () => downloads.open(),
+    beforeUnlock: () => downloads.flush()
+  });
+  connectSharedDownloads(shared, downloads);
+  return { shared, downloads };
+};
 var startService = async ({
   env = process.env,
   configPath,
@@ -11109,11 +11746,11 @@ var startService = async ({
   const devServers = config.discoverDevServers ? createDevServerScanner() : null;
   const marks = env[OPENCHAMBER_HOST_CALLBACK_URL_ENV] ? createSessionMarks({ host: createServiceHost({ env }) }) : null;
   const dataDir = env.OPENCHAMBER_SERVICE_DATA_DIR || null;
-  const shared = !runtime && config.profile === "persistent" ? createSharedBrowser({ ...config, devServers, dataDir: env.OPENCHAMBER_SERVICE_DATA_DIR }) : null;
+  const { shared, downloads } = !runtime && config.profile === "persistent" ? createSharedWithDownloads({ ...config, devServers, dataDir: env.OPENCHAMBER_SERVICE_DATA_DIR }) : { shared: null, downloads: null };
   if (dataDir && !runtime && !shared) await sweepUploads(dataDir);
   const uploads = runtime ? null : createUploads({ dataDir, maxBytes: config.maxUploadBytes });
   const browserRuntime = runtime ?? createBrowserManager({
-    createRuntime: shared ? (owner) => createBrowserRuntime({ ...config, devServers, uploads, shared, owner }) : () => createBrowserRuntime({ ...config, devServers, uploads }),
+    createRuntime: shared ? (owner) => createBrowserRuntime({ ...config, devServers, uploads, shared, owner, downloads }) : (owner) => createBrowserRuntime({ ...config, devServers, uploads, owner }),
     ...marks ? { onSessionsChanged: marks.sync } : {},
     shared
   });
@@ -11125,18 +11762,19 @@ var startService = async ({
   await service.listen();
   void browserRuntime.start?.().catch(() => {
   });
-  if (!uploads) return service;
+  if (!uploads && !downloads) return service;
   const closeService = service.close.bind(service);
   service.close = async () => {
     const deadline = Date.now() + SHUTDOWN_DEADLINE_MS;
-    uploads.stop();
-    await closeService();
-    await uploads.close({ timeoutMs: deadline - Date.now() }).catch(() => {
+    uploads?.stop();
+    await Promise.all([closeService(), downloads?.close().catch(() => {
+    })]);
+    await uploads?.close({ timeoutMs: deadline - Date.now() }).catch(() => {
     });
   };
   return service;
 };
-var isMain = process.argv[1] && path6.resolve(process.argv[1]) === fileURLToPath2(import.meta.url);
+var isMain = process.argv[1] && path7.resolve(process.argv[1]) === fileURLToPath2(import.meta.url);
 if (isMain) {
   startService().then((service) => {
     let stopping = false;

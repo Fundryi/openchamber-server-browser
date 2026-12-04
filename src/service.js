@@ -230,6 +230,28 @@ const handleInspector = async (runtime, operation, request, url) => {
   return runtime.inspectorRequest(captureId, entryId, body.includeBody);
 };
 
+const handleDownloads = async (runtime, request, response, url, access) => {
+  try {
+    if (request.method === 'GET' && url.pathname === '/browser/downloads') {
+      const scopeId = url.searchParams.get('scopeId');
+      if (!scopeId || scopeId.length > 8192) return text(response, 400, 'scopeId is required\n');
+      return json(response, 200, runtime.downloads(scopeId, access));
+    }
+    const operation = request.method === 'POST' ? /^\/browser\/downloads\/(save|remove|cancel)$/.exec(url.pathname)?.[1] : null;
+    if (!operation) return text(response, 404, 'Not found\n');
+    if (!viewerOf(request)) return text(response, 403, 'Download commands come only from a viewer of the panel\n');
+    const body = await readObjectBody(request);
+    const scopeId = stringProperty(body, 'scopeId');
+    const id = identityProperty(body, 'id');
+    const generation = generationProperty(body);
+    if (!scopeId || scopeId.length > 8192 || !id || generation === null) return text(response, 400, 'scopeId, id, and generation are required\n');
+    const result = await runtime.downloadOperation(operation, scopeId, id, generation, access);
+    return json(response, 200, { ok: true, ...result });
+  } catch (error) {
+    return json(response, dockErrorStatus(error), { ok: false, error: errorMessage(error) });
+  }
+};
+
 export const createService = ({ runtime, token, port = 0 }) => {
   if (!runtime?.perform || !runtime?.close) throw new Error('createService requires a browser runtime');
   if (typeof token !== 'string' || token.length === 0) throw new Error('createService requires a bearer token');
@@ -465,6 +487,10 @@ export const createService = ({ runtime, token, port = 0 }) => {
       } catch (error) {
         return json(response, dockErrorStatus(error), { ok: false, error: errorMessage(error) });
       }
+    }
+
+    if (url.pathname === '/browser/downloads' || url.pathname.startsWith('/browser/downloads/')) {
+      return handleDownloads(runtime, request, response, url, access);
     }
 
     const uploadOperation = request.method === 'POST' ? /^\/browser\/upload\/(start|chunk|finish|cancel)$/.exec(url.pathname)?.[1] : null;

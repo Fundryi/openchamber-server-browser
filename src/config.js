@@ -52,6 +52,22 @@ const parseAllowedNetwork = (value, index) => {
 
 export const extensionRootFrom = (entryUrl) => path.resolve(path.dirname(fileURLToPath(entryUrl)), '..');
 
+export const DEFAULT_DOWNLOADS_MAX_AGE_DAYS = 7;
+export const DEFAULT_DOWNLOADS_MAX_BYTES = 2 * 1024 ** 3;
+
+const parseDownloadLimits = (value) => {
+  if (value.downloadsMaxAgeDays !== undefined && (typeof value.downloadsMaxAgeDays !== 'number' || !(value.downloadsMaxAgeDays > 0) || !Number.isFinite(value.downloadsMaxAgeDays))) {
+    throw new Error('config.downloadsMaxAgeDays must be a positive number of days');
+  }
+  if (value.downloadsMaxBytes !== undefined && (!Number.isSafeInteger(value.downloadsMaxBytes) || value.downloadsMaxBytes < 1)) {
+    throw new Error('config.downloadsMaxBytes must be a positive whole number of bytes');
+  }
+  return {
+    downloadsMaxAgeDays: value.downloadsMaxAgeDays ?? DEFAULT_DOWNLOADS_MAX_AGE_DAYS,
+    downloadsMaxBytes: value.downloadsMaxBytes ?? DEFAULT_DOWNLOADS_MAX_BYTES,
+  };
+};
+
 export const parseConfig = (value) => {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
     throw new Error('config.json must contain an object');
@@ -79,7 +95,9 @@ export const parseConfig = (value) => {
     throw new Error('config.maxUploadBytes must be a positive whole number of bytes');
   }
   const allowedOrigins = (value.allowedOrigins ?? []).map(parseAllowedOrigin);
+  const downloads = parseDownloadLimits(value);
   return Object.freeze({
+    ...downloads,
     chromePath: chromePath?.trim() ?? null,
     allowedOrigins: Object.freeze([...new Set(allowedOrigins)]),
     allowedNetworks: Object.freeze((value.allowedNetworks ?? []).map(parseAllowedNetwork)),

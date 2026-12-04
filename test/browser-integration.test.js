@@ -11,8 +11,10 @@ import { SURFACE_VIEWER_CONTROLS_HEADER, SURFACE_VIEWER_HEADER } from '@opencham
 import { WebSocket } from 'ws';
 import { createBrowserManager } from '../src/browser-manager.js';
 import { createBrowserRuntime } from '../src/browser-runtime.js';
+import { connectCdp } from '../src/cdp-client.js';
 import { createChromeProcess, resolveChromePath } from '../src/chrome-process.js';
 import { adoptChrome, isProcessAlive } from '../src/persistent-chrome.js';
+import { connectSharedDownloads, createDownloads, downloadOwnerKey } from '../src/downloads.js';
 import { createService } from '../src/service.js';
 import { createSharedBrowser } from '../src/shared-browser.js';
 import { createStatusSection, treeBytes } from '../src/status-section.js';
@@ -44,6 +46,9 @@ body { margin: 0; font-family: sans-serif; min-height: 2400px; }
 #output { position: absolute; left: 10px; top: 180px; }
 #hash { position: absolute; left: 10px; top: 230px; }
 </style></head><body>${body}</body></html>`;
+
+const DOWNLOAD_BYTES = Buffer.from('%PDF fixture bytes for the download test\n');
+const slowResponses = new Set();
 
 const startWebFixture = async () => {
   const server = http.createServer((request, response) => {
@@ -214,6 +219,54 @@ const startWebFixture = async () => {
           for (const input of document.querySelectorAll('input')) input.addEventListener('change', show);
         </script>
       `, 'Upload'));
+      return;
+    }
+    if (request.url === '/downloads') {
+      response.end(html(`
+        <a id="surface" href="/report.pdf">Report</a>
+        <a id="mark" href="/slow.bin">Slow</a>
+      `, 'Downloads'));
+      return;
+    }
+    if (request.url === '/framed') {
+      response.end(html('<iframe id="frame" src="/downloads" width="400" height="200"></iframe>', 'Framed'));
+      return;
+    }
+    const stream = /^\/stream\/([a-z]+)\.bin\?size=(\d+)&known=([01])$/.exec(request.url);
+    if (stream) {
+      const total = Number(stream[2]);
+      response.writeHead(200, {
+        'content-type': 'application/octet-stream',
+        'content-disposition': `attachment; filename="${stream[1]}.bin"`,
+        ...(stream[3] === '1' ? { 'content-length': String(total) } : {}),
+      });
+      let sent = 0;
+      const timer = setInterval(() => {
+        const size = Math.min(32_768, total - sent);
+        sent += size;
+        response.write(Buffer.alloc(size, 3));
+        if (sent >= total) {
+          clearInterval(timer);
+          response.end();
+        }
+      }, 40);
+      slowResponses.add(response);
+      response.on('close', () => {
+        clearInterval(timer);
+        slowResponses.delete(response);
+      });
+      return;
+    }
+    if (request.url === '/report.pdf') {
+      response.writeHead(200, { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="report.pdf"' });
+      response.end(DOWNLOAD_BYTES);
+      return;
+    }
+    if (request.url === '/slow.bin') {
+      response.writeHead(200, { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="slow.bin"', 'content-length': '10000000' });
+      response.write(Buffer.alloc(4096, 1));
+      slowResponses.add(response);
+      response.on('close', () => slowResponses.delete(response));
       return;
     }
     if (request.url === '/trusted') {
@@ -496,6 +549,189 @@ test('uploads the viewer\'s files in chunks to the page\'s file chooser and tell
   await manager.perform('browser.open', { url: `${web.origin}/next`, tabId: runtime.tabs[0].id }, undefined, chat);
   await waitFor(() => !fs.existsSync(`${dataDir}/uploads/${uploadId}`) && uploads.stagedBytes === 0);
   assert.equal(uploads.stagedFiles, 0);
+});
+
+test('downloads a link into the runtime\'s own folder, notes it for the agent, and saves it into the chat\'s project', { skip: chromePath ? false : 'Chrome is unavailable', timeout: 60_000 }, async (context) => {
+  const web = await startWebFixture();
+  context.after(() => {
+    for (const response of slowResponses) response.destroy();
+    return close(web.server);
+  });
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'openchamber-server-browser-download-test-'));
+  context.after(() => fs.rmSync(work, { recursive: true, force: true }));
+  const project = path.join(work, 'project');
+  const outside = path.join(work, 'outside');
+  fs.mkdirSync(project);
+  fs.mkdirSync(outside);
+  const manager = createBrowserManager({
+    createRuntime: (owner) => createBrowserRuntime({ chromePath, allowedOrigins: [web.origin], owner }),
+  });
+  const service = createService({ runtime: manager, token: 'download-token', port: 0 });
+  const { port } = await service.listen();
+  let closed = false;
+  context.after(() => (closed ? null : service.close()));
+  const call = async (method, route, body, viewer = 'viewer-a') => {
+    const response = await fetch(`http://127.0.0.1:${port}${route}`, {
+      method,
+      headers: { authorization: 'Bearer download-token', ...(viewer ? { [SURFACE_VIEWER_HEADER]: viewer } : {}) },
+      ...(body ? { body: JSON.stringify({ generation: manager.state().generation, ...body }) } : {}),
+    });
+    const text = await response.text();
+    return { status: response.status, body: text.startsWith('{') ? JSON.parse(text) : text };
+  };
+  const chat = { directory: project, sessionId: 'ses_download' };
+  await manager.perform('browser.open', { url: `${web.origin}/downloads` }, undefined, chat);
+  const scopeId = manager.state().scopes[0].id;
+  const list = async () => (await call('GET', `/browser/downloads?scopeId=${encodeURIComponent(scopeId)}`)).body;
+
+  const clicked = await manager.perform('browser.click', { selector: '#surface' }, undefined, chat);
+  assert.equal(clicked.downloadsStarted[0].name, 'report.pdf');
+  await waitFor(async () => (await list()).items[0]?.state === 'done', 10_000);
+  const listed = await list();
+  assert.equal(listed.keptForDays, 7);
+  assert.equal(listed.canCancel, true);
+  assert.equal(listed.items[0].totalBytes, DOWNLOAD_BYTES.length);
+  assert.equal(manager.state().downloads.items[0].name, 'report.pdf');
+  const snapshot = await manager.perform('browser.snapshot', {}, undefined, chat);
+  const note = snapshot.downloads[0];
+  assert.equal(note.state, 'done');
+  assert.deepEqual(fs.readFileSync(note.path), DOWNLOAD_BYTES);
+  const id = listed.items[0].id;
+
+  assert.equal((await call('POST', '/browser/downloads/save', { scopeId, id }, null)).status, 403);
+  const stale = await call('POST', '/browser/downloads/save', { scopeId, id, generation: manager.state().generation + 1 });
+  assert.equal(stale.status, 409);
+  assert.equal((await call('POST', '/browser/downloads/remove', { scopeId: 'not-shown', id })).status, 409);
+  assert.equal(fs.existsSync(path.join(project, 'downloads')), false);
+  const first = await call('POST', '/browser/downloads/save', { scopeId, id });
+  const second = await call('POST', '/browser/downloads/save', { scopeId, id });
+  assert.deepEqual([first.body.path, second.body.path], ['downloads/report.pdf', 'downloads/report (1).pdf']);
+  assert.deepEqual(fs.readFileSync(path.join(project, 'downloads', 'report (1).pdf')), DOWNLOAD_BYTES);
+  assert.equal((await list()).items[0].savedPath, 'downloads/report (1).pdf');
+  fs.rmSync(path.join(project, 'downloads'), { recursive: true });
+  fs.symlinkSync(outside, path.join(project, 'downloads'), 'junction');
+  const escaped = await call('POST', '/browser/downloads/save', { scopeId, id });
+  assert.equal(escaped.status, 400);
+  assert.match(escaped.body.error, /outside the project/);
+  assert.deepEqual(fs.readdirSync(outside), []);
+
+  await manager.perform('browser.click', { selector: '#mark' }, undefined, chat);
+  const running = (await list()).items.find((item) => item.name === 'slow.bin');
+  assert.equal(running.state, 'in_progress');
+  assert.equal((await call('POST', '/browser/downloads/remove', { scopeId, id: running.id })).status, 400);
+  assert.equal((await call('POST', '/browser/downloads/cancel', { scopeId, id: running.id })).status, 200);
+  await waitFor(async () => (await list()).items.find((item) => item.id === running.id).state === 'canceled', 10_000);
+  assert.equal((await call('POST', '/browser/downloads/remove', { scopeId, id: running.id })).status, 200);
+  assert.equal((await call('POST', '/browser/downloads/remove', { scopeId, id })).status, 200);
+  assert.equal(fs.existsSync(note.path), false);
+  assert.deepEqual((await list()).items, []);
+  assert.equal((await call('POST', '/browser/downloads/save', { scopeId, id })).status, 404);
+
+  closed = true;
+  await service.close();
+  assert.equal(fs.existsSync(path.dirname(note.path)), false);
+});
+
+test('caps the downloads folder: drops the oldest finished files, then cancels the transfer that goes over', { skip: chromePath ? false : 'Chrome is unavailable', timeout: 60_000 }, async (context) => {
+  const web = await startWebFixture();
+  context.after(() => {
+    for (const response of slowResponses) response.destroy();
+    return close(web.server);
+  });
+  const runtime = createBrowserRuntime({ chromePath, allowedOrigins: [web.origin], owner: { directory: '/repo', sessionId: 'ses_cap' }, downloadsMaxBytes: 400_000 });
+  context.after(() => runtime.close());
+  const items = () => runtime.downloads.list();
+  const byName = (name) => items().find((item) => item.name === name);
+  await runtime.perform('browser.open', { url: `${web.origin}/downloads` });
+  await runtime.perform('browser.click', { selector: '#surface' });
+  await waitFor(() => byName('report.pdf')?.state === 'done', 10_000);
+  const page = await runtime.ensurePage();
+  const start = (name, size, known) => page.cdp.sendSession(page.sessionId, 'Runtime.evaluate', {
+    expression: `(() => { const a = document.createElement('a'); a.href = '/stream/${name}.bin?size=${size}&known=${known}'; a.download = ''; document.body.append(a); a.click(); })()`,
+  });
+  await start('first', 300_000, 1);
+  await start('second', 300_000, 1);
+  await waitFor(() => ['first.bin', 'second.bin'].every((name) => byName(name) && byName(name).state !== 'in_progress'), 20_000);
+  const pair = ['first.bin', 'second.bin'].map(byName);
+  assert.deepEqual(pair.map((item) => item.state).sort(), ['done', 'failed']);
+  assert.equal(pair.find((item) => item.state === 'failed').error, 'over the downloads size limit');
+  assert.equal(byName('report.pdf'), undefined);
+  const kept = pair.find((item) => item.state === 'done');
+
+  await start('open', 500_000, 0);
+  await waitFor(() => byName('open.bin') && byName('open.bin').state !== 'in_progress', 20_000);
+  assert.equal(byName('open.bin').state, 'failed');
+  assert.equal(byName('open.bin').error, 'over the downloads size limit');
+  assert.equal(items().some((item) => item.id === kept.id), false);
+});
+
+test('downloads in the saved browser belong to the chat whose tab or frame started them, and stop as interrupted when Chrome goes', { skip: chromePath ? false : 'Chrome is unavailable', timeout: 90_000 }, async (context) => {
+  const web = await startWebFixture();
+  context.after(() => {
+    for (const response of slowResponses) response.destroy();
+    return close(web.server);
+  });
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openchamber-server-browser-'));
+  const profileDir = path.join(dataDir, 'chrome-profile');
+  let manager = null;
+  let downloads = null;
+  let shared = null;
+  context.after(async () => {
+    await manager?.close();
+    await downloads?.close();
+    await adoptChrome({ profileDir, proxyServer: null });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  });
+  const start = async () => {
+    downloads = createDownloads({ dataDir, deferred: true });
+    shared = createSharedBrowser({
+      chromePath, dataDir, allowedOrigins: [web.origin], downloadPath: path.join(dataDir, 'downloads'),
+      onLocked: () => downloads.open(), beforeUnlock: () => downloads.flush(),
+    });
+    connectSharedDownloads(shared, downloads);
+    manager = createBrowserManager({ shared, createRuntime: (owner) => createBrowserRuntime({ chromePath, shared, owner, downloads }) });
+    assert.equal(downloads.opened, false);
+    await manager.start();
+    assert.equal(downloads.opened, true);
+  };
+  await start();
+  const chatA = { directory: '/repo', sessionId: 'ses_plain' };
+  const chatB = { directory: '/repo', sessionId: 'ses_framed' };
+  await manager.perform('browser.open', { url: `${web.origin}/downloads` }, undefined, chatA);
+  await manager.perform('browser.open', { url: `${web.origin}/framed` }, undefined, chatB);
+  assert.equal(manager.state().scopes.length, 2);
+  const listOf = (chat) => downloads.list(downloadOwnerKey(chat));
+  const framed = await manager.perform('browser.snapshot', {}, undefined, chatB);
+  const frameTab = framed.tabs.find((tab) => tab.url.endsWith('/framed')).id;
+  const clickInFrame = (selector) => shared.ensure().then(async ({ endpoint }) => {
+    const cdp = await connectCdp(endpoint);
+    try {
+      const { sessionId } = await cdp.send('Target.attachToTarget', { targetId: frameTab, flatten: true });
+      await cdp.sendSession(sessionId, 'Runtime.evaluate', { expression: `document.querySelector('#frame').contentDocument.querySelector('${selector}').click()` });
+    } finally {
+      cdp.close();
+    }
+  });
+  await clickInFrame('#surface');
+  await waitFor(() => listOf(chatB)[0]?.state === 'done', 10_000);
+  assert.equal(listOf(chatB)[0].name, 'report.pdf');
+  assert.deepEqual(listOf(chatA), []);
+  assert.deepEqual(downloads.list(downloadOwnerKey(null)), []);
+  const [item] = listOf(chatB);
+  assert.deepEqual(fs.readFileSync(path.join(dataDir, 'downloads', item.id)), DOWNLOAD_BYTES);
+
+  await clickInFrame('#mark');
+  await waitFor(() => listOf(chatB).some((entry) => entry.name === 'slow.bin' && entry.state === 'in_progress'), 10_000);
+  await shared.stopBrowser();
+  const slow = listOf(chatB).find((entry) => entry.name === 'slow.bin');
+  assert.equal(slow.state, 'failed');
+  assert.equal(slow.error, 'interrupted');
+
+  await manager.close();
+  await downloads.close();
+  await start();
+  await manager.perform('browser.snapshot', {}, undefined, chatB);
+  assert.deepEqual(listOf(chatB).map(({ name, state }) => [name, state]), [['slow.bin', 'failed'], ['report.pdf', 'done']]);
 });
 
 test('removes the temporary Chrome profile on shutdown', { skip: chromePath ? false : 'Chrome is unavailable' }, async () => {

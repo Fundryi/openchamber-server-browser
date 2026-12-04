@@ -138,6 +138,9 @@ export const createSharedBrowser = ({
   now = Date.now,
   lockRetryMs = LOCK_RETRY_MS,
   restoreWindowMs = RESTORE_WINDOW_MS,
+  downloadPath = null,
+  onLocked = null,
+  beforeUnlock = null,
 } = {}) => {
   if (typeof dataDir !== 'string' || dataDir.length === 0) {
     throw new Error('The saved browser profile needs OPENCHAMBER_SERVICE_DATA_DIR. Run the service from OpenChamber, or set "profile": "temporary" in config.json.');
@@ -356,8 +359,67 @@ export const createSharedBrowser = ({
     }
   };
 
+  const frameIdsOf = async (cdp, targetId) => {
+    const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+    try {
+      const { frameTree } = await cdp.sendSession(sessionId, 'Page.getFrameTree');
+      const ids = new Set();
+      const pending = [frameTree];
+      while (pending.length > 0) {
+        const node = pending.pop();
+        if (node?.frame?.id) ids.add(node.frame.id);
+        pending.push(...(node?.childFrames ?? []));
+      }
+      return ids;
+    } finally {
+      await cdp.send('Target.detachFromTarget', { sessionId }).catch(() => {});
+    }
+  };
+
+  const tabOfFrame = async (cdp, frameId, depth = 0) => {
+    if (typeof frameId !== 'string' || depth > 8) return null;
+    if (records.has(frameId)) return frameId;
+    const { targetInfos } = await cdp.send('Target.getTargets');
+    const candidates = targetInfos.filter((info) => records.has(info.targetId) || info.type === 'iframe');
+    for (const info of candidates) {
+      const ids = await frameIdsOf(cdp, info.targetId).catch(() => new Set());
+      if (!ids.has(frameId)) continue;
+      if (records.has(info.targetId)) return info.targetId;
+      if (info.targetId !== frameId) return tabOfFrame(cdp, info.targetId, depth + 1);
+    }
+    for (const info of targetInfos) {
+      if (info.type === 'iframe' && info.targetId === frameId && typeof info.parentFrameId === 'string') {
+        return tabOfFrame(cdp, info.parentFrameId, depth + 1);
+      }
+    }
+    return null;
+  };
+
+  let downloadQueue = Promise.resolve();
+  const forwardDownload = (event) => {
+    const cdp = browser?.cdp;
+    downloadQueue = downloadQueue.catch(() => {}).then(async () => {
+      let owner = null;
+      if (event.method === 'Browser.downloadWillBegin' && cdp?.isOpen) {
+        const targetId = await tabOfFrame(cdp, event.params?.frameId).catch(() => null);
+        owner = targetId ? records.get(targetId)?.owner ?? null : null;
+      }
+      emit({ type: 'download', method: event.method, params: event.params ?? {}, owner });
+    });
+  };
+
+  const enableDownloads = async (cdp) => {
+    if (!downloadPath) return;
+    await fs.promises.mkdir(downloadPath, { recursive: true });
+    await cdp.send('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath, eventsEnabled: true });
+  };
+
   const handleEvent = (event) => {
     if (event.sessionId) return;
+    if (event.method === 'Browser.downloadWillBegin' || event.method === 'Browser.downloadProgress') {
+      forwardDownload(event);
+      return;
+    }
     if (holds > 0) held.push(event);
     else apply(event);
   };
@@ -558,6 +620,7 @@ export const createSharedBrowser = ({
 
   const start = async () => {
     await acquireLock();
+    await onLocked?.();
     if (closed) throw new Error('The browser is shutting down');
     const proxyServer = `http://${proxy.address}`;
     const adopted = await adoptChrome({ profileDir, proxyServer });
@@ -577,6 +640,7 @@ export const createSharedBrowser = ({
         stopping = false;
         cdp.onEvent(handleEvent);
         await cdp.send('Target.setDiscoverTargets', { discover: true });
+        await enableDownloads(cdp);
         await reconcile(cdp, defaultBrowserContextId, { sameBrowser: saved.browser === wsPath, launched: !adopted });
       } finally {
         release();
@@ -722,6 +786,10 @@ export const createSharedBrowser = ({
       saved.handbacks = { ...saved.handbacks, [key]: (saved.handbacks[key] ?? 0) + 1 };
       await flush();
     },
+    async cancelDownload(guid) {
+      if (!browser?.cdp.isOpen) throw new Error('Chrome is not connected, so the download cannot be canceled now');
+      await browser.cdp.send('Browser.cancelDownload', { guid });
+    },
     subscribe(listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);
@@ -769,6 +837,7 @@ export const createSharedBrowser = ({
       finished = true;
       browser?.cdp.close();
       browser = null;
+      if (locked()) await beforeUnlock?.().catch(() => {});
       await proxy.close();
       if (failure) throw failure;
     },

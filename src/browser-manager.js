@@ -225,6 +225,14 @@ export const createBrowserManager = ({
     return entry;
   };
 
+  const downloadsOf = (entry) => (entry?.runtime.downloads
+    ? { items: entry.runtime.downloads.list(), keptForDays: entry.runtime.downloads.keptForDays }
+    : { items: [], keptForDays: null });
+  const downloadScope = (id) => {
+    const entry = scopes.get(id);
+    if (!entry?.runtime.downloads) throw new Error('That browser scope no longer exists');
+    return entry;
+  };
   const dockCommand = (name, parameters, expectedGeneration, access) => enqueue(async () => {
     requireDockAccess(access);
     requireGeneration(expectedGeneration);
@@ -303,6 +311,7 @@ export const createBrowserManager = ({
         notice: notice ? { ...notice } : null,
         ...(shared ? { browser: shared.status() } : {}),
         copy: selected()?.runtime.copyRequest ?? null,
+        downloads: downloadsOf(selected()),
         // The visible tab's errors and warnings, only for a dock whose console is open.
         ...(problems ? { consoleProblems: selected()?.runtime.consoleProblems?.() ?? [] } : {}),
         scopes: Array.from(scopes.values(), (entry) => ({
@@ -433,6 +442,20 @@ export const createBrowserManager = ({
       const entry = requireSelected();
       touch(entry);
       return entry.runtime.answerDialog(accept, promptText);
+    },
+    downloads(id, { viewer = null } = {}) {
+      const canCancel = controller === 'none' || (controller === 'user' && viewer !== null && viewer === controllingViewer);
+      return { ...downloadsOf(downloadScope(id)), canCancel };
+    },
+    async downloadOperation(operation, id, downloadId, expectedGeneration, access) {
+      requireGeneration(expectedGeneration);
+      if (selectedScopeId !== id) throw new Error('The browser view changed before the dock command ran');
+      const entry = downloadScope(id);
+      if (operation === 'cancel') requireDockAccess(access);
+      if (operation === 'save') return entry.runtime.downloads.save(downloadId);
+      if (operation === 'remove') await entry.runtime.downloads.remove(downloadId);
+      else await entry.runtime.downloads.cancel(downloadId);
+      return { ok: true };
     },
     async upload(operation, parameters, access) {
       const requireUploader = () => {

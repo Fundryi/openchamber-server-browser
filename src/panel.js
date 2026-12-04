@@ -1,5 +1,6 @@
 import { connectHost } from '@openchamber/sdk';
 import { applyHostReady } from '@openchamber/sdk/ui';
+import { ICONS, createDownloadsSheet, createSiteSheet, hasDecision, icon, mountPopover, siteHost } from './panel-sheets.js';
 import { scopeLabel } from './scope-label.js';
 import { UPLOAD_CHUNK_BYTES } from './upload-limits.js';
 
@@ -234,7 +235,26 @@ errorCount.className = 'problem-errors';
 const warningCount = document.createElement('span');
 warningCount.className = 'problem-warnings';
 problems.append(errorCount, warningCount);
-omnibox.append(address, problems);
+const siteInfo = document.createElement('button');
+siteInfo.type = 'button';
+siteInfo.className = 'site-info';
+siteInfo.setAttribute('aria-haspopup', 'dialog');
+siteInfo.setAttribute('aria-expanded', 'false');
+siteInfo.append(icon(ICONS.site));
+omnibox.append(siteInfo, address, problems);
+
+const downloadsButton = document.createElement('button');
+downloadsButton.type = 'button';
+downloadsButton.className = 'toolbar-button downloads-button';
+downloadsButton.hidden = true;
+downloadsButton.setAttribute('aria-haspopup', 'dialog');
+downloadsButton.setAttribute('aria-expanded', 'false');
+downloadsButton.append(icon(ICONS.download));
+
+const SHEET_HEIGHT = 200;
+const sheetSlot = document.createElement('section');
+sheetSlot.className = 'console sheet-slot';
+sheetSlot.hidden = true;
 
 const consolePanel = document.createElement('section');
 consolePanel.id = 'console';
@@ -297,7 +317,7 @@ let uploading = null;
 
 let consoleSignature = '';
 const renderConsole = () => {
-  root.classList.toggle('console-open', consoleOpen);
+  root.classList.toggle('console-open', consoleOpen || !sheetSlot.hidden);
   consolePanel.hidden = !consoleOpen;
   const signature = JSON.stringify(consoleEntries);
   if (signature === consoleSignature) return;
@@ -450,8 +470,8 @@ tabStrip.append(scopeSelect, divider(), pageTabs, newTab, status, chatButton);
 
 const navigationRow = document.createElement('div');
 navigationRow.className = 'row navigation-row';
-navigationRow.append(back, forward, reload, omnibox, customSize, divider(), viewportGroup, divider(), devtoolsToggle, selectCompatibility, keyboardToggle);
-root.append(tabStrip, navigationRow, dialogRow, uploadRow, consolePanel);
+navigationRow.append(back, forward, reload, omnibox, customSize, divider(), viewportGroup, divider(), devtoolsToggle, selectCompatibility, keyboardToggle, divider(), downloadsButton);
+root.append(tabStrip, navigationRow, dialogRow, uploadRow, sheetSlot, consolePanel);
 document.body.append(typingField);
 
 // The dock asks for the height its rows take, which grows when a narrow panel
@@ -461,7 +481,7 @@ const syncHeight = () => {
   // A hidden frame has no layout to measure.
   if (!root.clientWidth) return;
   const lastRow = [uploadRow, dialogRow, navigationRow].find((row) => !row.hidden);
-  const height = Math.ceil(lastRow.getBoundingClientRect().bottom) + (consoleOpen ? CONSOLE_HEIGHT : 0);
+  const height = Math.ceil(lastRow.getBoundingClientRect().bottom) + (consoleOpen ? CONSOLE_HEIGHT : 0) + (sheetSlot.hidden ? 0 : SHEET_HEIGHT);
   if (height === requestedHeight) return;
   requestedHeight = height;
   void host.setHeight(height).catch(() => { requestedHeight = null; });
@@ -639,7 +659,225 @@ const render = () => {
   // The host's bar under the dock already says who holds control. Only the dot
   // goes, so the live region stays in place to announce errors.
   status.dataset.quiet = String(statusState === 'ready' || (statusState === 'user' && usable));
+  renderSiteInfo(selected);
+  renderDownloadsButton(selected);
+  closeStaleSheet(selected);
 };
+
+let popoversSupported = false;
+let openSheet = null;
+const pressedWhileOpen = { downloads: false, site: false };
+const seenFinished = new Map();
+let siteDecision = { origin: null, decided: false, pending: false };
+
+const sheetId = (kind) => `${kind}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+
+const shownScope = () => state?.scopes.find((scope) => scope.id === state.selectedScopeId) ?? null;
+
+const shownOrigin = (selected) => {
+  if (!selected) return null;
+  if (selected.siteOrigin !== undefined) return selected.siteOrigin;
+  try {
+    const url = new URL(selected.url);
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url.origin : null;
+  } catch {
+    return null;
+  }
+};
+
+const permissionsOf = async (origin) => {
+  const result = await host.serviceRequest({ method: 'GET', path: '/browser/permissions', query: { origin } });
+  if (result.status !== 200) return [];
+  const items = JSON.parse(result.body)?.items;
+  return Array.isArray(items) ? items : [];
+};
+
+const checkSiteDecision = (origin, force = false) => {
+  if (!origin || (!force && (siteDecision.origin === origin || siteDecision.pending))) return;
+  siteDecision = { origin, decided: false, pending: true };
+  void permissionsOf(origin).then((items) => {
+    if (siteDecision.origin !== origin) return;
+    siteDecision = { origin, decided: hasDecision(items), pending: false };
+    render();
+  }, () => {
+    if (siteDecision.origin === origin) siteDecision.pending = false;
+  });
+};
+
+const renderSiteInfo = (selected) => {
+  const origin = shownOrigin(selected);
+  siteInfo.disabled = !origin;
+  const label = origin ? `Site permissions for ${siteHost(origin)}` : 'This page has no site permissions';
+  siteInfo.title = label;
+  siteInfo.setAttribute('aria-label', label);
+  checkSiteDecision(origin);
+  siteInfo.dataset.decided = String(Boolean(origin) && siteDecision.origin === origin && siteDecision.decided);
+  siteInfo.setAttribute('aria-expanded', String(openSheet?.kind === 'site'));
+};
+
+const newestFinished = (items) => items
+  .filter((item) => item.state !== 'in_progress')
+  .reduce((best, item) => (!best || (item.finishedAt ?? 0) > (best.finishedAt ?? 0) ? item : best), null);
+
+const renderDownloadsButton = (selected) => {
+  const items = selected ? state?.downloads?.items ?? [] : [];
+  downloadsButton.hidden = items.length === 0 && openSheet?.kind !== 'downloads';
+  downloadsButton.setAttribute('aria-expanded', String(openSheet?.kind === 'downloads'));
+  const newest = newestFinished(items);
+  if (selected && !seenFinished.has(selected.id)) seenFinished.set(selected.id, newest?.id ?? null);
+  const running = items.filter((item) => item.state === 'in_progress');
+  let mode = 'idle';
+  let label = `Downloads: ${items.length} ${items.length === 1 ? 'file' : 'files'}`;
+  delete downloadsButton.dataset.indeterminate;
+  if (running.length > 0) {
+    mode = 'active';
+    const sized = running.filter((item) => item.totalBytes > 0);
+    const total = sized.reduce((sum, item) => sum + item.totalBytes, 0);
+    const percent = total ? Math.min(100, Math.round((sized.reduce((sum, item) => sum + item.receivedBytes, 0) / total) * 100)) : null;
+    if (percent === null) downloadsButton.dataset.indeterminate = 'true';
+    else downloadsButton.style.setProperty('--progress', `${percent}%`);
+    label = `Downloads: ${running.length} in progress${percent === null ? '' : `, ${percent}%`}`;
+  } else if (newest && newest.id !== seenFinished.get(selected?.id) && newest.state !== 'canceled') {
+    mode = newest.state === 'failed' ? 'failed' : 'unseen';
+    label = `Downloads: ${newest.name} ${newest.state === 'failed' ? 'failed' : 'finished'}`;
+  }
+  downloadsButton.dataset.state = mode;
+  downloadsButton.title = label;
+  downloadsButton.setAttribute('aria-label', label);
+  if (openSheet?.mode === 'slot' && openSheet.kind === 'downloads' && openSheet.scopeId === selected?.id) {
+    openSheet.sheet.update({ ...state?.downloads, items, canCancel: dockUsable() });
+  }
+};
+
+const closeSheet = (reason = 'closed') => {
+  const current = openSheet;
+  if (!current) return;
+  openSheet = null;
+  if (current.mode === 'popover') void host.closePopover(current.id, reason).catch(() => {});
+  else {
+    sheetSlot.hidden = true;
+    sheetSlot.replaceChildren();
+    renderConsole();
+    syncHeight();
+  }
+  if (current.kind === 'site') checkSiteDecision(current.origin, true);
+  render();
+};
+
+const closeStaleSheet = (selected) => {
+  if (!openSheet) return;
+  const stale = openSheet.scopeId !== (selected?.id ?? null)
+    || openSheet.generation !== state?.generation
+    || (openSheet.kind === 'site' && openSheet.origin !== shownOrigin(selected));
+  if (stale) closeSheet();
+};
+
+const openSlot = (kind, button, data) => {
+  consoleOpen = false;
+  const sheet = kind === 'downloads'
+    ? createDownloadsSheet({ host, scopeId: data.scopeId, generation: data.generation, keptFor: data.keptFor })
+    : createSiteSheet({ host, origin: data.origin, items: data.items, canChange: data.canChange, generation: data.generation, onReload: () => closeSheet() });
+  openSheet = { kind, id: sheetId(kind), button, mode: 'slot', sheet, origin: data.origin, scopeId: data.scopeId, generation: data.generation };
+  if (kind === 'downloads') sheet.update(data);
+  else void sheet.refresh();
+  sheetSlot.replaceChildren(sheet.element);
+  sheetSlot.hidden = false;
+  render();
+  syncHeight();
+  requestAnimationFrame(() => sheetSlot.querySelector('button:not(:disabled)')?.focus());
+};
+
+const openSheetFor = async (kind, button, data, width, height) => {
+  closeSheet();
+  if (popoversSupported) {
+    const id = sheetId(kind);
+    const rect = button.getBoundingClientRect();
+    openSheet = { kind, id, button, mode: 'popover', origin: data.origin, scopeId: data.scopeId, generation: data.generation };
+    render();
+    try {
+      await host.openPopover({
+        id,
+        anchor: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
+        width,
+        height: Math.max(48, Math.min(480, height)),
+        side: 'bottom',
+        focus: true,
+        data,
+      });
+      return;
+    } catch (error) {
+      if (openSheet?.id === id) openSheet = null;
+      if (error?.code !== 'UNSUPPORTED') {
+        commandError = error instanceof Error ? error.message : 'The list could not open';
+        render();
+        return;
+      }
+      popoversSupported = false;
+    }
+  }
+  openSlot(kind, button, data);
+};
+
+host.onPopoverClosed?.(({ id, reason }) => {
+  if (openSheet?.mode !== 'popover' || openSheet.id !== id) return;
+  const { button, kind, origin } = openSheet;
+  openSheet = null;
+  if (reason === 'escape' || reason === 'closed') button.focus();
+  if (kind === 'site') checkSiteDecision(origin, true);
+  render();
+});
+
+sheetSlot.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape' || !openSheet) return;
+  event.preventDefault();
+  const { button } = openSheet;
+  closeSheet();
+  button.focus();
+});
+
+const toggleSheet = (kind, button, open) => {
+  const wasOpen = pressedWhileOpen[kind] || openSheet?.kind === kind;
+  pressedWhileOpen[kind] = false;
+  if (wasOpen) {
+    closeSheet();
+    return;
+  }
+  open();
+};
+
+for (const [kind, button] of [['downloads', downloadsButton], ['site', siteInfo]]) {
+  button.addEventListener('pointerdown', () => { pressedWhileOpen[kind] = openSheet?.kind === kind; });
+}
+
+downloadsButton.addEventListener('click', () => toggleSheet('downloads', downloadsButton, () => {
+  const selected = shownScope();
+  if (!selected) return;
+  const items = (state.downloads?.items ?? []).map(({ url, ...item }) => item);
+  seenFinished.set(selected.id, newestFinished(items)?.id ?? null);
+  void openSheetFor('downloads', downloadsButton, {
+    view: 'downloads',
+    scopeId: selected.id,
+    generation: state.generation,
+    items,
+    keptFor: state.downloads?.keptForDays ?? null,
+    canCancel: dockUsable(),
+  }, 340, 44 + Math.max(1, items.length) * 58);
+}));
+
+siteInfo.addEventListener('click', () => toggleSheet('site', siteInfo, () => {
+  const selected = shownScope();
+  const origin = shownOrigin(selected);
+  if (!origin) return;
+  void openSheetFor('site', siteInfo, {
+    view: 'site',
+    scopeId: selected.id,
+    generation: state.generation,
+    origin,
+    host: siteHost(origin),
+    items: null,
+    canChange: !(state.controller === 'user' && state.viewerInControl !== true),
+  }, 300, 44 + 5 * 34 + 8);
+}));
 
 const request = async (path, payload) => {
   requestPending = true;
@@ -724,6 +962,7 @@ const refresh = async () => {
 };
 
 problems.addEventListener('click', () => {
+  if (openSheet?.mode === 'slot') closeSheet();
   consoleOpen = !consoleOpen;
   consoleEntries = null;
   render();
@@ -1100,6 +1339,14 @@ keyboardToggle.addEventListener('click', () => {
 let mounted = false;
 host.onReady((context) => {
   applyHostReady(context, document.documentElement);
+  if (context.surface === 'popover') {
+    if (mounted) return;
+    mounted = true;
+    typingField.remove();
+    mountPopover(host, root, context);
+    return;
+  }
+  popoversSupported = context.features?.popovers === true;
   const { tokens } = context.theme;
   viewerTheme = {
     mode: context.theme.mode,
