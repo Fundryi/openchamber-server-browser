@@ -360,11 +360,38 @@ test('removes the temporary Chrome profile on shutdown', { skip: chromePath ? fa
   const chrome = createChromeProcess({ chromePath });
   const running = await chrome.ensure();
   const profileDir = running.profileDir;
+  assert.ok(Number.isInteger(running.pid));
+  assert.equal(chrome.pid, running.pid);
+  process.kill(running.pid, 0);
 
   await chrome.close();
 
   assert.equal(fs.existsSync(profileDir), false);
   assert.notEqual(running.process.exitCode === null && running.process.signalCode === null, true);
+  assert.throws(() => process.kill(running.pid, 0), { code: 'ESRCH' });
+});
+
+const chromeCommandLines = () => (process.platform === 'win32'
+  ? execFileSync('powershell', ['-NoProfile', '-Command', "(Get-CimInstance Win32_Process -Filter 'Name=''chrome.exe''').CommandLine"], { encoding: 'utf8' })
+  : execFileSync('ps', ['-A', '-ww', '-o', 'args='], { encoding: 'utf8' })).split(/\r?\n/);
+
+test('leaves no Chrome and no profile behind when Chrome does not get ready in time', { skip: chromePath ? false : 'Chrome is unavailable' }, async () => {
+  const chrome = createChromeProcess({ chromePath, startupTimeoutMs: 1 });
+  const failed = assert.rejects(chrome.ensure(), /Timed out/);
+  let profileDir = null;
+  const deadline = Date.now() + 10_000;
+  while (!profileDir && Date.now() < deadline) {
+    profileDir = chrome.profileDir;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.ok(profileDir, 'the launch never created its profile');
+
+  await failed;
+
+  assert.equal(fs.existsSync(profileDir), false);
+  const flag = new RegExp(`--user-data-dir=${profileDir.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&')}(?=["\\s]|$)`, 'i');
+  assert.deepEqual(chromeCommandLines().filter((line) => flag.test(line)), []);
+  await chrome.close();
 });
 
 test('presents itself as regular Chrome, which Google sign-in requires', { skip: chromePath ? false : 'Chrome is unavailable' }, async (context) => {
@@ -403,14 +430,18 @@ test('measures a real Chrome for Work Status as the system counts it, and closes
 
   // When the section reads, then its figure stays under the resident sizes of
   // the same processes added up, which count shared Chromium code once per process.
-  const [chrome, browser] = (await section.view('/repo')).rows;
-  const resident = new Map(execFileSync('ps', ['-A', '-o', 'pid=,ppid=,rss='], { encoding: 'utf8' }).trim().split('\n').map((line) => {
-    const [processId, parent, kib] = line.trim().split(/\s+/).map(Number);
-    return [processId, { parent, bytes: kib * 1024 }];
-  }));
-  const residentTotal = treeBytes(resident, [pid]).get(pid);
-  assert.equal(chrome.id, 'chrome');
-  assert.ok(chrome.content.values[0] > 0 && chrome.content.values[0] < 0.8 * residentTotal, `${chrome.content.values[0]} bytes counted, ${residentTotal} resident`);
+  const rows = (await section.view('/repo')).rows;
+  const browser = rows.at(-1);
+  if (process.platform !== 'win32') {
+    const [chrome] = rows;
+    const resident = new Map(execFileSync('ps', ['-A', '-o', 'pid=,ppid=,rss='], { encoding: 'utf8' }).trim().split('\n').map((line) => {
+      const [processId, parent, kib] = line.trim().split(/\s+/).map(Number);
+      return [processId, { parent, bytes: kib * 1024 }];
+    }));
+    const residentTotal = treeBytes(resident, [pid]).get(pid);
+    assert.equal(chrome.id, 'chrome');
+    assert.ok(chrome.content.values[0] > 0 && chrome.content.values[0] < 0.8 * residentTotal, `${chrome.content.values[0]} bytes counted, ${residentTotal} resident`);
+  }
 
   // When its Close button is used, then Chrome is gone.
   await section.act(browser.actions[0].id);

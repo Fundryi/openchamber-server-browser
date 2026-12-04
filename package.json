@@ -62,7 +62,9 @@
             "chromium",
             "google-chrome",
             "lsof",
+            "powershell",
             "ps",
+            "taskkill",
             "top"
           ]
         }

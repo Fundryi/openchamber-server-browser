@@ -5971,6 +5971,9 @@ var USER_AGENT_PLATFORMS = Object.freeze({
   linux: "X11; Linux x86_64",
   win32: "Windows NT 10.0; Win64; x64"
 });
+var PROFILE_PREFIX = "openchamber-server-browser-";
+var OWNER_FILE = "openchamber-server-browser-owner";
+var PROFILE_NAME = /^openchamber-server-browser-[A-Za-z0-9]{6}$/;
 var VERSION_RESOURCE_KEY = Buffer.from("VS_VERSION_INFO\0", "utf16le");
 var FIXED_FILE_INFO_SIGNATURE = 4277077181;
 var executable = (candidate) => {
@@ -6044,23 +6047,195 @@ var probeVersion = async (endpoint) => {
     if (major < MINIMUM_CHROME_MAJOR_VERSION) {
       throw new Error(`Chrome ${MINIMUM_CHROME_MAJOR_VERSION}+ is required, but Chrome ${major} was found`);
     }
-    return { ...version, major };
+    const info = await cdp.send("SystemInfo.getProcessInfo").catch(() => null);
+    const pid = info?.processInfo?.find((entry) => entry.type === "browser")?.id;
+    return { version: { ...version, major }, pid: Number.isInteger(pid) ? pid : null };
   } finally {
     cdp.close();
   }
+};
+var isAlive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === "EPERM";
+  }
+};
+var CLEANUP_BUDGET_MS = 1e4;
+var STOP_PROFILE_SCRIPT = String.raw`
+$ErrorActionPreference = 'Stop'
+$targets = @($env:OPENCHAMBER_BROWSER_PROFILES -split [char]10 | Where-Object { $_ })
+$launcher = 0
+[void][int]::TryParse($env:OPENCHAMBER_BROWSER_LAUNCHER, [ref]$launcher)
+function Split-CommandLine([string]$line) {
+  $list = New-Object System.Collections.Generic.List[string]
+  $current = New-Object System.Text.StringBuilder
+  $started = $false
+  $quoted = $false
+  $slashes = 0
+  foreach ($char in $line.ToCharArray()) {
+    if ($char -eq [char]92) { $slashes++; $started = $true; continue }
+    if ($char -eq [char]34) {
+      [void]$current.Append((New-Object string ([char]92), ([int][math]::Floor($slashes / 2))))
+      if ($slashes % 2) { [void]$current.Append([char]34) } else { $quoted = -not $quoted }
+      $slashes = 0
+      $started = $true
+      continue
+    }
+    if ($slashes) { [void]$current.Append((New-Object string ([char]92), $slashes)); $slashes = 0 }
+    if (-not $quoted -and [char]::IsWhiteSpace($char)) {
+      if ($started) { $list.Add($current.ToString()); [void]$current.Clear(); $started = $false }
+      continue
+    }
+    [void]$current.Append($char)
+    $started = $true
+  }
+  if ($slashes) { [void]$current.Append((New-Object string ([char]92), $slashes)) }
+  if ($started) { $list.Add($current.ToString()) }
+  return ,$list
+}
+function Get-ProfileDir([string]$line) {
+  $argv = Split-CommandLine $line
+  $values = @()
+  for ($i = 1; $i -lt $argv.Count; $i++) {
+    if ($argv[$i] -ceq '--') { break }
+    if ($argv[$i] -match '^(--|-|/)user-data-dir=(.*)$') { $values += $Matches[2] }
+  }
+  if ($values.Count -eq 0) { return $null }
+  $value = $values[0]
+  foreach ($other in $values) { if ($other -cne $value) { return $null } }
+  if (-not $value) { return $null }
+  if ($value.StartsWith('\\?\')) { $value = $value.Substring(4) }
+  if ($value -notmatch '^([A-Za-z]:[\\/]|\\\\[^\\/])') { return $null }
+  return $value.TrimEnd([char]92, [char]47)
+}
+function Get-Matches {
+  Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" | Where-Object {
+    $_.CommandLine -and $_.CommandLine.IndexOf('openchamber-server-browser-', [StringComparison]::OrdinalIgnoreCase) -ge 0 -and $_.CommandLine -notmatch '\s"?(--|-|/)type=' -and $targets -ccontains (Get-ProfileDir $_.CommandLine)
+  }
+}
+$rows = @(Get-Matches)
+$ids = @($rows | ForEach-Object { $_.ProcessId })
+$roots = @($rows | Where-Object { $ids -notcontains $_.ParentProcessId } | Sort-Object { $_.ProcessId -eq $launcher })
+foreach ($row in $roots) {
+  $fresh = Get-CimInstance Win32_Process -Filter "ProcessId=$($row.ProcessId)"
+  if ($fresh -and $fresh.CreationDate -eq $row.CreationDate -and $fresh.CommandLine -ceq $row.CommandLine) {
+    & cmd.exe /d /c "taskkill /F /T /PID $($row.ProcessId) >nul 2>&1"
+  }
+}
+if ($roots.Count) { Start-Sleep -Milliseconds 200; $rows = @(Get-Matches) }
+[Console]::Out.Write($rows.Count)
+`;
+var ENCODED_STOP_PROFILE_SCRIPT = Buffer.from(STOP_PROFILE_SCRIPT, "utf16le").toString("base64");
+var profileForms = (directory) => {
+  const forms = /* @__PURE__ */ new Set([directory]);
+  try {
+    forms.add(fs.realpathSync.native(directory));
+  } catch {
+  }
+  return [...forms].map((form) => form.replace(/^\\\\\?\\/, "").replace(/[\\/]+$/, "")).join("\n");
+};
+var stopProfileProcesses = async (directory, { quietMs, deadline, launcherPid = null }) => {
+  const env = { ...process.env, OPENCHAMBER_BROWSER_PROFILES: profileForms(directory), OPENCHAMBER_BROWSER_LAUNCHER: String(launcherPid ?? 0) };
+  let quietSince = null;
+  while (Date.now() < deadline) {
+    let found;
+    try {
+      const { stdout } = await promisify(execFile)("powershell", ["-NoProfile", "-NonInteractive", "-EncodedCommand", ENCODED_STOP_PROFILE_SCRIPT], {
+        env,
+        timeout: Math.max(1, deadline - Date.now()),
+        windowsHide: true
+      });
+      found = Number.parseInt(stdout, 10);
+    } catch {
+      return false;
+    }
+    if (!Number.isInteger(found)) return false;
+    if (found > 0) quietSince = null;
+    else {
+      quietSince ??= Date.now();
+      if (Date.now() - quietSince >= quietMs) return true;
+    }
+    await wait(100);
+  }
+  return false;
+};
+var removeDirectory = async (directory, deadline) => {
+  while (true) {
+    try {
+      await fs.promises.rm(directory, { recursive: true, force: true });
+      return true;
+    } catch {
+      if (Date.now() >= deadline) return false;
+      await wait(100);
+    }
+  }
+};
+var pendingProfiles = /* @__PURE__ */ new Set();
+var sweptTemporaryDirectory = false;
+var sweeping = Promise.resolve();
+var cleanProfile = async (directory, { quietMs = 0, launcherPid = null } = {}) => {
+  const deadline = Date.now() + CLEANUP_BUDGET_MS;
+  if (await stopProfileProcesses(directory, { quietMs, deadline, launcherPid }) && await removeDirectory(directory, deadline)) {
+    pendingProfiles.delete(directory);
+    return true;
+  }
+  pendingProfiles.add(directory);
+  console.warn(`Chrome profile ${directory} could not be cleaned up yet; it will be retried`);
+  return false;
+};
+var readOwner = async (directory) => {
+  const ownerPath = path.join(directory, OWNER_FILE);
+  if (!(await fs.promises.lstat(ownerPath)).isFile()) return null;
+  const contents = await fs.promises.readFile(ownerPath, "utf8");
+  return /^\d+$/.test(contents) ? Number(contents) : null;
+};
+var orphanedProfiles = async () => {
+  const root = os.tmpdir();
+  const orphans = [];
+  for (const name of await fs.promises.readdir(root)) {
+    if (!PROFILE_NAME.test(name)) continue;
+    const directory = path.join(root, name);
+    try {
+      const stats = await fs.promises.lstat(directory);
+      if (!stats.isDirectory() || stats.isSymbolicLink()) continue;
+      const owner = await readOwner(directory);
+      if (owner !== null && owner !== process.pid && !isAlive(owner)) orphans.push(directory);
+    } catch {
+    }
+  }
+  return orphans;
+};
+var sweepProfiles = () => {
+  if (process.platform !== "win32") return Promise.resolve();
+  sweeping = sweeping.then(async () => {
+    const directories = new Set(pendingProfiles);
+    if (!sweptTemporaryDirectory) {
+      sweptTemporaryDirectory = true;
+      for (const directory of await orphanedProfiles().catch(() => [])) directories.add(directory);
+    }
+    for (const directory of directories) await cleanProfile(directory).catch(() => {
+    });
+  }).catch(() => {
+  });
+  return sweeping;
 };
 var createChromeProcess = ({ chromePath = null, startupTimeoutMs = 15e3 } = {}) => {
   let launchPromise = null;
   let child = null;
   let profileDir = null;
+  let browserPid = null;
+  let exitPoll = null;
+  let exitNotified = false;
   let result = null;
   let closed2 = false;
   const exitListeners = /* @__PURE__ */ new Set();
-  const removeProfile = async () => {
-    if (!profileDir) return;
-    const directory = profileDir;
-    profileDir = null;
-    await fs.promises.rm(directory, { recursive: true, force: true });
+  const notifyExit = (details) => {
+    if (closed2 || exitNotified) return;
+    exitNotified = true;
+    clearInterval(exitPoll);
+    for (const listener of exitListeners) listener(details);
   };
   const killChild = () => {
     if (!child || child.exitCode !== null || child.signalCode !== null) return;
@@ -6077,12 +6252,42 @@ var createChromeProcess = ({ chromePath = null, startupTimeoutMs = 15e3 } = {}) 
   };
   const waitForExit = (processToWait) => {
     if (!processToWait || processToWait.exitCode !== null || processToWait.signalCode !== null) return Promise.resolve();
-    return new Promise((resolve) => processToWait.once("exit", resolve));
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        processToWait.off("exit", done);
+        resolve();
+      };
+      const timer = setTimeout(done, 5e3);
+      processToWait.once("exit", done);
+    });
+  };
+  const stopLauncher = async () => {
+    const exited = waitForExit(child);
+    killChild();
+    await exited;
+  };
+  const stop = async () => {
+    clearInterval(exitPoll);
+    const pid = browserPid;
+    const directory = profileDir;
+    browserPid = null;
+    profileDir = null;
+    if (process.platform !== "win32") {
+      await stopLauncher();
+      if (directory) await fs.promises.rm(directory, { recursive: true, force: true });
+      return;
+    }
+    const launcherRunning = child && child.exitCode === null && child.signalCode === null;
+    if (directory) await cleanProfile(directory, { quietMs: pid === null ? 1e3 : 0, launcherPid: launcherRunning ? child.pid : null });
+    await stopLauncher();
   };
   const launch = async () => {
     const binary = resolveChromePath(chromePath);
-    profileDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "openchamber-server-browser-"));
+    void sweepProfiles();
+    profileDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), PROFILE_PREFIX));
     await fs.promises.chmod(profileDir, 448);
+    if (process.platform === "win32") await fs.promises.writeFile(path.join(profileDir, OWNER_FILE), String(process.pid));
     const userAgent = await userAgentArgs(binary);
     if (closed2) throw new Error("Chrome launch was cancelled");
     child = spawn(binary, [
@@ -6111,10 +6316,13 @@ var createChromeProcess = ({ chromePath = null, startupTimeoutMs = 15e3 } = {}) 
     child.once("error", (error) => {
       exitError = new Error(`Chrome failed to spawn: ${error.message}`);
     });
+    const launcher = child;
     child.once("exit", (code, signal) => {
       if (closed2) return;
-      if (!result) exitError = new Error(`Chrome exited during startup (code ${code ?? "null"}, signal ${signal ?? "none"})`);
-      else for (const listener of exitListeners) listener({ code, signal });
+      if (!result) {
+        if (process.platform === "win32" && code === 0) return;
+        exitError = new Error(`Chrome exited during startup (code ${code ?? "null"}, signal ${signal ?? "none"})`);
+      } else if (browserPid === launcher.pid) notifyExit({ code, signal });
     });
     const deadline = Date.now() + startupTimeoutMs;
     const activePortPath = path.join(profileDir, "DevToolsActivePort");
@@ -6129,9 +6337,19 @@ var createChromeProcess = ({ chromePath = null, startupTimeoutMs = 15e3 } = {}) 
       if (!endpoint) await wait(40);
     }
     if (!endpoint) throw new Error("Timed out waiting for Chrome DevTools readiness");
-    const version = await probeVersion(endpoint);
+    const probe = await probeVersion(endpoint);
+    const launcherRunning = child.exitCode === null && child.signalCode === null;
+    browserPid = probe.pid ?? (launcherRunning ? child.pid : null);
     if (closed2) throw new Error("Chrome launch was cancelled");
-    result = { endpoint, version, process: child, profileDir };
+    if (exitError) throw exitError;
+    if (browserPid === null) throw new Error("Chrome started, but its browser process could not be identified");
+    if (browserPid !== null && browserPid !== child.pid) {
+      exitPoll = setInterval(() => {
+        if (!isAlive(browserPid)) notifyExit({ code: null, signal: null });
+      }, 1e3);
+      exitPoll.unref?.();
+    }
+    result = { endpoint, version: probe.version, process: child, pid: browserPid, profileDir };
     return result;
   };
   return {
@@ -6140,8 +6358,7 @@ var createChromeProcess = ({ chromePath = null, startupTimeoutMs = 15e3 } = {}) 
       if (result) return Promise.resolve(result);
       if (!launchPromise) {
         launchPromise = launch().catch(async (error) => {
-          killChild();
-          await removeProfile();
+          await stop();
           throw error;
         });
       }
@@ -6150,13 +6367,11 @@ var createChromeProcess = ({ chromePath = null, startupTimeoutMs = 15e3 } = {}) 
     async close() {
       if (closed2) return;
       closed2 = true;
-      const processToWait = child;
-      const exited = waitForExit(processToWait);
-      killChild();
+      if (process.platform !== "win32") killChild();
       await launchPromise?.catch(() => {
       });
-      await exited;
-      await removeProfile();
+      if (pendingProfiles.size > 0) await sweepProfiles();
+      await stop();
       child = null;
       result = null;
     },
@@ -6166,6 +6381,9 @@ var createChromeProcess = ({ chromePath = null, startupTimeoutMs = 15e3 } = {}) 
     },
     get process() {
       return child;
+    },
+    get pid() {
+      return browserPid;
     },
     get profileDir() {
       return profileDir;
@@ -7760,7 +7978,7 @@ var createBrowserRuntime = ({
     controller: "none",
     agentActive: false,
     get chromePid() {
-      return chrome.process?.pid ?? null;
+      return chrome.pid;
     },
     get url() {
       return activeTab()?.url ?? "about:blank";

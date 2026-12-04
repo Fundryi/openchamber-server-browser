@@ -111,7 +111,7 @@ export const createBrowserRuntime = ({
     controller: 'none',
     agentActive: false,
     get chromePid() {
-      return chrome.process?.pid ?? null;
+      return chrome.pid;
     },
     get url() {
       return activeTab()?.url ?? 'about:blank';
