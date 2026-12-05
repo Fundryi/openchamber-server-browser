@@ -30,7 +30,7 @@ The service checks both possible files once a second and reloads 300 ms after a 
 
 | Key | When a change applies |
 | --- | --- |
-| `allowedOrigins`, `allowedNetworks`, `discoverDevServers` | At once, for every chat, Chrome keeps running |
+| `allowedOrigins`, `allowedNetworks`, `discoverDevServers` | At once, for every chat, Chrome keeps running. With the saved profile, open connections to a site no longer allowed are cut (`policyChanged` in `src/policy-proxy.js`) |
 | `maxUploadBytes` | At once, for every chat |
 | `downloadsMaxAgeDays`, `downloadsMaxBytes`, `permissions` | At once with the saved profile. With temporary profiles, a chat browser already open keeps the old values and new ones get the new values |
 | `maxTabs` | At once (saved profile only) |
@@ -82,7 +82,7 @@ By default every chat shares one Chrome with a saved profile, so sign-ins, cooki
   3. Set `"profileDir"` in `config.json` to that path.
   4. Start the extension.
 - **Lifetime.** When the service stops normally, it closes Chrome before releasing its proxy; the next start opens Chrome again with its tabs. If the service is killed, Chrome keeps running without network access for new requests, and the next start takes it over after verifying it. If Chrome stops, the service starts it again. Tabs come back under the chat that owned them; tabs Chrome does not restore itself, as after a crash, the service reopens by address. Details in [How it works](how-it-works.md).
-- **One service per profile.** A second copy of the service on the same data folder leaves Chrome alone and its requests fail with a message saying another instance is running. If an unrelated program holds the saved proxy port, the service fails with a message naming the port.
+- **One service per profile.** OpenChamber runs one service per extension and starts the next only after the old one exited. The service listens on the proxy port saved in the data folder; if that port is still taken after 5 seconds (`PORT_RETRY_MS` in `src/shared-browser.js`), it stops with an error naming the port and leaves Chrome, the profile and its state alone.
 - **Tabs.** Each chat sees only its own tabs; a popup belongs to the chat of the page that opened it. Tabs no chat owns show under **Browser** in the panel's picker. Archiving or deleting a chat, or **Close tabs** in Work Status, closes only that chat's tabs.
 - **Tab limit.** `maxTabs` (1 to 500) counts every tab in the browser. At the limit, a chat's new tab first closes that chat's own least recently used tab that is not shown, not in use, and has no open dialog; if it has none, the new tab is refused. Other chats' tabs and unassigned tabs are never closed for it.
 - **Temporary mode.** `"profile": "temporary"` gives each chat one disposable Chrome, removed when the chat's browser closes or after five minutes unused, as upstream does. Downloads then go to a temporary store and permission choices stay in memory; the service still runs all the time.
@@ -171,7 +171,7 @@ Files a page downloads are kept for 7 days and up to 2 GiB together. Change eith
 ```
 
 - **Age.** `downloadsMaxAgeDays` is a positive number of days, fractions allowed. The service checks once an hour (`src/downloads.js`).
-- **Size.** `downloadsMaxBytes` is a whole number of bytes. Past it, the oldest finished downloads are removed first; a download that alone would exceed it is cancelled and marked "over the downloads size limit".
+- **Size.** `downloadsMaxBytes` is a whole number of bytes. Past it, the hourly sweep removes the oldest finished downloads first.
 - **Where.** `downloads/` in the extension's data folder for the saved profile; a temporary folder in temporary mode.
 
 ## Site permissions
@@ -193,7 +193,7 @@ Each site's permissions are set from the site button in the panel's address bar,
 
 ## Uploads
 
-Uploads from the dock into a page are limited per upload to 100 files and 52,428,800 bytes (50 MiB) together. All uploads waiting in the browser together are limited to 400 files and four times `maxUploadBytes` (`src/upload-limits.js`, `src/uploads.js`). To change the byte limit, set it in bytes:
+Uploads from the dock into a page are limited per upload to 100 files and 52,428,800 bytes (50 MiB) together (`src/upload-limits.js`, `src/uploads.js`). To change the byte limit, set it in bytes:
 
 ```json
 {

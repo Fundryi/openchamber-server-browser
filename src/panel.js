@@ -818,7 +818,7 @@ const closeStaleSheet = (selected) => {
 const openSlot = (kind, button, data) => {
   consoleOpen = false;
   const sheet = kind === 'downloads'
-    ? createDownloadsSheet({ host, scopeId: data.scopeId, generation: data.generation, keptFor: data.keptFor })
+    ? createDownloadsSheet({ host, scopeId: data.scopeId, keptFor: data.keptFor })
     : createSiteSheet({ host, origin: data.origin, items: data.items, canChange: data.canChange, generation: data.generation, onReload: () => closeSheet() });
   openSheet = { kind, id: sheetId(kind), button, mode: 'slot', sheet, origin: data.origin, scopeId: data.scopeId, generation: data.generation };
   if (kind === 'downloads') sheet.update(data);

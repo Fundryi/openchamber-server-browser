@@ -29,7 +29,7 @@ The provider implements `browser.open`, `snapshot`, `click`, `type`, `select`, `
 - **Settling.** `browser.open` reports `settled: true` only once the page has loaded and then gone quiet: no new resource and no DOM tree or text change for 500 ms, waiting at most 5 seconds. `browser.capture` waits the same way for at most 3 seconds.
 - **Clicking.** `browser.click` presses and releases the mouse where the element shows, like a user, so pages that ignore script clicks respond and popups open. It waits up to ten frames for the element to stop moving, and fails without clicking when the element is not visible, when something covers it (naming what does, such as a cookie banner), or when it is a native select, which `browser.select` handles.
 - **Page dialogs.** Headless Chrome draws no alert, confirm, or prompt, and the page stops until one is answered. During an agent action, alerts are accepted and confirms and prompts dismissed, and the action's result lists them under `dialogs` with their text and answer. One that opens otherwise, as from your click, waits in the dock with its text and OK and Cancel, and a field for a prompt; an agent action dismisses it if it is still open. Until you answer, the page takes no clicks or keys and keeps its size, taking a new one once answered, and the native-select mode and the Browser inspector refuse with a note to answer first; navigating or reloading closes the dialog, as in Chrome. Leaving a page always goes ahead.
-- **File uploads.** Chrome draws no file chooser either, so the service intercepts it (`Page.setInterceptFileChooserDialog`). A chooser stays open for the viewer, whoever opened it, and shows in the dock as "This page wants a file" with Choose and Cancel. Only the viewer in control can choose; the upload stays bound to that viewer and the view it started in. Choose opens your device's file picker (not yet tried in the desktop app or the phone app); the panel sends the files to the service in chunks of 45,000 bytes, up to four requests at a time, with a progress line, and the service sets them on the page's input (`DOM.setFileInputFiles`). Files are saved under the extension's data folder (`uploads/`), up to 100 files and `maxUploadBytes` per upload, and at most 400 files and four times `maxUploadBytes` across all waiting uploads (`src/upload-limits.js`, `src/uploads.js`; see [Configuration](configuration.md)). They are deleted when the tab loads another document or closes, after one hour, or when the service stops; a new start removes folders an earlier service left behind. An agent cannot upload: while a chooser is open on the tab it acts on, its action results, `browser.snapshot` included, carry a `fileChooser` note asking it to have you take over. A viewer whose device opens no picker still sees the request.
+- **File uploads.** Chrome draws no file chooser either, so the service intercepts it (`Page.setInterceptFileChooserDialog`). A chooser stays open for the viewer, whoever opened it, and shows in the dock as "This page wants a file" with Choose and Cancel. Only the viewer in control can choose; the upload stays bound to that viewer and the view it started in. Choose opens your device's file picker (not yet tried in the desktop app or the phone app); the panel sends the files to the service in chunks of 45,000 bytes, up to four requests at a time, with a progress line, and the service sets them on the page's input (`DOM.setFileInputFiles`). Files are saved under the extension's data folder (`uploads/`), up to 100 files and `maxUploadBytes` per upload (`src/upload-limits.js`, `src/uploads.js`; see [Configuration](configuration.md)). They are deleted when the tab loads another document or closes, after one hour, or when the service stops; a new start removes folders an earlier service left behind. An agent cannot upload: while a chooser is open on the tab it acts on, its action results, `browser.snapshot` included, carry a `fileChooser` note asking it to have you take over. A viewer whose device opens no picker still sees the request.
 - **Native selects.** `browser.snapshot` lists each native select's options, up to 32, and a `selector` scopes its text as well as its elements. `browser.select` picks one option of a native single-value select by exact label or value. It refuses ambiguous, disabled, multiple, and custom controls without changing the page.
 - **Captures** are one pixel per CSS pixel of the viewport, whatever pixel ratio the panel draws at.
 - **Background tabs.** Acting on a background tab does not change what the viewer sees.
@@ -46,7 +46,7 @@ With `"profile": "persistent"`, the default, every chat works in one Chrome with
 - **Restore.** Chrome restores its own tabs (`--restore-last-session`). After a fresh launch the service polls Chrome's tab list every 400 ms until it stops changing, for at most 5 seconds (`RESTORE_POLL_MS`, `RESTORE_WAIT_MS` in `src/shared-browser.js`).
 - **Ownership after a restart.** When the service reconnects to the same Chrome, tabs go back to their chats by target id. After a fresh launch they are matched by address in saved order; two tabs on the same address can swap chats. A saved tab that matches nothing waits 10 seconds for Chrome to restore it (`RESTORE_WINDOW_MS`), then the service reopens it by address; when Chrome shows only blank tabs or none, it reopens them at once.
 - **Adoption.** When the service process dies without stopping Chrome, the next start takes over the running Chrome only after verifying that it is alive and runs this profile with this service's proxy port. Anything else is left alone.
-- **One service per profile.** The proxy's fixed loopback port, saved in the data folder, is also a lock. A second service that finds a verified live instance of this service on it leaves Chrome alone and fails with "Another instance of the server browser service is running with this browser profile". When some other program holds the port and does not answer, the service fails with a separate error naming the port, and also leaves Chrome, the profile and its state alone.
+- **One service per profile.** OpenChamber runs one service per extension and starts the next only after the old one exited. The service listens on the proxy port saved in the data folder; if that port is still taken after 5 seconds (`PORT_RETRY_MS` in `src/shared-browser.js`), it stops with an error naming the port and leaves Chrome, the profile and its state alone. Chrome itself refuses a second browser on the same profile.
 - **Graceful stop.** On `SIGTERM` the service has 4 seconds (`SHUTDOWN_DEADLINE_MS`) of OpenChamber's 5. It closes Chrome with `Browser.close`, waits for it to exit, and only then releases the proxy. If it cannot confirm that Chrome exited, it still stops and reports the failure. The next start opens Chrome again with its tabs. Under systemd, the unit's `KillMode` decides whether Chrome gets that clean close; see [Development](development.md#chrome-shutdown-under-systemd).
 - **Without the service.** Chrome reaches the network only through the service's proxy, so while no service runs, new requests cannot get out. Pages already loaded, cached content and local pages can still show. The proxy is not a full egress guarantee; the host or container firewall stays the boundary.
 - **Tab limit.** `maxTabs` replaces the four-browser limit and idle expiry. See [Configuration](configuration.md).
@@ -55,7 +55,7 @@ With `"profile": "persistent"`, the default, every chat works in one Chrome with
 
 ### Starting Chrome in the background
 
-The service does not wait for a request to start Chrome. When a start fails, it tries again by itself while it holds the profile lock, and stops trying when the service stops (`scheduleRetry` in `src/shared-browser.js`):
+The service does not wait for a request to start Chrome. When a start fails, it tries again by itself once its proxy port is bound, and stops trying when the service stops (`scheduleRetry` in `src/shared-browser.js`):
 
 - **Chrome missing.** Every 10 seconds (`RETRY_MISSING_MS`), so a Chrome installed later starts within about 10 seconds, without a request or a restart. In a Windows test, Chrome ran 7.3 to 8.4 seconds after its file appeared.
 - **Chrome there but failing.** After 10 seconds, then doubling each time up to 5 minutes (`RETRY_FIRST_MS`, `RETRY_MAX_MS`).
@@ -68,7 +68,7 @@ A package manager can replace Chrome's files under the running Chrome, after whi
 
 1. **Detect.** Every 60 seconds it checks the running Chrome. On Linux, the process's `/proc/<pid>/exe` link ends in `(deleted)` once its file was replaced. On other systems, when the file on disk changed, it compares the version on disk with the running one (the Windows version resource, `--version` on macOS). `service.log` gets a line saying Chrome changed on disk and restarts once the update has finished.
 2. **Wait for the update to finish.** Every 5 seconds it checks that the file has not changed for 30 seconds and, on Linux, that no `dpkg`, `apt`, `apt-get` or running `unattended-upgrade` process is left. The idle `unattended-upgrade-shutdown` waiter does not count. It waits at most 10 minutes.
-3. **Wait for a quiet moment.** It then waits until no agent action runs and nobody holds control, at most another 10 minutes (`RESTART_IDLE_WAIT_MS` in `src/shared-browser.js`).
+3. **Wait for a quiet moment.** It then waits until no agent action runs and nobody clicked, typed or pasted in the panel for 60 seconds, at most another 10 minutes (`VIEWER_INPUT_QUIET_MS` in `src/browser-manager.js`, `RESTART_IDLE_WAIT_MS` in `src/shared-browser.js`). Merely holding control does not delay it.
 4. **Restart.** It closes Chrome with `Browser.close`, starts it again with `--restore-last-session`, and the tabs go back to their chats as after any restart.
 
 `status.json` shows it under `upgrade` (`detectedAt`, `restartedAt`, `from`, `to`) and the Chrome state as `restarting`. In a Linux test (WSL), a reinstall of Chrome under a running browser was detected at the next 60-second check and Chrome was back 30 seconds later, about 86 seconds in all, with the tabs back in their chats.
@@ -77,7 +77,7 @@ A changed `chromePath` uses the same controlled restart, without the waits for t
 
 ### Status file and log
 
-With the saved profile, the service writes two files into its data folder once it holds the profile lock, so a person or a shell agent can check on it without OpenChamber's login.
+With the saved profile, the service writes two files into its data folder once its proxy port is bound, so a person or a shell agent can check on it without OpenChamber's login.
 
 **`status.json`** (`src/status-file.js`) is written about 1 second after something changes, at least every 60 seconds, and once when the service stops. It is replaced atomically, so a reader never sees half a file.
 
@@ -85,17 +85,18 @@ With the saved profile, the service writes two files into its data folder once i
 | --- | --- |
 | `version`, `updatedAt` | Extension version, time of this write |
 | `service` | `pid`, `startedAt` |
-| `chrome` | `pid`, `cdpUrl` (Chrome's DevTools address, `http://127.0.0.1:<port>`, while it runs; see [Scripts](#scripts-on-the-same-chrome)), `version`, `binary`, `startedAt`, `state` (`stopped`, `starting`, `running`, `missing`, `failed`, `restarting`), `previousExitType` |
+| `chrome` | `pid`, `cdpUrl` (Chrome's DevTools address, `http://127.0.0.1:<port>`, while it runs; see [Scripts](#scripts-on-the-same-chrome)), `version`, `binary` (the real executable, not a symlink or wrapper script), `startedAt`, `state` (`stopped`, `starting`, `running`, `missing`, `failed`, `restarting`), `previousExitType` |
 | `lastLaunchError` | `at`, `message` of the last failed start; kept after a later success as history |
 | `config` | `path`, `loadedAt`, `valid`, `error`, `restartNeeded` (`"profile"`, `"profileDir"` while such a change waits for a restart), `allowedOrigins`, `allowedNetworks`, `discoverDevServers`, `maxTabs` |
-| `recentDenials` | The proxy's last 20 refused requests, newest first: `at`, `scheme`, `host`, `port`, `origin`, `reason`, `grantable` |
+| `recentDenials` | The proxy's last 20 refused requests, newest first: `at`, `scheme`, `host`, `port`, `origin`, `reason`, `grantable`, `address` (where the name resolved). Chrome's retries of the same origin within 2 seconds count once |
+| `viewer` | `attached` (a panel is streaming the picture or was seen in the last 15 seconds), `lastInputAt` (the last click, key, text or paste from the panel) |
 | `tabs` | `total`, `maxTabs`, `byChat` (`directory`, `sessionId`, `tabs`), `unassigned` |
 | `memory` | `pssBytes`: Chrome's memory, read as for [Work Status](#work-status), on Linux and macOS; `null` elsewhere |
 | `upgrade` | The last Chrome upgrade restart, or `null` |
 
 `chrome.previousExitType` is Chrome's own record of how it last stopped (`profile.exit_type` in the profile's `Default/Preferences`), read before each launch; it is not read when the service takes over a running Chrome. `Normal` follows a clean stop, `SessionEnded` a Chrome that got `SIGTERM` directly, and `Crashed` a hard kill.
 
-**`service.log`** (`src/service-log.js`) gets one timestamped line per event: service start and stop, Chrome launched, taken over, exited or restarted with the reason, `chrome: previous exit <type>`, each new launch error once per distinct message, "Needs setup" shown or cleared, a Chrome upgrade, config loaded, reloaded or refused, `chromePath` and `maxTabs` changes, and refused addresses at most once a minute per origin. At 1 MiB it moves to `service.log.1`, replacing the older one. Lines from before the lock wait in memory and are dropped if this service never gets the lock, so a second copy of the service does not write into the first one's log.
+**`service.log`** (`src/service-log.js`) gets one timestamped line per event: service start and stop, Chrome launched, taken over, exited or restarted with the reason, `chrome: previous exit <type>`, each new launch error once per distinct message, "Needs setup" shown or cleared, a Chrome upgrade, config loaded, reloaded or refused, `chromePath` and `maxTabs` changes, and refused addresses with the resolved address and the config's load time, at most 10 lines a minute with a count of the rest. At 1 MiB it moves to `service.log.1`, replacing the older one. Lines from before the proxy port is bound wait in memory and are dropped if this service never binds it, so a second copy of the service does not write into the first one's log.
 
 Temporary profiles write neither file.
 
@@ -161,7 +162,7 @@ Chrome saves every download into the service's downloads folder: `downloads/` in
 - **In the panel.** The downloads button in the toolbar lists the chat's downloads with progress, and a running one can be cancelled.
 - **To your device.** A panel cannot save files to the viewer's device, so **Save to project** copies the file into the chat's project folder `downloads/`, adding ` (1)`, ` (2)` and so on before the extension when the name is taken. Then get it from OpenChamber's Files view with **Download**. That last step is not yet tried on the desktop app or a phone.
 - **For the agent.** An action that started a download lists it under `downloadsStarted`, and `browser.snapshot` lists up to 10 recent ones under `downloads`. Each entry has the name, state and bytes received so far; once the download is complete, also the total size and the path on the server (`src/browser-runtime.js`, `agentDownloadNote`).
-- **Limits.** Kept for `downloadsMaxAgeDays` and up to `downloadsMaxBytes` in total ([Configuration](configuration.md)). Downloads still running when Chrome or the service stops are marked interrupted.
+- **Limits.** Kept for `downloadsMaxAgeDays` and up to `downloadsMaxBytes` in total, checked by an hourly sweep that removes the oldest finished ones first ([Configuration](configuration.md)). An unreadable download list is set aside as `index.json.corrupt-<time>` and the list starts empty. Downloads still running when Chrome or the service stops are marked interrupted.
 
 ## Site permissions
 
@@ -193,9 +194,9 @@ The dock above the picture holds:
 
 From OpenChamber 2.7.1 the phone shows the panel, with the picture, as a workspace tab, and the Browser inspector under **More** in the sessions list. The manifest opts both in with `panel.mobile` and `page.mobile`; older hosts ignore the keys.
 
-**Who can use the dock.** The viewer holding control can use the dock while other viewers' docks wait.
+**Who can use the dock.** The viewer holding control can use the dock while other viewers' docks wait. Downloads and site permissions work for anyone who opens the panel; OpenChamber decides who that is. **Paste** needs the viewer in control.
 
-**Stale input is refused.** Every dock command and input batch carries the frame it was made on. One made on a picture of an earlier view (another scope, tab, or DevTools state) is refused instead of landing in the new one.
+**Stale input is refused.** Page input and the dock's page commands carry the frame they were made on; downloads, site permissions, Allow and Paste do not. One made on a picture of an earlier view (another scope, tab, or DevTools state) is refused instead of landing in the new one.
 
 **Typed addresses.** An address typed without a scheme opens over HTTP when it is an IP address or `localhost`, and over HTTPS otherwise.
 

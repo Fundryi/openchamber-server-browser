@@ -3091,7 +3091,7 @@ ${tab.url}`;
   };
   var openSlot = (kind, button2, data) => {
     consoleOpen = false;
-    const sheet = kind === "downloads" ? createDownloadsSheet({ host, scopeId: data.scopeId, generation: data.generation, keptFor: data.keptFor }) : createSiteSheet({ host, origin: data.origin, items: data.items, canChange: data.canChange, generation: data.generation, onReload: () => closeSheet() });
+    const sheet = kind === "downloads" ? createDownloadsSheet({ host, scopeId: data.scopeId, keptFor: data.keptFor }) : createSiteSheet({ host, origin: data.origin, items: data.items, canChange: data.canChange, generation: data.generation, onReload: () => closeSheet() });
     openSheet = { kind, id: sheetId(kind), button: button2, mode: "slot", sheet, origin: data.origin, scopeId: data.scopeId, generation: data.generation };
     if (kind === "downloads") sheet.update(data);
     else void sheet.refresh();

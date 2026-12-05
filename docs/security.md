@@ -23,14 +23,14 @@ With the saved profile, the default, every chat and every viewer uses one Chrome
 ## Downloads and uploads
 
 - **Downloads** go only to `downloads/` in the data folder with the saved profile, or a temporary folder with temporary profiles, removed after `downloadsMaxAgeDays` or past `downloadsMaxBytes` ([Configuration](configuration.md)). **Save to project** copies a file into the chat's project folder `downloads/`, with a numbered name when the name is taken, from the panel only, not from an agent action.
-- **Uploads** come only from the viewer in control, through the panel's file picker, into `uploads/` in the data folder. Each upload holds at most 100 files and `maxUploadBytes` (default 52,428,800 bytes); all waiting uploads together at most 400 files and four times `maxUploadBytes`. Files are deleted when the tab loads another document or closes, after one hour, or when the service stops, and a new start removes leftovers.
+- **Uploads** come only from the viewer in control, through the panel's file picker, into `uploads/` in the data folder. Each upload holds at most 100 files and `maxUploadBytes` (default 52,428,800 bytes). Files are deleted when the tab loads another document or closes, after one hour, or when the service stops, and a new start removes leftovers.
 - **Agents** cannot upload files (OpenChamber refuses `browser.upload` for providers) and cannot change site permissions; they get download names, sizes and server paths in their action results.
 
 ## Scopes and viewers
 
 With temporary profiles, each project/chat pair gets its own Chrome process and temporary profile. In both modes, agent calls without both fields fail closed instead of reusing another chat's browser or tabs.
 
-The visible scope is one selection shared by every viewer. It is a convenience view, not an authorization boundary between mutually untrusted viewers. Only the viewer holding control can use the dock, and input or a dock command made on a picture of an earlier view is refused. Typing from the dock's keyboard button is narrower still: it needs that viewer to hold control, since the text lands wherever the page's focus is. Work Status's **Close** is different: anyone who can see the section can stop a project's browser after a confirming second click, even while another viewer holds control.
+The visible scope is one selection shared by every viewer. It is a convenience view, not an authorization boundary between mutually untrusted viewers. Only the viewer holding control can use the dock, and input or a dock command made on a picture of an earlier view is refused. Downloads (Save to project, Remove, Cancel) and site permissions are not tied to control: anyone who can open the panel can use them, and OpenChamber decides who that is. **Allow** on a blocked row adds that tab's blocked origin to `config.json` and reloads the tab, which needs the browser idle or the viewer in control; agents have no route to it. Typing from the dock's keyboard button and **Paste** are narrower still: they need that viewer to hold control, since the text lands wherever the page's focus is. Work Status's **Close** is different: anyone who can see the section can stop a project's browser after a confirming second click, even while another viewer holds control.
 
 ## Chrome DevTools
 

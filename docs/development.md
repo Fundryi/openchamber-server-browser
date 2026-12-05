@@ -32,7 +32,7 @@ The bundles are committed, because Git installations use them as they are. Rebui
 | `src/surface.js` | Screencast frames and viewer input |
 | `src/browser-actions.js` | The agent's `browser.*` actions |
 | `src/chrome-process.js` | Launching Chrome: executable, profile, User-Agent |
-| `src/shared-browser.js`, `src/persistent-chrome.js` | The saved-profile Chrome: start, adoption, lock, restore, graceful stop |
+| `src/shared-browser.js`, `src/persistent-chrome.js` | The saved-profile Chrome: start, adoption, proxy port, restore, graceful stop |
 | `src/downloads.js`, `src/uploads.js`, `src/permissions.js` | Downloads, uploads from the viewer, site permissions |
 | `src/setup-notice.js`, `src/agent-instructions.js` | The "Needs setup" message on the extension's page, the text agents read |
 | `src/context-menu.js` | The viewer menu drawn inside pages |
@@ -57,7 +57,7 @@ The automated suite runs real Chrome where it can.
 | The service | Authentication and protocol validation, private-address policy, origin grants and discovery, and cancellation. |
 | Browser actions and shared input | Every action and shared input against real pages: keyboard layouts, dragging, multi-click selection, trusted and covered clicks, page dialogs, copying, the viewer menu, tabs and popups, loading state, viewports at the viewer's pixel ratio, and crash recovery. |
 | Scopes and guards | Temporary-profile cleanup, scope isolation, fail-closed unknown context, stale-frame and generation guards, and the scope bound. |
-| Saved profile | Logins and tabs kept across service and Chrome restarts, adoption, the single-instance lock, the tab limit, downloads and permission choices kept across restarts, and uploads from the viewer. |
+| Saved profile | Logins and tabs kept across service and Chrome restarts, adoption, a second service stopping on the taken proxy port, the tab limit, downloads and permission choices kept across restarts, and uploads from the viewer. |
 | Inspection | The inspector, and DevTools through their relay and policy. |
 
 Each [release](https://github.com/Fundryi/openchamber-server-browser/releases) records the automated and manual checks behind it. Those include the hosts, platforms, and Chrome versions used, and what was not run.
