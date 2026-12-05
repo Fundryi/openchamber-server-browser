@@ -71,6 +71,7 @@ export const collectStatus = async ({
     lastLaunchError: chrome.lastLaunchError,
     config: safe(sources.config, null),
     recentDenials: safe(sources.denials, []),
+    viewer: safe(sources.viewer, null),
     tabs: {
       total: owners.reduce((sum, owner) => sum + owner.tabs, 0) + unassigned,
       maxTabs: shared.maxTabs ?? null,

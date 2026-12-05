@@ -36,25 +36,22 @@ test('writes service.log only once opened, one line per event, and keeps one rot
   assert.equal(fs.readFileSync(serviceLog.filePath, 'utf8'), current);
 });
 
-test('logs a blocked origin at most once a minute, at most ten denial lines a minute, and keeps a bounded origin list', () => {
+test('logs at most ten denial lines a minute, each with its address and when the config was loaded', () => {
   let clock = 0;
   const lines = [];
-  const denials = createDenialLog({ log: (line) => lines.push(line), now: () => clock, maxOrigins: 5 });
-  const deny = (origin) => denials.record({ origin, reason: 'private address' });
+  const denials = createDenialLog({ log: (line) => lines.push(line), now: () => clock, configLoadedAt: () => Date.UTC(2026, 0, 2, 3, 4, 5) });
+  const deny = (origin) => denials.record({ origin, reason: 'private address', address: '192.0.2.9' });
 
   deny('http://192.0.2.1');
-  deny('http://192.0.2.1');
-  assert.deepEqual(lines, ['proxy: denied http://192.0.2.1 (private address)']);
+  assert.deepEqual(lines, ['proxy: denied http://192.0.2.1 (private address, 192.0.2.9; config loaded 2026-01-02T03:04:05.000Z)']);
 
   for (let index = 2; index <= 14; index += 1) deny(`http://192.0.2.${index}`);
   assert.equal(lines.length, 10);
-  assert.ok(denials.origins <= 5);
 
   clock += 60_000;
   deny('http://192.0.2.1');
   assert.equal(lines[10], '4 more denials suppressed');
-  assert.equal(lines[11], 'proxy: denied http://192.0.2.1 (private address)');
-  assert.equal(denials.origins, 1);
+  assert.match(lines[11], /^proxy: denied http:\/\/192\.0\.2\.1 /);
 });
 
 test('status.json says whether Chrome runs, with which config, and why its last launch failed', async (context) => {
@@ -89,6 +86,7 @@ test('status.json says whether Chrome runs, with which config, and why its last 
         sources: {
           config: () => ({ path: '~/data/config.json', valid: true, allowedOrigins: ['https://app.example'] }),
           denials: () => { throw new Error('not ready'); },
+          viewer: () => ({ attached: true, lastInputAt: '2026-01-02T03:04:00.000Z' }),
         },
       });
     },
@@ -109,6 +107,7 @@ test('status.json says whether Chrome runs, with which config, and why its last 
     lastLaunchError: { at: '2026-01-02T02:59:00.000Z', message: 'Chrome or Chromium was not found.' },
     config: { path: '~/data/config.json', valid: true, allowedOrigins: ['https://app.example'] },
     recentDenials: [],
+    viewer: { attached: true, lastInputAt: '2026-01-02T03:04:00.000Z' },
     tabs: { total: 3, maxTabs: 20, byChat: [{ directory: '/repo', sessionId: 'ses_a', tabs: 2 }], unassigned: 1 },
     memory: { pssBytes: 123_456 },
     upgrade: null,

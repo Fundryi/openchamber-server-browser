@@ -47,10 +47,8 @@ export const createServiceLog = ({ dataDir, maxBytes = SERVICE_LOG_MAX_BYTES, no
 
 export const DENIAL_WINDOW_MS = 60_000;
 export const DENIAL_LINES_PER_WINDOW = 10;
-export const DENIAL_ORIGINS_KEPT = 256;
 
-export const createDenialLog = ({ log, now = Date.now, windowMs = DENIAL_WINDOW_MS, maxLines = DENIAL_LINES_PER_WINDOW, maxOrigins = DENIAL_ORIGINS_KEPT }) => {
-  const loggedAt = new Map();
+export const createDenialLog = ({ log, now = Date.now, windowMs = DENIAL_WINDOW_MS, maxLines = DENIAL_LINES_PER_WINDOW, configLoadedAt = () => null }) => {
   let windowStart = -Infinity;
   let lines = 0;
   let suppressed = 0;
@@ -61,9 +59,6 @@ export const createDenialLog = ({ log, now = Date.now, windowMs = DENIAL_WINDOW_
   };
 
   return {
-    get origins() {
-      return loggedAt.size;
-    },
     record(denial) {
       const at = now();
       if (at - windowStart >= windowMs) {
@@ -71,19 +66,13 @@ export const createDenialLog = ({ log, now = Date.now, windowMs = DENIAL_WINDOW_
         windowStart = at;
         lines = 0;
       }
-      for (const [origin, time] of loggedAt) {
-        if (at - time < windowMs) break;
-        loggedAt.delete(origin);
-      }
-      if (loggedAt.has(denial.origin)) return;
       if (lines >= maxLines) {
         suppressed += 1;
         return;
       }
       lines += 1;
-      loggedAt.set(denial.origin, at);
-      if (loggedAt.size > maxOrigins) loggedAt.delete(loggedAt.keys().next().value);
-      log(`proxy: denied ${denial.origin} (${denial.reason})`);
+      const loadedAt = configLoadedAt();
+      log(`proxy: denied ${denial.origin} (${denial.reason}${denial.address ? `, ${denial.address}` : ''}; config loaded ${loadedAt === null ? 'never' : new Date(loadedAt).toISOString()})`);
     },
     flush,
   };

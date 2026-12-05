@@ -1801,7 +1801,7 @@ test('restarts the saved Chrome for a new chromePath and after an upgrade on dis
   const secondPid = saved.shared.pid;
   assert.notEqual(secondPid, firstPid);
   assert.equal(isProcessAlive(firstPid), false);
-  assert.equal(saved.shared.chromeStatus().binary, alias);
+  assert.equal(saved.shared.chromeStatus().binary, fs.realpathSync(chromePath));
   assert.equal(saved.shared.chromeStatus().state, 'running');
   assert.match(saved.shared.chromeStatus().cdpUrl, /^http:\/\/127\.0\.0\.1:\d+$/);
 
@@ -1820,7 +1820,7 @@ test('restarts the saved Chrome for a new chromePath and after an upgrade on dis
   relaunch.beforeLaunch = () => { void saved.shared.setChromePath(latePath); };
   await assert.rejects(saved.manager.perform('browser.open', { url: `${web.origin.replace('http:', 'https:')}/denied` }, undefined, { directory: '/repo', sessionId: 'ses_a' }), /The tab this open created was closed\.$/);
   probe.deletedPid = secondPid;
-  await waitFor(() => saved.shared.chromeStatus().binary === latePath && saved.shared.ready && tabsBack(), 60_000);
+  await waitFor(() => relaunch.paths.at(-1) === latePath && saved.shared.pid !== secondPid && saved.shared.ready && tabsBack(), 60_000);
   await new Promise((resolve) => setTimeout(resolve, 3_000));
   viewing = false;
   await viewer;

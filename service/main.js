@@ -5060,6 +5060,7 @@ var DEFAULT_IDLE_MS = 5 * 6e4;
 var IDLE_SWEEP_INTERVAL_MS = 6e4;
 var EVICTABLE_AFTER_MS = 6e4;
 var VIEWER_GONE_MS = 15e3;
+var VIEWER_INPUT_QUIET_MS = 6e4;
 var scopeId = ({ directory, sessionId }) => JSON.stringify([directory, sessionId]);
 var UNASSIGNED_ID = scopeId({ directory: "", sessionId: "" });
 var knownScope = (context) => context && typeof context.directory === "string" && context.directory.length > 0 && typeof context.sessionId === "string" && context.sessionId.length > 0;
@@ -5096,6 +5097,7 @@ var createBrowserManager = ({
   let notice = null;
   let performing = 0;
   let viewerSeenAt = -Infinity;
+  let lastInputAt = null;
   const enqueue = (operation) => {
     const pending = operationQueue.catch(() => {
     }).then(operation);
@@ -5289,7 +5291,7 @@ var createBrowserManager = ({
       });
     });
     shared.protect(() => [selected()?.runtime.activeTargetId]);
-    shared.whenIdle?.(() => controller === "none" && performing === 0);
+    shared.whenIdle?.(() => performing === 0 && (lastInputAt === null || now() - lastInputAt >= VIEWER_INPUT_QUIET_MS));
   }
   let sweepTimer = null;
   const sweepIdleScopes = () => enqueue(async () => {
@@ -5621,6 +5623,7 @@ var createBrowserManager = ({
     },
     surfaceInput(events, { viewer = null, frameSeq = null } = {}) {
       viewerSeen();
+      lastInputAt = now();
       controller = "user";
       if (viewer) controllingViewer = viewer;
       return enqueue(async () => {
@@ -5636,6 +5639,7 @@ var createBrowserManager = ({
     // the picture cannot open. It lands where the page's focus is, so only the
     // viewer holding control types; the tap that focused a field took it.
     typeText(events, expectedGeneration, access = {}) {
+      lastInputAt = now();
       return enqueue(async () => {
         if (controller !== "user" || !access.viewer || access.viewer !== controllingViewer) {
           throw new Error("Tap the page to take control, then type");
@@ -5648,6 +5652,7 @@ var createBrowserManager = ({
       });
     },
     pasteText(text2, expectedGeneration, access = {}) {
+      lastInputAt = now();
       return enqueue(async () => {
         if (controller !== "user" || !access.viewer || access.viewer !== controllingViewer) {
           throw new Error(PASTE_NEEDS_FIELD);
@@ -5702,6 +5707,9 @@ var createBrowserManager = ({
     },
     inspectorRequest(captureId, entryId, includeBody) {
       return requireInspectable().runtime.inspector.request(captureId, entryId, includeBody);
+    },
+    viewerStatus() {
+      return { attached: viewerAttached(), lastInputAt: lastInputAt === null ? null : new Date(lastInputAt).toISOString() };
     },
     surfaceClipboard() {
       return enqueue(() => {
@@ -7985,6 +7993,7 @@ Forbidden: ${reason}
 `);
 };
 var DENIALS_KEPT = 20;
+var DENIAL_MERGE_MS = 2e3;
 var DEFAULT_PORTS = { http: 80, https: 443 };
 var denialReason = (decision) => {
   if (!decision.grantable) return decision.reason;
@@ -8021,6 +8030,11 @@ var createPolicyProxy = (policy = {}, { now = Date.now } = {}) => {
   const recordDenial = (target, decision) => {
     const denial = denialOf(target, decision, now);
     if (!denial) return;
+    const previous = denials.find((entry) => entry.origin === denial.origin && denial.at - entry.at < DENIAL_MERGE_MS);
+    if (previous) {
+      previous.at = denial.at;
+      return;
+    }
     denials = [denial, ...denials].slice(0, DENIALS_KEPT);
     for (const listener of [...denialListeners]) {
       try {
@@ -8031,12 +8045,17 @@ var createPolicyProxy = (policy = {}, { now = Date.now } = {}) => {
   };
   const downstreamSockets = /* @__PURE__ */ new Set();
   const upstreamSockets = /* @__PURE__ */ new Set();
+  const upstreamTargets = /* @__PURE__ */ new Map();
   let listening = false;
   let closed2 = false;
   let closePromise = null;
-  const track = (collection, socket) => {
+  const track = (collection, socket, target = null) => {
     collection.add(socket);
-    socket.once("close", () => collection.delete(socket));
+    if (target) upstreamTargets.set(socket, target);
+    socket.once("close", () => {
+      collection.delete(socket);
+      upstreamTargets.delete(socket);
+    });
     return socket;
   };
   const server = http.createServer((request, response) => {
@@ -8083,7 +8102,7 @@ var createPolicyProxy = (policy = {}, { now = Date.now } = {}) => {
         response.writeHead(upstreamResponse.statusCode ?? 502, upstreamResponse.headers);
         upstreamResponse.pipe(response);
       });
-      upstream.on("socket", (socket) => track(upstreamSockets, socket));
+      upstream.on("socket", (socket) => track(upstreamSockets, socket, request.url));
       upstream.on("error", () => {
         if (!response.headersSent) response.writeHead(502, { connection: "close" });
         response.end();
@@ -8113,7 +8132,7 @@ var createPolicyProxy = (policy = {}, { now = Date.now } = {}) => {
         host: decision.address,
         family: decision.family,
         port: decision.port
-      }));
+      }), `https://${request.url}`);
       upstream.once("close", () => client.destroy());
       upstream.once("connect", () => {
         client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
@@ -8142,7 +8161,7 @@ var createPolicyProxy = (policy = {}, { now = Date.now } = {}) => {
         host: decision.address,
         family: decision.family,
         port: decision.port
-      }));
+      }), request.url);
       upstream.once("close", () => client.destroy());
       upstream.once("connect", () => {
         const lines = [`${request.method} ${decision.url.pathname}${decision.url.search} HTTP/${request.httpVersion}`];
@@ -8165,6 +8184,11 @@ var createPolicyProxy = (policy = {}, { now = Date.now } = {}) => {
       const changedAt = policy.grantsChangedAt ?? -Infinity;
       denials = denials.filter((denial) => !denial.grantable || denial.at >= changedAt);
       return denials.map((denial) => ({ ...denial }));
+    },
+    async policyChanged() {
+      await Promise.all([...upstreamTargets].map(async ([socket, target]) => {
+        if (!(await classifyProxyTarget(target, policy)).allowed) socket.destroy();
+      }));
     },
     onDenial(listener) {
       denialListeners.add(listener);
@@ -8938,7 +8962,7 @@ var launchPersistentChrome = async ({ chromePath = null, profileDir, proxyServer
     const result = await probe(endpoint, 5e3);
     const pid = result.pid ?? (child.exitCode === null && child.signalCode === null ? child.pid : null);
     if (pid === null) throw new Error("Chrome reported no browser process id");
-    return { endpoint, version: result.version, pid, binary };
+    return { endpoint, version: result.version, pid, binary: await processBinary(pid) ?? fs5.realpathSync(binary) };
   } catch (error) {
     if (child.exitCode === null && child.signalCode === null) {
       try {
@@ -10021,6 +10045,7 @@ var createSharedBrowser = ({
       return saved.token;
     },
     recentDenials: () => proxy.recentDenials(),
+    policyChanged: () => proxy.policyChanged(),
     onDenial: (listener) => proxy.onDenial(listener),
     get ready() {
       return browser?.ready === true;
@@ -12177,9 +12202,7 @@ var createServiceLog = ({ dataDir, maxBytes = SERVICE_LOG_MAX_BYTES, now = Date.
 };
 var DENIAL_WINDOW_MS = 6e4;
 var DENIAL_LINES_PER_WINDOW = 10;
-var DENIAL_ORIGINS_KEPT = 256;
-var createDenialLog = ({ log, now = Date.now, windowMs = DENIAL_WINDOW_MS, maxLines = DENIAL_LINES_PER_WINDOW, maxOrigins = DENIAL_ORIGINS_KEPT }) => {
-  const loggedAt = /* @__PURE__ */ new Map();
+var createDenialLog = ({ log, now = Date.now, windowMs = DENIAL_WINDOW_MS, maxLines = DENIAL_LINES_PER_WINDOW, configLoadedAt = () => null }) => {
   let windowStart = -Infinity;
   let lines = 0;
   let suppressed = 0;
@@ -12188,9 +12211,6 @@ var createDenialLog = ({ log, now = Date.now, windowMs = DENIAL_WINDOW_MS, maxLi
     suppressed = 0;
   };
   return {
-    get origins() {
-      return loggedAt.size;
-    },
     record(denial) {
       const at = now();
       if (at - windowStart >= windowMs) {
@@ -12198,19 +12218,13 @@ var createDenialLog = ({ log, now = Date.now, windowMs = DENIAL_WINDOW_MS, maxLi
         windowStart = at;
         lines = 0;
       }
-      for (const [origin, time2] of loggedAt) {
-        if (at - time2 < windowMs) break;
-        loggedAt.delete(origin);
-      }
-      if (loggedAt.has(denial.origin)) return;
       if (lines >= maxLines) {
         suppressed += 1;
         return;
       }
       lines += 1;
-      loggedAt.set(denial.origin, at);
-      if (loggedAt.size > maxOrigins) loggedAt.delete(loggedAt.keys().next().value);
-      log(`proxy: denied ${denial.origin} (${denial.reason})`);
+      const loadedAt = configLoadedAt();
+      log(`proxy: denied ${denial.origin} (${denial.reason}${denial.address ? `, ${denial.address}` : ""}; config loaded ${loadedAt === null ? "never" : new Date(loadedAt).toISOString()})`);
     },
     flush
   };
@@ -12286,6 +12300,7 @@ var collectStatus = async ({
     lastLaunchError: chrome.lastLaunchError,
     config: safe(sources.config, null),
     recentDenials: safe(sources.denials, []),
+    viewer: safe(sources.viewer, null),
     tabs: {
       total: owners.reduce((sum, owner) => sum + owner.tabs, 0) + unassigned,
       maxTabs: shared.maxTabs ?? null,
@@ -13339,12 +13354,13 @@ var startService = async ({
             const state = watcher.state();
             return { ...state, loadedAt: state.loadedAt === null ? null : new Date(state.loadedAt).toISOString(), maxTabs: watcher.config.maxTabs };
           },
-          denials: () => shared.recentDenials()
+          denials: () => shared.recentDenials(),
+          viewer: () => browserRuntime.viewerStatus?.() ?? null
         }
       })
     });
     shared.subscribe(statusChanged);
-    denialLog = createDenialLog({ log });
+    denialLog = createDenialLog({ log, configLoadedAt: () => watcher.state().loadedAt });
     shared.onDenial((denial) => {
       denialLog.record(denial);
       statusChanged();
@@ -13366,6 +13382,8 @@ var startService = async ({
   });
   watcher.subscribe((next, previous) => {
     live.apply(next);
+    void shared?.policyChanged().catch(() => {
+    });
     uploads?.setMaxBytes(next.maxUploadBytes);
     downloads?.setLimits({ maxAgeDays: next.downloadsMaxAgeDays, maxBytes: next.downloadsMaxBytes });
     if (JSON.stringify(next.permissions) !== JSON.stringify(previous.permissions)) void permissionStore?.setDefaults(next.permissions);

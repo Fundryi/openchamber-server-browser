@@ -141,11 +141,12 @@ export const startService = async ({
             return { ...state, loadedAt: state.loadedAt === null ? null : new Date(state.loadedAt).toISOString(), maxTabs: watcher.config.maxTabs };
           },
           denials: () => shared.recentDenials(),
+          viewer: () => browserRuntime.viewerStatus?.() ?? null,
         },
       }),
     });
     shared.subscribe(statusChanged);
-    denialLog = createDenialLog({ log });
+    denialLog = createDenialLog({ log, configLoadedAt: () => watcher.state().loadedAt });
     shared.onDenial((denial) => {
       denialLog.record(denial);
       statusChanged();
@@ -169,6 +170,7 @@ export const startService = async ({
   });
   watcher.subscribe((next, previous) => {
     live.apply(next);
+    void shared?.policyChanged().catch(() => {});
     uploads?.setMaxBytes(next.maxUploadBytes);
     downloads?.setLimits({ maxAgeDays: next.downloadsMaxAgeDays, maxBytes: next.downloadsMaxBytes });
     if (JSON.stringify(next.permissions) !== JSON.stringify(previous.permissions)) void permissionStore?.setDefaults(next.permissions);

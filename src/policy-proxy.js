@@ -208,6 +208,7 @@ const denySocket = (socket, reason, status = '403 Forbidden') => {
 };
 
 const DENIALS_KEPT = 20;
+const DENIAL_MERGE_MS = 2_000;
 const DEFAULT_PORTS = { http: 80, https: 443 };
 
 const denialReason = (decision) => {
@@ -249,6 +250,11 @@ export const createPolicyProxy = (policy = {}, { now = Date.now } = {}) => {
   const recordDenial = (target, decision) => {
     const denial = denialOf(target, decision, now);
     if (!denial) return;
+    const previous = denials.find((entry) => entry.origin === denial.origin && denial.at - entry.at < DENIAL_MERGE_MS);
+    if (previous) {
+      previous.at = denial.at;
+      return;
+    }
     denials = [denial, ...denials].slice(0, DENIALS_KEPT);
     for (const listener of [...denialListeners]) {
       try {
@@ -258,13 +264,18 @@ export const createPolicyProxy = (policy = {}, { now = Date.now } = {}) => {
   };
   const downstreamSockets = new Set();
   const upstreamSockets = new Set();
+  const upstreamTargets = new Map();
   let listening = false;
   let closed = false;
   let closePromise = null;
 
-  const track = (collection, socket) => {
+  const track = (collection, socket, target = null) => {
     collection.add(socket);
-    socket.once('close', () => collection.delete(socket));
+    if (target) upstreamTargets.set(socket, target);
+    socket.once('close', () => {
+      collection.delete(socket);
+      upstreamTargets.delete(socket);
+    });
     return socket;
   };
 
@@ -312,7 +323,7 @@ export const createPolicyProxy = (policy = {}, { now = Date.now } = {}) => {
         response.writeHead(upstreamResponse.statusCode ?? 502, upstreamResponse.headers);
         upstreamResponse.pipe(response);
       });
-      upstream.on('socket', (socket) => track(upstreamSockets, socket));
+      upstream.on('socket', (socket) => track(upstreamSockets, socket, request.url));
       upstream.on('error', () => {
         if (!response.headersSent) response.writeHead(502, { connection: 'close' });
         response.end();
@@ -343,7 +354,7 @@ export const createPolicyProxy = (policy = {}, { now = Date.now } = {}) => {
         host: decision.address,
         family: decision.family,
         port: decision.port,
-      }));
+      }), `https://${request.url}`);
       upstream.once('close', () => client.destroy());
       upstream.once('connect', () => {
         client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
@@ -373,7 +384,7 @@ export const createPolicyProxy = (policy = {}, { now = Date.now } = {}) => {
         host: decision.address,
         family: decision.family,
         port: decision.port,
-      }));
+      }), request.url);
       upstream.once('close', () => client.destroy());
       upstream.once('connect', () => {
         const lines = [`${request.method} ${decision.url.pathname}${decision.url.search} HTTP/${request.httpVersion}`];
@@ -395,6 +406,11 @@ export const createPolicyProxy = (policy = {}, { now = Date.now } = {}) => {
       const changedAt = policy.grantsChangedAt ?? -Infinity;
       denials = denials.filter((denial) => !denial.grantable || denial.at >= changedAt);
       return denials.map((denial) => ({ ...denial }));
+    },
+    async policyChanged() {
+      await Promise.all([...upstreamTargets].map(async ([socket, target]) => {
+        if (!(await classifyProxyTarget(target, policy)).allowed) socket.destroy();
+      }));
     },
     onDenial(listener) {
       denialListeners.add(listener);

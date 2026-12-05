@@ -326,3 +326,42 @@ test('takes grants swapped into its policy at once and keeps the newest denials 
   policy.grantsChangedAt = live.policy.grantsChangedAt;
   assert.deepEqual(proxy.recentDenials(), []);
 });
+
+test('cuts open tunnels to an origin that is no longer allowed and merges a retried denial', async (context) => {
+  const upstream = net.createServer(() => {});
+  const upstreamPort = await listen(upstream);
+  context.after(() => close(upstream));
+  const policy = { grants: [
+    { host: '127.0.0.1', port: upstreamPort, protocol: 'https:' },
+    { host: 'localhost', port: upstreamPort, protocol: 'https:' },
+  ] };
+  let clock = 1_000;
+  const proxy = createPolicyProxy(policy, { now: () => clock });
+  const proxyPort = Number((await proxy.listen()).split(':').at(-1));
+  context.after(() => proxy.close());
+  const tunnel = (host) => new Promise((resolve, reject) => {
+    http.request({ host: '127.0.0.1', port: proxyPort, method: 'CONNECT', path: `${host}:${upstreamPort}` })
+      .once('connect', (response, socket) => resolve({ status: response.statusCode, socket }))
+      .once('error', reject)
+      .end();
+  });
+  const removed = await tunnel('127.0.0.1');
+  const kept = await tunnel('localhost');
+  assert.equal(removed.status, 200);
+  assert.equal(kept.status, 200);
+  const removedClosed = new Promise((resolve) => removed.socket.once('close', resolve));
+
+  policy.grants = policy.grants.slice(1);
+  await proxy.policyChanged();
+  await removedClosed;
+  assert.equal(kept.socket.destroyed, false);
+  kept.socket.destroy();
+
+  const denied = await tunnel('127.0.0.1');
+  denied.socket.destroy();
+  clock += 1_500;
+  const retried = await tunnel('127.0.0.1');
+  retried.socket.destroy();
+  assert.equal(denied.status, 403);
+  assert.deepEqual(proxy.recentDenials().map(({ at, origin }) => ({ at, origin })), [{ at: 2_500, origin: `https://127.0.0.1:${upstreamPort}` }]);
+});

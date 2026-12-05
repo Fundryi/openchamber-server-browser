@@ -861,6 +861,7 @@ export const createSharedBrowser = ({
       return saved.token;
     },
     recentDenials: () => proxy.recentDenials(),
+    policyChanged: () => proxy.policyChanged(),
     onDenial: (listener) => proxy.onDenial(listener),
     get ready() {
       return browser?.ready === true;

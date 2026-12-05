@@ -8,6 +8,7 @@ const IDLE_SWEEP_INTERVAL_MS = 60_000;
 // A scope can make room for a new one after this long without activity.
 const EVICTABLE_AFTER_MS = 60_000;
 export const VIEWER_GONE_MS = 15_000;
+export const VIEWER_INPUT_QUIET_MS = 60_000;
 
 const scopeId = ({ directory, sessionId }) => JSON.stringify([directory, sessionId]);
 const UNASSIGNED_ID = scopeId({ directory: '', sessionId: '' });
@@ -60,6 +61,7 @@ export const createBrowserManager = ({
   let notice = null;
   let performing = 0;
   let viewerSeenAt = -Infinity;
+  let lastInputAt = null;
 
   const enqueue = (operation) => {
     const pending = operationQueue.catch(() => {}).then(operation);
@@ -293,7 +295,7 @@ export const createBrowserManager = ({
       if (!scopes.has(id)) void syncScopes().catch(() => {});
     });
     shared.protect(() => [selected()?.runtime.activeTargetId]);
-    shared.whenIdle?.(() => controller === 'none' && performing === 0);
+    shared.whenIdle?.(() => performing === 0 && (lastInputAt === null || now() - lastInputAt >= VIEWER_INPUT_QUIET_MS));
   }
 
   let sweepTimer = null;
@@ -626,6 +628,7 @@ export const createBrowserManager = ({
     },
     surfaceInput(events, { viewer = null, frameSeq = null } = {}) {
       viewerSeen();
+      lastInputAt = now();
       controller = 'user';
       // The host sends input only from the viewer in control, ahead of its control notice.
       if (viewer) controllingViewer = viewer;
@@ -642,6 +645,7 @@ export const createBrowserManager = ({
     // the picture cannot open. It lands where the page's focus is, so only the
     // viewer holding control types; the tap that focused a field took it.
     typeText(events, expectedGeneration, access = {}) {
+      lastInputAt = now();
       return enqueue(async () => {
         if (controller !== 'user' || !access.viewer || access.viewer !== controllingViewer) {
           throw new Error('Tap the page to take control, then type');
@@ -654,6 +658,7 @@ export const createBrowserManager = ({
       });
     },
     pasteText(text, expectedGeneration, access = {}) {
+      lastInputAt = now();
       return enqueue(async () => {
         if (controller !== 'user' || !access.viewer || access.viewer !== controllingViewer) {
           throw new Error(PASTE_NEEDS_FIELD);
@@ -707,6 +712,9 @@ export const createBrowserManager = ({
     },
     inspectorRequest(captureId, entryId, includeBody) {
       return requireInspectable().runtime.inspector.request(captureId, entryId, includeBody);
+    },
+    viewerStatus() {
+      return { attached: viewerAttached(), lastInputAt: lastInputAt === null ? null : new Date(lastInputAt).toISOString() };
     },
     surfaceClipboard() {
       // Nothing to copy while a dialog stops the page; the viewer's clipboard stays.

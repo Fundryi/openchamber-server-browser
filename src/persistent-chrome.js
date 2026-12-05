@@ -271,7 +271,7 @@ export const launchPersistentChrome = async ({ chromePath = null, profileDir, pr
     const result = await probe(endpoint, 5_000);
     const pid = result.pid ?? (child.exitCode === null && child.signalCode === null ? child.pid : null);
     if (pid === null) throw new Error('Chrome reported no browser process id');
-    return { endpoint, version: result.version, pid, binary };
+    return { endpoint, version: result.version, pid, binary: await processBinary(pid) ?? fs.realpathSync(binary) };
   } catch (error) {
     if (child.exitCode === null && child.signalCode === null) {
       try { child.kill('SIGKILL'); } catch {}
