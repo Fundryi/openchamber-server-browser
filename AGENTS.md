@@ -2,6 +2,7 @@
 
 Fork of `JosueGalRe/openchamber-server-browser` (the `upstream` remote). Upstream gives OpenChamber a Chrome that runs on the OpenChamber host, with a live view in a panel where a person can watch the agent and take over. This fork turns it into a real, lasting browser: one Chrome with a saved profile that keeps logins, cookies and site data, stays running, and handles downloads, uploads and site permissions like a normal desktop browser. It is meant for an always-on server without a display. Desktop machines keep using their own real browser through a separate tool and may install this extension as an optional second browser.
 
+- **Finished.** The goal in the plan is met with 0.16.1. From here on, fix only bugs that hurt real use when they are reported. No new features, releases, review rounds or server test rounds for ideas or small findings.
 - Goal, requirements, phases and open questions: `docs/superpowers/specs/2026-12-04-real-browser-design.md`. Read it before any work and keep it current when a decision changes.
 - Status and resume point: `STATE.md`, kept locally and never committed. Update it after every meaningful step.
 - Private context (machines, decisions with reasons, the chat transcript that started this project): `CLAUDE.local.md` and `local/`, both never committed.

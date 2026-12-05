@@ -216,3 +216,8 @@ The first install on an always-on Linux server produced a backlog (kept outside 
 - Measured cause of the lag: bytes per frame. The capture followed the viewer's rounded pixel ratio (a 150% display became 2x), so a fixed 1440x900 page went out as 2880x1800 JPEGs of about 500 kB although the panel showed it smaller; the viewer's decode and draw took only 9 to 20 ms. OpenChamber sends one frame per viewer until it is drawn, so frame size and link speed set the frame rate.
 - Decision: frames are bounded to the panel's device pixels (`Page.startScreencast` `maxWidth`/`maxHeight`), the page keeps its pixel ratio, page JPEG quality is 55 (DevTools 90), and input is mapped with the scale of the frame the viewer drew.
 - Not done, on purpose: an adaptive "light" mode for slow links, and video streaming (WebRTC/H.264 needs a virtual desktop and an encoder stack). Revisit only if the phone is still too slow in real use.
+
+## 13. Finish line
+
+- 0.16.1 is the last planned release. Everything in sections 1 to 12 is built and passed on the always-on server: saved profile and logins, downloads, uploads, site permissions, live config, status and log, clean restarts and Chrome upgrades, scripts over `chrome.cdpUrl`, the lighter live view, and idle tabs.
+- From here on only bugs that hurt real use are fixed, when they are reported. Small findings such as extra logging are not built.
