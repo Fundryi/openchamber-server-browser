@@ -195,13 +195,15 @@ export const closeChrome = async ({ endpoint, pid, profileDir }, timeoutMs = 10_
   const deadline = Date.now() + timeoutMs;
   const left = () => Math.max(0, deadline - Date.now());
   const gracefulMs = Math.max(0, timeoutMs - FORCE_STOP_SHARE_MS);
+  let closed = false;
   try {
     const cdp = await connectCdp(endpoint, { commandTimeoutMs: Math.max(1, Math.min(2_000, gracefulMs)), handshakeTimeoutMs: Math.max(1, Math.min(2_000, gracefulMs)) });
-    await cdp.send('Browser.close').catch(() => {});
+    closed = await cdp.send('Browser.close').then(() => true, () => false);
     cdp.close();
   } catch {}
-  if (await waitUntilGone(pid, Math.max(0, left() - FORCE_STOP_SHARE_MS))) return true;
-  return forceStop(pid, { profileDir }, left());
+  if (await waitUntilGone(pid, Math.max(0, left() - FORCE_STOP_SHARE_MS))) return closed ? 'closed through DevTools' : 'exited after DevTools did not answer';
+  if (!await forceStop(pid, { profileDir }, left())) return false;
+  return process.platform === 'win32' ? 'stopped with taskkill' : 'stopped with SIGKILL';
 };
 
 export const adoptChrome = async (identity, timeoutMs = 3_000) => {
@@ -254,8 +256,10 @@ export const launchPersistentChrome = async ({ chromePath = null, profileDir, pr
   });
   child.unref();
   let exitError = null;
+  let ended = null;
   child.once('error', (error) => { exitError = new Error(`Chrome failed to spawn: ${error.message}`); });
   child.once('exit', (code, signal) => {
+    ended = { code, signal };
     if (process.platform === 'win32' && code === 0) return;
     exitError ??= new Error(`Chrome exited during startup (code ${code ?? 'null'}, signal ${signal ?? 'none'})`);
   });
@@ -271,7 +275,7 @@ export const launchPersistentChrome = async ({ chromePath = null, profileDir, pr
     const result = await probe(endpoint, 5_000);
     const pid = result.pid ?? (child.exitCode === null && child.signalCode === null ? child.pid : null);
     if (pid === null) throw new Error('Chrome reported no browser process id');
-    return { endpoint, version: result.version, pid, binary: await processBinary(pid) ?? fs.realpathSync(binary) };
+    return { endpoint, version: result.version, pid, binary: await processBinary(pid) ?? fs.realpathSync(binary), exit: () => (child.pid === pid ? ended : null) };
   } catch (error) {
     if (child.exitCode === null && child.signalCode === null) {
       try { child.kill('SIGKILL'); } catch {}

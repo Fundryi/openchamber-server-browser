@@ -8855,15 +8855,16 @@ var closeChrome = async ({ endpoint, pid, profileDir }, timeoutMs = 1e4) => {
   const deadline = Date.now() + timeoutMs;
   const left = () => Math.max(0, deadline - Date.now());
   const gracefulMs = Math.max(0, timeoutMs - FORCE_STOP_SHARE_MS);
+  let closed2 = false;
   try {
     const cdp = await connectCdp(endpoint, { commandTimeoutMs: Math.max(1, Math.min(2e3, gracefulMs)), handshakeTimeoutMs: Math.max(1, Math.min(2e3, gracefulMs)) });
-    await cdp.send("Browser.close").catch(() => {
-    });
+    closed2 = await cdp.send("Browser.close").then(() => true, () => false);
     cdp.close();
   } catch {
   }
-  if (await waitUntilGone(pid, Math.max(0, left() - FORCE_STOP_SHARE_MS))) return true;
-  return forceStop(pid, { profileDir }, left());
+  if (await waitUntilGone(pid, Math.max(0, left() - FORCE_STOP_SHARE_MS))) return closed2 ? "closed through DevTools" : "exited after DevTools did not answer";
+  if (!await forceStop(pid, { profileDir }, left())) return false;
+  return process.platform === "win32" ? "stopped with taskkill" : "stopped with SIGKILL";
 };
 var adoptChrome = async (identity, timeoutMs = 3e3) => {
   const endpoint = await readEndpoint(identity.profileDir);
@@ -8914,10 +8915,12 @@ var launchPersistentChrome = async ({ chromePath = null, profileDir, proxyServer
   });
   child.unref();
   let exitError = null;
+  let ended = null;
   child.once("error", (error) => {
     exitError = new Error(`Chrome failed to spawn: ${error.message}`);
   });
   child.once("exit", (code, signal) => {
+    ended = { code, signal };
     if (process.platform === "win32" && code === 0) return;
     exitError ??= new Error(`Chrome exited during startup (code ${code ?? "null"}, signal ${signal ?? "none"})`);
   });
@@ -8933,7 +8936,7 @@ var launchPersistentChrome = async ({ chromePath = null, profileDir, proxyServer
     const result = await probe(endpoint, 5e3);
     const pid = result.pid ?? (child.exitCode === null && child.signalCode === null ? child.pid : null);
     if (pid === null) throw new Error("Chrome reported no browser process id");
-    return { endpoint, version: result.version, pid, binary: await processBinary(pid) ?? fs5.realpathSync(binary) };
+    return { endpoint, version: result.version, pid, binary: await processBinary(pid) ?? fs5.realpathSync(binary), exit: () => child.pid === pid ? ended : null };
   } catch (error) {
     if (child.exitCode === null && child.signalCode === null) {
       try {
@@ -9338,6 +9341,7 @@ var createSharedBrowser = ({
   let browser = null;
   let stopping = false;
   let startPromise = null;
+  let stopPromise = null;
   let closed2 = false;
   let finished = false;
   let lastError = null;
@@ -9718,7 +9722,6 @@ var createSharedBrowser = ({
   const lost = (current) => {
     if (browser !== current) return;
     if (!current.stopping) log(`Chrome (PID ${current.pid}) exited or its connection closed; starting it again`);
-    else log(`Chrome (PID ${current.pid}) stopped`);
     if (chromeState !== "restarting") setChromeState(current.stopping ? "stopped" : "starting");
     clearInterval(exitPoll);
     exitPoll = null;
@@ -9739,7 +9742,17 @@ var createSharedBrowser = ({
     }, RESTART_DELAY_MS);
     restartTimer.unref?.();
   };
+  const logStopped = (current, how) => {
+    const ended = current.exit?.();
+    const detail = [
+      typeof how === "string" ? how : null,
+      ended ? ended.signal ? `signal ${ended.signal}` : `exit code ${ended.code}` : null
+    ].filter(Boolean).join(", ");
+    log(`Chrome (PID ${current.pid}) stopped${detail ? ` (${detail})` : ""}`);
+  };
   const start = async () => {
+    await stopPromise?.catch(() => {
+    });
     await bindProxy();
     await onProxyBound?.();
     if (closed2) throw new Error("The browser is shutting down");
@@ -9771,7 +9784,7 @@ var createSharedBrowser = ({
       const { defaultBrowserContextId } = await cdp.send("Target.getBrowserContexts");
       if (typeof defaultBrowserContextId !== "string") throw new Error("This Chrome does not report its default browser context; update Chrome");
       const wsPath = new URL(live.endpoint).pathname;
-      const current = { endpoint: live.endpoint, pid: live.pid, wsPath, defaultContextId: defaultBrowserContextId, cdp, profileDir, stopping: false };
+      const current = { endpoint: live.endpoint, pid: live.pid, exit: live.exit, wsPath, defaultContextId: defaultBrowserContextId, cdp, profileDir, stopping: false };
       hold();
       try {
         browser = current;
@@ -9842,23 +9855,30 @@ var createSharedBrowser = ({
     });
     return startPromise;
   };
-  const stopCurrent = async (timeoutMs) => {
-    await startPromise?.catch(() => {
+  const stopCurrent = (timeoutMs) => {
+    stopPromise ??= (async () => {
+      await startPromise?.catch(() => {
+      });
+      const current = browser;
+      if (!current) return true;
+      current.stopping = true;
+      stopping = true;
+      await flush().catch(() => {
+      });
+      const how = await stopChrome(current, timeoutMs);
+      if (!how) {
+        current.stopping = false;
+        stopping = false;
+        log(`Chrome (PID ${current.pid}) did not confirm that it stopped; it keeps running`);
+        return false;
+      }
+      logStopped(current, how);
+      lost(current);
+      return true;
+    })().finally(() => {
+      stopPromise = null;
     });
-    const current = browser;
-    if (!current) return true;
-    current.stopping = true;
-    stopping = true;
-    await flush().catch(() => {
-    });
-    if (!await stopChrome(current, timeoutMs)) {
-      current.stopping = false;
-      stopping = false;
-      log(`Chrome (PID ${current.pid}) did not confirm that it stopped; it keeps running`);
-      return false;
-    }
-    lost(current);
-    return true;
+    return stopPromise;
   };
   const stopApplyingPermissions = permissionStore?.onApply(async (decision) => {
     if (!browser?.cdp.isOpen) return false;
@@ -10106,9 +10126,10 @@ var createSharedBrowser = ({
           stopping = true;
           await flush().catch(() => {
           });
-          if (!await stopChrome(current, left())) {
+          const how = await stopChrome(current, left());
+          if (!how) {
             failure = new Error(`Chrome (PID ${current.pid}) did not confirm that it stopped within ${Math.round((deadline - CLOSE_RESERVE_MS - closeStarted) / 100) / 10} s`);
-          }
+          } else logStopped(current, how);
         }
       }
       clearInterval(exitPoll);

@@ -208,6 +208,7 @@ export const createSharedBrowser = ({
   let browser = null;
   let stopping = false;
   let startPromise = null;
+  let stopPromise = null;
   let closed = false;
   let finished = false;
   let lastError = null;
@@ -599,7 +600,6 @@ export const createSharedBrowser = ({
   const lost = (current) => {
     if (browser !== current) return;
     if (!current.stopping) log(`Chrome (PID ${current.pid}) exited or its connection closed; starting it again`);
-    else log(`Chrome (PID ${current.pid}) stopped`);
     if (chromeState !== 'restarting') setChromeState(current.stopping ? 'stopped' : 'starting');
     clearInterval(exitPoll);
     exitPoll = null;
@@ -619,7 +619,17 @@ export const createSharedBrowser = ({
     restartTimer.unref?.();
   };
 
+  const logStopped = (current, how) => {
+    const ended = current.exit?.();
+    const detail = [
+      typeof how === 'string' ? how : null,
+      ended ? (ended.signal ? `signal ${ended.signal}` : `exit code ${ended.code}`) : null,
+    ].filter(Boolean).join(', ');
+    log(`Chrome (PID ${current.pid}) stopped${detail ? ` (${detail})` : ''}`);
+  };
+
   const start = async () => {
+    await stopPromise?.catch(() => {});
     await bindProxy();
     await onProxyBound?.();
     if (closed) throw new Error('The browser is shutting down');
@@ -651,7 +661,7 @@ export const createSharedBrowser = ({
       const { defaultBrowserContextId } = await cdp.send('Target.getBrowserContexts');
       if (typeof defaultBrowserContextId !== 'string') throw new Error('This Chrome does not report its default browser context; update Chrome');
       const wsPath = new URL(live.endpoint).pathname;
-      const current = { endpoint: live.endpoint, pid: live.pid, wsPath, defaultContextId: defaultBrowserContextId, cdp, profileDir, stopping: false };
+      const current = { endpoint: live.endpoint, pid: live.pid, exit: live.exit, wsPath, defaultContextId: defaultBrowserContextId, cdp, profileDir, stopping: false };
       hold();
       try {
         browser = current;
@@ -725,21 +735,26 @@ export const createSharedBrowser = ({
     return startPromise;
   };
 
-  const stopCurrent = async (timeoutMs) => {
-    await startPromise?.catch(() => {});
-    const current = browser;
-    if (!current) return true;
-    current.stopping = true;
-    stopping = true;
-    await flush().catch(() => {});
-    if (!await stopChrome(current, timeoutMs)) {
-      current.stopping = false;
-      stopping = false;
-      log(`Chrome (PID ${current.pid}) did not confirm that it stopped; it keeps running`);
-      return false;
-    }
-    lost(current);
-    return true;
+  const stopCurrent = (timeoutMs) => {
+    stopPromise ??= (async () => {
+      await startPromise?.catch(() => {});
+      const current = browser;
+      if (!current) return true;
+      current.stopping = true;
+      stopping = true;
+      await flush().catch(() => {});
+      const how = await stopChrome(current, timeoutMs);
+      if (!how) {
+        current.stopping = false;
+        stopping = false;
+        log(`Chrome (PID ${current.pid}) did not confirm that it stopped; it keeps running`);
+        return false;
+      }
+      logStopped(current, how);
+      lost(current);
+      return true;
+    })().finally(() => { stopPromise = null; });
+    return stopPromise;
   };
 
   const stopApplyingPermissions = permissionStore?.onApply(async (decision) => {
@@ -988,9 +1003,10 @@ export const createSharedBrowser = ({
           current.stopping = true;
           stopping = true;
           await flush().catch(() => {});
-          if (!await stopChrome(current, left())) {
+          const how = await stopChrome(current, left());
+          if (!how) {
             failure = new Error(`Chrome (PID ${current.pid}) did not confirm that it stopped within ${Math.round((deadline - CLOSE_RESERVE_MS - closeStarted) / 100) / 10} s`);
-          }
+          } else logStopped(current, how);
         }
       }
       clearInterval(exitPoll);
