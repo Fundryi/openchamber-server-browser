@@ -35,7 +35,7 @@ test('reads config.json from the data folder before the extension folder, and na
 test('defaults to no private origin grants', () => {
   const config = parseConfig({});
 
-  assert.deepEqual(config, { chromePath: null, allowedOrigins: [], allowedNetworks: [], discoverDevServers: false, profile: 'persistent', maxTabs: 20, maxUploadBytes: 50 * 1024 * 1024, downloadsMaxAgeDays: 7, downloadsMaxBytes: 2 * 1024 ** 3, permissions: {} });
+  assert.deepEqual(config, { chromePath: null, allowedOrigins: [], allowedNetworks: [], discoverDevServers: false, profile: 'persistent', profileDir: null, maxTabs: 20, maxUploadBytes: 50 * 1024 * 1024, downloadsMaxAgeDays: 7, downloadsMaxBytes: 2 * 1024 ** 3, permissions: {} });
   assert.deepEqual(originGrants(config.allowedOrigins), []);
   assert.equal(parseConfig({ maxUploadBytes: 1_000 }).maxUploadBytes, 1_000);
   assert.throws(() => parseConfig({ maxUploadBytes: 0 }), /maxUploadBytes/);
@@ -48,6 +48,10 @@ test('takes a temporary or persistent profile and a bounded tab limit', () => {
   assert.equal(parseConfig({ profile: 'temporary' }).profile, 'temporary');
   assert.equal(parseConfig({ maxTabs: 5 }).maxTabs, 5);
   assert.throws(() => parseConfig({ profile: 'shared' }), /config\.profile must be/);
+  assert.equal(parseConfig({ profileDir: '~/browser-profile' }).profileDir, path.join(os.homedir(), 'browser-profile'));
+  assert.equal(parseConfig({ profileDir: path.join(os.tmpdir(), 'p', '..', 'profile') }).profileDir, path.join(os.tmpdir(), 'profile'));
+  assert.throws(() => parseConfig({ profileDir: 'relative/profile' }), /config\.profileDir must be an absolute path/);
+  assert.throws(() => parseConfig({ profileDir: '' }), /config\.profileDir must be a non-empty path/);
   for (const maxTabs of [0, 1.5, '5', 501]) assert.throws(() => parseConfig({ maxTabs }), /config\.maxTabs must be/);
 });
 
@@ -158,7 +162,7 @@ test('applies config.json changes live, keeps the last good config when the file
 
   const cleared = next((listener) => watcher.onError(listener));
   change = next((listener) => watcher.subscribe(listener));
-  replace(dataPath, JSON.stringify({ allowedNetworks: [{ cidr: '10.0.0.0/8', ports: [443] }], profile: 'temporary' }));
+  replace(dataPath, JSON.stringify({ allowedNetworks: [{ cidr: '10.0.0.0/8', ports: [443] }], profile: 'temporary', profileDir: '~/browser-profile' }));
   assert.equal(await cleared, null);
   assert.equal((await change).configPath, dataPath);
   assert.equal(live.policy.devServerGrants, null);
@@ -167,7 +171,7 @@ test('applies config.json changes live, keeps the last good config when the file
   assert.equal(state.path, dataPath);
   assert.equal(state.valid, true);
   assert.equal(state.error, null);
-  assert.deepEqual(state.restartNeeded, ['profile']);
+  assert.deepEqual(state.restartNeeded, ['profile', 'profileDir']);
   assert.deepEqual(state.allowedOrigins, []);
   assert.deepEqual(state.allowedNetworks, [{ cidr: '10.0.0.0/8', ports: [[443, 443]] }]);
   assert.equal(state.discoverDevServers, false);

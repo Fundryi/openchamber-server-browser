@@ -16,7 +16,7 @@ const describe = (text, where) => {
   if (/^(Chrome failed to spawn|Chrome exited during startup|Timed out waiting for Chrome DevTools readiness)/.test(text)) {
     return `Chrome did not start (${text.replace(/;.*$/, '')}). Start it once by hand to see why, or set chromePath in ${where}.`;
   }
-  if (/^config\.profile changed/.test(text)) return `Restart the extension to switch the profile mode set in ${where}.`;
+  if (/^config\.profile( or config\.profileDir)? changed/.test(text)) return `Restart the extension to use the profile settings in ${where}.`;
   if (/^(Invalid JSON in |config\.)/.test(text)) return `Fix ${where}: ${text.replace(/^Invalid JSON in .*?\.json: /, 'invalid JSON, ')}`;
   return null;
 };

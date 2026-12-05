@@ -156,6 +156,7 @@ export const ANOTHER_INSTANCE_MESSAGE = 'Another instance of the server browser 
 export const createSharedBrowser = ({
   chromePath = null,
   dataDir,
+  profileDir: configuredProfileDir = null,
   allowedOrigins = [],
   allowedNetworks = [],
   configPath = null,
@@ -181,7 +182,7 @@ export const createSharedBrowser = ({
   if (typeof dataDir !== 'string' || dataDir.length === 0) {
     throw new Error('The saved browser profile needs OPENCHAMBER_SERVICE_DATA_DIR. Run the service from OpenChamber, or set "profile": "temporary" in config.json.');
   }
-  const profileDir = path.join(dataDir, 'chrome-profile');
+  const profileDir = configuredProfileDir ?? path.join(dataDir, 'chrome-profile');
   const statePath = path.join(dataDir, 'browser-state.json');
   const proxyPolicy = Object.assign(policy ?? {
     grants: [...originGrants(allowedOrigins), ...networkGrants(allowedNetworks)],
@@ -871,6 +872,7 @@ export const createSharedBrowser = ({
       const running = browser?.ready === true;
       return {
         pid: running ? browser.pid : null,
+        cdpUrl: running ? `http://127.0.0.1:${new URL(browser.endpoint).port}` : null,
         version: running ? chromeInfo?.version ?? null : null,
         binary: running ? chromeInfo?.binary ?? null : guessBinary(chromePath),
         startedAt: running ? chromeInfo?.startedAt ?? null : null,

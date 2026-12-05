@@ -15,6 +15,7 @@ When neither exists, the service names the data-folder path wherever it mentions
 | Key | Default | What it does |
 | --- | --- | --- |
 | `profile` | `"persistent"` | One shared Chrome with a saved profile, or `"temporary"` for one disposable Chrome per chat |
+| `profileDir` | `<data folder>/chrome-profile` | Where the saved profile lives; an absolute path or one starting with `~` |
 | `maxTabs` | `20` | Tab limit for the shared Chrome, 1 to 500 |
 | `maxUploadBytes` | 52,428,800 (50 MiB) | Largest upload from the viewer's device, all its files together |
 | `downloadsMaxAgeDays` | `7` | Days a finished download is kept |
@@ -34,7 +35,7 @@ The service checks both possible files once a second and reloads 300 ms after a 
 | `downloadsMaxAgeDays`, `downloadsMaxBytes`, `permissions` | At once with the saved profile. With temporary profiles, a chat browser already open keeps the old values and new ones get the new values |
 | `maxTabs` | At once (saved profile only) |
 | `chromePath` | Saved profile: the service restarts Chrome in a controlled way, as after a Chrome upgrade, and the tabs come back. Temporary profiles: chat browsers started after the change |
-| `profile` | Only after the extension restarts. Until then, **Settings → Extensions → Server Browser** shows "Restart the extension to switch the profile mode set in `<path>`." |
+| `profile`, `profileDir` | Only after the extension restarts. Until then, **Settings → Extensions → Server Browser** shows "Restart the extension to use the profile settings in `<path>`." and `status.json` lists the key under `config.restartNeeded` |
 
 `src/main.js` (`watcher.subscribe`) applies the changes; `src/shared-browser.js` (`setChromePath`, `setMaxTabs`) handles the two saved-profile keys. `service.log` gets a line `config: reloaded <path> (...)` for every applied change.
 
@@ -74,7 +75,12 @@ By default every chat shares one Chrome with a saved profile, so sign-ins, cooki
 }
 ```
 
-- **Where it lives.** The profile is `chrome-profile` in the extension's service data folder, which OpenChamber passes as `OPENCHAMBER_SERVICE_DATA_DIR`; `browser-state.json` beside it records which chat owns which tab. Uninstalling the extension deletes both.
+- **Where it lives.** The profile is `chrome-profile` in the extension's service data folder, which OpenChamber passes as `OPENCHAMBER_SERVICE_DATA_DIR`; `browser-state.json` beside it records which chat owns which tab. Uninstalling the extension deletes both, unless the profile lives elsewhere (below).
+- **Keeping logins across an uninstall.** Set `profileDir` to a folder outside the data folder, such as `"~/.local/share/server-browser-profile"` (`src/config.js`, `parseProfileDir`; `src/shared-browser.js:185`). Chrome then runs with `--user-data-dir` there, and uninstalling leaves it alone. The data folder still holds `config.json`, site permission choices (`permissions.json`), downloads, `status.json`, `service.log` and the tab list (`browser-state.json`); uninstalling deletes those. Reinstalled with the same `profileDir`, the extension starts with the old logins, and its tabs come back only as far as Chrome restores them itself. The service never moves a profile. To move an existing one:
+  1. Stop the extension (uninstall is not needed; disable it, or stop OpenChamber).
+  2. Move `<data folder>/chrome-profile` to the new place, for example `mv ~/.config/openchamber/guest-data/server-browser/chrome-profile ~/.local/share/server-browser-profile`.
+  3. Set `"profileDir"` in `config.json` to that path.
+  4. Start the extension.
 - **Lifetime.** When the service stops normally, it closes Chrome before releasing its proxy; the next start opens Chrome again with its tabs. If the service is killed, Chrome keeps running without network access for new requests, and the next start takes it over after verifying it. If Chrome stops, the service starts it again. Tabs come back under the chat that owned them; tabs Chrome does not restore itself, as after a crash, the service reopens by address. Details in [How it works](how-it-works.md).
 - **One service per profile.** A second copy of the service on the same data folder leaves Chrome alone and its requests fail with a message saying another instance is running. If an unrelated program holds the saved proxy port, the service fails with a message naming the port.
 - **Tabs.** Each chat sees only its own tabs; a popup belongs to the chat of the page that opened it. Tabs no chat owns show under **Browser** in the panel's picker. Archiving or deleting a chat, or **Close tabs** in Work Status, closes only that chat's tabs.

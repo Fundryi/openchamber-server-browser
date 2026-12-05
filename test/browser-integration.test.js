@@ -1803,6 +1803,7 @@ test('restarts the saved Chrome for a new chromePath and after an upgrade on dis
   assert.equal(isProcessAlive(firstPid), false);
   assert.equal(saved.shared.chromeStatus().binary, alias);
   assert.equal(saved.shared.chromeStatus().state, 'running');
+  assert.match(saved.shared.chromeStatus().cdpUrl, /^http:\/\/127\.0\.0\.1:\d+$/);
 
   await saved.manager.selectScope(saved.scope('ses_a').id, saved.manager.state().generation);
   const tabLists = () => JSON.stringify(saved.manager.state().scopes.map((scope) => [scope.sessionId, saved.urls(scope.sessionId)]));

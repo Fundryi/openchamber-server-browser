@@ -51,7 +51,7 @@ const createSharedWithDownloads = (options) => {
   return { shared, downloads };
 };
 
-export const PROFILE_RESTART_MESSAGE = 'config.profile changed; restart the extension to switch the profile mode';
+export const PROFILE_RESTART_MESSAGE = 'config.profile or config.profileDir changed; restart the extension to use the new profile';
 
 export const startService = async ({
   env = process.env,
@@ -86,7 +86,7 @@ export const startService = async ({
   const statusChanged = () => statusFile?.changed();
   if (!watcher.state().valid) configProblem = new Error(watcher.state().error);
   watcher.onError((error) => {
-    configProblem = error ?? (watcher.config.profile !== watcher.startupProfile ? new Error(PROFILE_RESTART_MESSAGE) : null);
+    configProblem = error ?? (watcher.restartNeeded().length ? new Error(PROFILE_RESTART_MESSAGE) : null);
     syncNotice();
     statusChanged();
   });
@@ -173,8 +173,8 @@ export const startService = async ({
     if (JSON.stringify(next.permissions) !== JSON.stringify(previous.permissions)) void permissionStore?.setDefaults(next.permissions);
     if (next.maxTabs !== previous.maxTabs) shared?.setMaxTabs(next.maxTabs);
     if (next.chromePath !== previous.chromePath) void shared?.setChromePath(next.chromePath).catch(() => {});
-    if (next.profile !== previous.profile) {
-      configProblem = next.profile !== watcher.startupProfile ? new Error(PROFILE_RESTART_MESSAGE) : null;
+    if (next.profile !== previous.profile || next.profileDir !== previous.profileDir) {
+      configProblem = watcher.restartNeeded().length ? new Error(PROFILE_RESTART_MESSAGE) : null;
       syncNotice();
     }
     statusChanged();

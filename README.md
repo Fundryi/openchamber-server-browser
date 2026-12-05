@@ -123,8 +123,10 @@ How it runs there:
   ```
 
   `systemctl show -p KillMode openchamber.service` should print `KillMode=mixed`. The restart applies it; it is the last stop under the old mode. A user unit uses `~/.config/systemd/user/<unit>.d/` and `systemctl --user` instead.
-- **The profile** is `chrome-profile/` in the extension's data folder, `<OpenChamber data folder>/guest-data/<extension id>/`, next to `downloads/`, `permissions.json` and your `config.json`. **Uninstalling the extension deletes all of it**, logins included. Updates keep it.
+- **The profile** is `chrome-profile/` in the extension's data folder, `<OpenChamber data folder>/guest-data/<extension id>/`, next to `downloads/`, `permissions.json` and your `config.json`. **Uninstalling the extension deletes all of it**, logins included, unless `profileDir` puts the profile elsewhere. Updates keep it.
 - **Memory.** About 350 MiB (335 to 366 MiB PSS) with 0 to 1 tabs open and idle, measured on one x86-64 Ubuntu server with Chrome 158; more tabs take more. Work Status and `status.json` show Chrome's memory.
+- **Keeping logins across an uninstall.** Set `profileDir` in `config.json` to a folder outside the data folder; uninstalling then leaves the profile alone. Steps to move an existing profile: [Configuration](docs/configuration.md#saved-profile-and-tab-limit).
+- **Scripts and cron jobs** can use the same Chrome and its logins: connect Playwright's `chromium.connectOverCDP` to `chrome.cdpUrl` from `status.json`, work in `browser.contexts()[0]`, and close only your own pages. See [How it works](docs/how-it-works.md#scripts-on-the-same-chrome).
 - **Checking on it from a shell.** `status.json` and `service.log` sit in the data folder; see [How it works](docs/how-it-works.md#status-file-and-log).
 
 ## Troubleshooting

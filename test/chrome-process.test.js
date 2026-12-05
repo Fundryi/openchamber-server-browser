@@ -41,7 +41,7 @@ test('turns Chrome setup failures into one Needs setup sentence, and leaves othe
   assert.match(setupMessage(new Error('Chrome 120+ is required, but HeadlessChrome/110.0.0.0 was found'), configPath), /^HeadlessChrome\/110\.0\.0\.0 is too old\. Install Chrome 120 or newer/);
   assert.match(setupMessage(new Error('Chrome exited during startup (code 1, signal none)'), configPath), /^Chrome did not start \(Chrome exited during startup \(code 1, signal none\)\)\. /);
   assert.match(setupMessage(new Error('config.maxTabs must be an integer from 1 to 500'), configPath), /^Fix ~\/data\/config\.json: config\.maxTabs/);
-  assert.equal(setupMessage(new Error('config.profile changed; restart the extension to switch the profile mode'), configPath), 'Restart the extension to switch the profile mode set in ~/data/config.json.');
+  assert.equal(setupMessage(new Error('config.profile or config.profileDir changed; restart the extension to use the new profile'), configPath), 'Restart the extension to use the profile settings in ~/data/config.json.');
   assert.match(setupMessage(new Error('Invalid JSON in ~/data/config.json: Unexpected token'), configPath), /^Fix ~\/data\/config\.json: invalid JSON, Unexpected token$/);
   assert.equal(setupMessage(new Error('The browser is shutting down'), configPath), null);
   const longPath = `~/${'deep/'.repeat(40)}config.json`;

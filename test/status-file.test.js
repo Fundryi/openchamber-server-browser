@@ -63,6 +63,7 @@ test('status.json says whether Chrome runs, with which config, and why its last 
     maxTabs: 20,
     chromeStatus: () => ({
       pid: 4321,
+      cdpUrl: 'http://127.0.0.1:9222',
       version: '158.0.8127.107',
       binary: '/opt/google/chrome/chrome',
       startedAt: '2026-01-02T03:00:00.000Z',
@@ -104,7 +105,7 @@ test('status.json says whether Chrome runs, with which config, and why its last 
     version: null,
     updatedAt: '2026-01-02T03:04:05.000Z',
     service: { pid: 99, startedAt: '2026-01-02T02:58:00.000Z' },
-    chrome: { pid: 4321, version: '158.0.8127.107', binary: '/opt/google/chrome/chrome', startedAt: '2026-01-02T03:00:00.000Z', previousExitType: 'Crashed', state: 'running' },
+    chrome: { pid: 4321, cdpUrl: 'http://127.0.0.1:9222', version: '158.0.8127.107', binary: '/opt/google/chrome/chrome', startedAt: '2026-01-02T03:00:00.000Z', previousExitType: 'Crashed', state: 'running' },
     lastLaunchError: { at: '2026-01-02T02:59:00.000Z', message: 'Chrome or Chromium was not found.' },
     config: { path: '~/data/config.json', valid: true, allowedOrigins: ['https://app.example'] },
     recentDenials: [],

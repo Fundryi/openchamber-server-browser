@@ -40,7 +40,7 @@ The provider implements `browser.open`, `snapshot`, `click`, `type`, `select`, `
 With `"profile": "persistent"`, the default, every chat works in one Chrome with one saved profile (`src/shared-browser.js`, `src/persistent-chrome.js`).
 
 - **Always on.** The manifest sets `keepRunning`, so OpenChamber starts the service with itself and restarts it when it fails, and the service starts Chrome at once. Restored tabs are live after a reboot without any action.
-- **Kept.** Cookies, local storage, IndexedDB, cache, history, saved passwords and site permission choices, across idle time, extension and OpenChamber restarts and reboots. The profile is `chrome-profile/` in the extension's data folder.
+- **Kept.** Cookies, local storage, IndexedDB, cache, history, saved passwords and site permission choices, across idle time, extension and OpenChamber restarts and reboots. The profile is `chrome-profile/` in the extension's data folder, or the folder `profileDir` names ([Configuration](configuration.md#saved-profile-and-tab-limit)).
 - **Not kept.** Session storage and back/forward history of a tab the service had to reopen by address; a person's control of the browser, which belongs to OpenChamber and starts with nobody after a restart; downloads past their age or size limit.
 - **Tabs per chat.** Each `{ directory, sessionId }` pair sees and acts on only its own tabs; a popup belongs to the chat of its opener. Calls missing either field fail closed. The panel can show any tab, including tabs no chat owns, listed under **Browser**. Who owns which tab is saved in `browser-state.json` beside the profile.
 - **Restore.** Chrome restores its own tabs (`--restore-last-session`). After a fresh launch the service polls Chrome's tab list every 400 ms until it stops changing, for at most 5 seconds (`RESTORE_POLL_MS`, `RESTORE_WAIT_MS` in `src/shared-browser.js`).
@@ -85,9 +85,9 @@ With the saved profile, the service writes two files into its data folder once i
 | --- | --- |
 | `version`, `updatedAt` | Extension version, time of this write |
 | `service` | `pid`, `startedAt` |
-| `chrome` | `pid`, `version`, `binary`, `startedAt`, `state` (`stopped`, `starting`, `running`, `missing`, `failed`, `restarting`), `previousExitType` |
+| `chrome` | `pid`, `cdpUrl` (Chrome's DevTools address, `http://127.0.0.1:<port>`, while it runs; see [Scripts](#scripts-on-the-same-chrome)), `version`, `binary`, `startedAt`, `state` (`stopped`, `starting`, `running`, `missing`, `failed`, `restarting`), `previousExitType` |
 | `lastLaunchError` | `at`, `message` of the last failed start; kept after a later success as history |
-| `config` | `path`, `loadedAt`, `valid`, `error`, `restartNeeded` (`["profile"]` while a profile change waits for a restart), `allowedOrigins`, `allowedNetworks`, `discoverDevServers`, `maxTabs` |
+| `config` | `path`, `loadedAt`, `valid`, `error`, `restartNeeded` (`"profile"`, `"profileDir"` while such a change waits for a restart), `allowedOrigins`, `allowedNetworks`, `discoverDevServers`, `maxTabs` |
 | `recentDenials` | The proxy's last 20 refused requests, newest first: `at`, `scheme`, `host`, `port`, `origin`, `reason`, `grantable` |
 | `tabs` | `total`, `maxTabs`, `byChat` (`directory`, `sessionId`, `tabs`), `unassigned` |
 | `memory` | `pssBytes`: Chrome's memory, read as for [Work Status](#work-status), on Linux and macOS; `null` elsewhere |
@@ -98,6 +98,31 @@ With the saved profile, the service writes two files into its data folder once i
 **`service.log`** (`src/service-log.js`) gets one timestamped line per event: service start and stop, Chrome launched, taken over, exited or restarted with the reason, `chrome: previous exit <type>`, each new launch error once per distinct message, "Needs setup" shown or cleared, a Chrome upgrade, config loaded, reloaded or refused, `chromePath` and `maxTabs` changes, and refused addresses at most once a minute per origin. At 1 MiB it moves to `service.log.1`, replacing the older one. Lines from before the lock wait in memory and are dropped if this service never gets the lock, so a second copy of the service does not write into the first one's log.
 
 Temporary profiles write neither file.
+
+### Scripts on the same Chrome
+
+A script or cron job can drive the running Chrome, with its saved logins, through Chrome's own DevTools endpoint. Chrome listens on loopback only (`--remote-debugging-address=127.0.0.1`, `src/persistent-chrome.js`) and writes its port to `DevToolsActivePort` in the profile; `status.json` gives the same address as `chrome.cdpUrl`.
+
+```js
+import fs from 'node:fs';
+import { chromium } from 'playwright';
+
+const status = JSON.parse(fs.readFileSync(`${dataDir}/status.json`, 'utf8'));
+const browser = await chromium.connectOverCDP(status.chrome.cdpUrl);
+const context = browser.contexts()[0];
+const page = await context.newPage();
+await page.goto('https://app.example/');
+await page.close();
+await browser.close();
+```
+
+- **Use `browser.contexts()[0]`.** It is Chrome's default context, the one with the saved profile. `browser.newContext()` gives an empty context without logins.
+- **Close only what you opened.** Close your own pages. Never call `Browser.close` over CDP or close other tabs; they belong to chats.
+- **`browser.close()` only disconnects** for a browser from `connectOverCDP`: Playwright's docs say that for a browser "connected to", it "clears all created contexts belonging to this browser and disconnects from the browser server" ([Browser.close](https://playwright.dev/docs/api/class-browser#browser-close)). Checked with Playwright 1.65.2 on Windows: Chrome kept its PID and its other tabs, and the service kept working.
+- **Script tabs** show under **Browser** in the panel's picker and count as `unassigned` in `status.json` while they are open. They count toward `maxTabs`.
+- **The allowlist applies.** Every request goes through the service's proxy, so a script reaches the same addresses as an agent; a blocked one returns the 403 page.
+- **Who can connect.** Any process running as the same user on the host, which can read the profile anyway. The endpoint has no password.
+- **While the service restarts Chrome** the port changes; read `cdpUrl` again and reconnect. It is `null` while Chrome is not running.
 
 ### Blocked sites
 

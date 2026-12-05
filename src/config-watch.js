@@ -45,6 +45,7 @@ export const createConfigWatcher = ({
   const errorListeners = new Set();
   let current = null;
   let startupProfile = null;
+  let startupProfileDir;
   let state = null;
   let timer = null;
   let closed = false;
@@ -56,6 +57,11 @@ export const createConfigWatcher = ({
       } catch {}
     }
   };
+
+  const restartNeeded = () => [
+    ...(current.profile !== startupProfile ? ['profile'] : []),
+    ...(current.profileDir !== startupProfileDir ? ['profileDir'] : []),
+  ];
 
   const describeConfig = (config) => `${config.allowedOrigins.length} allowed origins, ${config.allowedNetworks.length} allowed networks${config.discoverDevServers ? ', dev servers discovered' : ''}`;
 
@@ -69,6 +75,7 @@ export const createConfigWatcher = ({
       if (!current) {
         current = Object.freeze({ ...parseConfig({}), configPath: filePath });
         startupProfile = current.profile;
+        startupProfileDir = current.profileDir;
       }
       const repeated = state?.valid === false && state.error === message;
       state = { ...state, path: filePath, valid: false, error: message };
@@ -82,6 +89,7 @@ export const createConfigWatcher = ({
     const wasValid = state?.valid === true;
     current = next;
     startupProfile ??= next.profile;
+    if (startupProfileDir === undefined) startupProfileDir = next.profileDir;
     state = { path: filePath, loadedAt: now(), valid: true, error: null };
     if (!previous) {
       log(`config: loaded ${filePath} (${describeConfig(next)})`);
@@ -113,7 +121,7 @@ export const createConfigWatcher = ({
         loadedAt: state.loadedAt ?? null,
         valid: state.valid,
         error: state.error,
-        restartNeeded: current.profile !== startupProfile ? ['profile'] : [],
+        restartNeeded: restartNeeded(),
         allowedOrigins: [...current.allowedOrigins],
         allowedNetworks: current.allowedNetworks.map(({ cidr, ports }) => ({ cidr, ports: ports.map((range) => [...range]) })),
         discoverDevServers: current.discoverDevServers,
@@ -122,6 +130,7 @@ export const createConfigWatcher = ({
     get startupProfile() {
       return startupProfile;
     },
+    restartNeeded,
     reload: load,
     subscribe(listener) {
       listeners.add(listener);

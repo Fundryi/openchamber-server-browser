@@ -61,6 +61,7 @@ export const collectStatus = async ({
     service,
     chrome: {
       pid: chrome.pid,
+      cdpUrl: chrome.cdpUrl ?? null,
       version: chrome.version,
       binary: chrome.binary,
       startedAt: chrome.startedAt,

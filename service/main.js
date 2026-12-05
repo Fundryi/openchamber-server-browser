@@ -7198,6 +7198,7 @@ var createDevTools = ({ cdp, endpoint, proxyAddress, scopeContextId, onCopy }) =
 // src/config.js
 import fs3 from "node:fs";
 import net2 from "node:net";
+import os2 from "node:os";
 import path3 from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -7918,6 +7919,13 @@ var parseDownloadLimits = (value) => {
     downloadsMaxBytes: value.downloadsMaxBytes ?? DEFAULT_DOWNLOADS_MAX_BYTES
   };
 };
+var parseProfileDir = (value) => {
+  if (typeof value !== "string" || value.trim().length === 0) throw new Error("config.profileDir must be a non-empty path");
+  const trimmed = value.trim();
+  const expanded = /^~(?=$|[\\/])/.test(trimmed) ? path3.join(os2.homedir(), trimmed.slice(1)) : trimmed;
+  if (!path3.isAbsolute(expanded)) throw new Error("config.profileDir must be an absolute path or start with ~");
+  return path3.resolve(expanded);
+};
 var parseConfig = (value) => {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("config.json must contain an object");
@@ -7944,6 +7952,7 @@ var parseConfig = (value) => {
   if (value.maxUploadBytes !== void 0 && (!Number.isSafeInteger(value.maxUploadBytes) || value.maxUploadBytes < 1)) {
     throw new Error("config.maxUploadBytes must be a positive whole number of bytes");
   }
+  const profileDir = value.profileDir === void 0 ? null : parseProfileDir(value.profileDir);
   const allowedOrigins = (value.allowedOrigins ?? []).map(parseAllowedOrigin);
   const downloads = parseDownloadLimits(value);
   return Object.freeze({
@@ -7953,6 +7962,7 @@ var parseConfig = (value) => {
     allowedNetworks: Object.freeze((value.allowedNetworks ?? []).map(parseAllowedNetwork)),
     discoverDevServers: value.discoverDevServers === true,
     profile: value.profile ?? "persistent",
+    profileDir,
     maxTabs: value.maxTabs ?? DEFAULT_MAX_TABS,
     maxUploadBytes: value.maxUploadBytes ?? DEFAULT_MAX_UPLOAD_BYTES,
     permissions: parsePermissionDefaults(value.permissions)
@@ -8567,7 +8577,7 @@ var launchPersistentChrome = async ({ chromePath = null, profileDir, proxyServer
 // src/uploads.js
 import crypto5 from "node:crypto";
 import fs6 from "node:fs/promises";
-import os2 from "node:os";
+import os3 from "node:os";
 import path5 from "node:path";
 var UPLOAD_LIFETIME_MS = 60 * 60 * 1e3;
 var NAME_BYTES_MAX = 200;
@@ -8644,7 +8654,7 @@ var createUploads = ({
   let ownRoot = null;
   let closed2 = false;
   const root = () => {
-    rootPromise ??= dataDir ? fs6.mkdir(path5.join(dataDir, "uploads"), { recursive: true }).then(() => path5.join(dataDir, "uploads")) : fs6.mkdtemp(path5.join(os2.tmpdir(), "openchamber-server-browser-uploads-")).then((directory) => {
+    rootPromise ??= dataDir ? fs6.mkdir(path5.join(dataDir, "uploads"), { recursive: true }).then(() => path5.join(dataDir, "uploads")) : fs6.mkdtemp(path5.join(os3.tmpdir(), "openchamber-server-browser-uploads-")).then((directory) => {
       ownRoot = directory;
       return directory;
     });
@@ -8943,6 +8953,7 @@ var ANOTHER_INSTANCE_MESSAGE = "Another instance of the server browser service i
 var createSharedBrowser = ({
   chromePath = null,
   dataDir,
+  profileDir: configuredProfileDir = null,
   allowedOrigins = [],
   allowedNetworks = [],
   configPath = null,
@@ -8969,7 +8980,7 @@ var createSharedBrowser = ({
   if (typeof dataDir !== "string" || dataDir.length === 0) {
     throw new Error('The saved browser profile needs OPENCHAMBER_SERVICE_DATA_DIR. Run the service from OpenChamber, or set "profile": "temporary" in config.json.');
   }
-  const profileDir = path6.join(dataDir, "chrome-profile");
+  const profileDir = configuredProfileDir ?? path6.join(dataDir, "chrome-profile");
   const statePath = path6.join(dataDir, "browser-state.json");
   const proxyPolicy = Object.assign(policy ?? {
     grants: [...originGrants(allowedOrigins), ...networkGrants(allowedNetworks)],
@@ -9645,6 +9656,7 @@ var createSharedBrowser = ({
       const running = browser?.ready === true;
       return {
         pid: running ? browser.pid : null,
+        cdpUrl: running ? `http://127.0.0.1:${new URL(browser.endpoint).port}` : null,
         version: running ? chromeInfo?.version ?? null : null,
         binary: running ? chromeInfo?.binary ?? null : guessBinary(chromePath),
         startedAt: running ? chromeInfo?.startedAt ?? null : null,
@@ -10155,7 +10167,7 @@ var createSurface = (runtime) => {
 import crypto7 from "node:crypto";
 import fsSync from "node:fs";
 import fs8 from "node:fs/promises";
-import os3 from "node:os";
+import os4 from "node:os";
 import path7 from "node:path";
 import { pipeline } from "node:stream/promises";
 var INDEX_VERSION = 1;
@@ -10237,7 +10249,7 @@ var createDownloads = ({
   const settling = /* @__PURE__ */ new Set();
   const keyOf = (item) => downloadOwnerKey(item.owner);
   const root = () => {
-    rootPromise ??= fixedRoot ? fs8.mkdir(fixedRoot, { recursive: true }).then(() => fixedRoot) : fs8.mkdtemp(path7.join(os3.tmpdir(), "openchamber-server-browser-downloads-")).then((directory) => {
+    rootPromise ??= fixedRoot ? fs8.mkdir(fixedRoot, { recursive: true }).then(() => fixedRoot) : fs8.mkdtemp(path7.join(os4.tmpdir(), "openchamber-server-browser-downloads-")).then((directory) => {
       ownRoot = directory;
       return directory;
     });
@@ -11889,6 +11901,7 @@ var createConfigWatcher = ({
   const errorListeners = /* @__PURE__ */ new Set();
   let current = null;
   let startupProfile = null;
+  let startupProfileDir;
   let state = null;
   let timer = null;
   let closed2 = false;
@@ -11900,6 +11913,10 @@ var createConfigWatcher = ({
       }
     }
   };
+  const restartNeeded = () => [
+    ...current.profile !== startupProfile ? ["profile"] : [],
+    ...current.profileDir !== startupProfileDir ? ["profileDir"] : []
+  ];
   const describeConfig = (config) => `${config.allowedOrigins.length} allowed origins, ${config.allowedNetworks.length} allowed networks${config.discoverDevServers ? ", dev servers discovered" : ""}`;
   const load = () => {
     const filePath = pick();
@@ -11911,6 +11928,7 @@ var createConfigWatcher = ({
       if (!current) {
         current = Object.freeze({ ...parseConfig({}), configPath: filePath });
         startupProfile = current.profile;
+        startupProfileDir = current.profileDir;
       }
       const repeated = state?.valid === false && state.error === message;
       state = { ...state, path: filePath, valid: false, error: message };
@@ -11924,6 +11942,7 @@ var createConfigWatcher = ({
     const wasValid = state?.valid === true;
     current = next;
     startupProfile ??= next.profile;
+    if (startupProfileDir === void 0) startupProfileDir = next.profileDir;
     state = { path: filePath, loadedAt: now(), valid: true, error: null };
     if (!previous) {
       log(`config: loaded ${filePath} (${describeConfig(next)})`);
@@ -11952,7 +11971,7 @@ var createConfigWatcher = ({
         loadedAt: state.loadedAt ?? null,
         valid: state.valid,
         error: state.error,
-        restartNeeded: current.profile !== startupProfile ? ["profile"] : [],
+        restartNeeded: restartNeeded(),
         allowedOrigins: [...current.allowedOrigins],
         allowedNetworks: current.allowedNetworks.map(({ cidr, ports }) => ({ cidr, ports: ports.map((range) => [...range]) })),
         discoverDevServers: current.discoverDevServers
@@ -11961,6 +11980,7 @@ var createConfigWatcher = ({
     get startupProfile() {
       return startupProfile;
     },
+    restartNeeded,
     reload: load,
     subscribe(listener) {
       listeners.add(listener);
@@ -11994,7 +12014,7 @@ var describe = (text2, where) => {
   if (/^(Chrome failed to spawn|Chrome exited during startup|Timed out waiting for Chrome DevTools readiness)/.test(text2)) {
     return `Chrome did not start (${text2.replace(/;.*$/, "")}). Start it once by hand to see why, or set chromePath in ${where}.`;
   }
-  if (/^config\.profile changed/.test(text2)) return `Restart the extension to switch the profile mode set in ${where}.`;
+  if (/^config\.profile( or config\.profileDir)? changed/.test(text2)) return `Restart the extension to use the profile settings in ${where}.`;
   if (/^(Invalid JSON in |config\.)/.test(text2)) return `Fix ${where}: ${text2.replace(/^Invalid JSON in .*?\.json: /, "invalid JSON, ")}`;
   return null;
 };
@@ -12185,6 +12205,7 @@ var collectStatus = async ({
     service,
     chrome: {
       pid: chrome.pid,
+      cdpUrl: chrome.cdpUrl ?? null,
       version: chrome.version,
       binary: chrome.binary,
       startedAt: chrome.startedAt,
@@ -13099,7 +13120,7 @@ var createSharedWithDownloads = (options) => {
   connectSharedDownloads(shared, downloads);
   return { shared, downloads };
 };
-var PROFILE_RESTART_MESSAGE = "config.profile changed; restart the extension to switch the profile mode";
+var PROFILE_RESTART_MESSAGE = "config.profile or config.profileDir changed; restart the extension to use the new profile";
 var startService = async ({
   env = process.env,
   configPath,
@@ -13131,7 +13152,7 @@ var startService = async ({
   const statusChanged = () => statusFile?.changed();
   if (!watcher.state().valid) configProblem = new Error(watcher.state().error);
   watcher.onError((error) => {
-    configProblem = error ?? (watcher.config.profile !== watcher.startupProfile ? new Error(PROFILE_RESTART_MESSAGE) : null);
+    configProblem = error ?? (watcher.restartNeeded().length ? new Error(PROFILE_RESTART_MESSAGE) : null);
     syncNotice();
     statusChanged();
   });
@@ -13218,8 +13239,8 @@ var startService = async ({
     if (next.maxTabs !== previous.maxTabs) shared?.setMaxTabs(next.maxTabs);
     if (next.chromePath !== previous.chromePath) void shared?.setChromePath(next.chromePath).catch(() => {
     });
-    if (next.profile !== previous.profile) {
-      configProblem = next.profile !== watcher.startupProfile ? new Error(PROFILE_RESTART_MESSAGE) : null;
+    if (next.profile !== previous.profile || next.profileDir !== previous.profileDir) {
+      configProblem = watcher.restartNeeded().length ? new Error(PROFILE_RESTART_MESSAGE) : null;
       syncNotice();
     }
     statusChanged();

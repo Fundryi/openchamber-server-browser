@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parsePermissionDefaults } from './permissions.js';
@@ -69,6 +70,14 @@ const parseDownloadLimits = (value) => {
   };
 };
 
+const parseProfileDir = (value) => {
+  if (typeof value !== 'string' || value.trim().length === 0) throw new Error('config.profileDir must be a non-empty path');
+  const trimmed = value.trim();
+  const expanded = /^~(?=$|[\\/])/.test(trimmed) ? path.join(os.homedir(), trimmed.slice(1)) : trimmed;
+  if (!path.isAbsolute(expanded)) throw new Error('config.profileDir must be an absolute path or start with ~');
+  return path.resolve(expanded);
+};
+
 export const parseConfig = (value) => {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
     throw new Error('config.json must contain an object');
@@ -95,6 +104,7 @@ export const parseConfig = (value) => {
   if (value.maxUploadBytes !== undefined && (!Number.isSafeInteger(value.maxUploadBytes) || value.maxUploadBytes < 1)) {
     throw new Error('config.maxUploadBytes must be a positive whole number of bytes');
   }
+  const profileDir = value.profileDir === undefined ? null : parseProfileDir(value.profileDir);
   const allowedOrigins = (value.allowedOrigins ?? []).map(parseAllowedOrigin);
   const downloads = parseDownloadLimits(value);
   return Object.freeze({
@@ -104,6 +114,7 @@ export const parseConfig = (value) => {
     allowedNetworks: Object.freeze((value.allowedNetworks ?? []).map(parseAllowedNetwork)),
     discoverDevServers: value.discoverDevServers === true,
     profile: value.profile ?? 'persistent',
+    profileDir,
     maxTabs: value.maxTabs ?? DEFAULT_MAX_TABS,
     maxUploadBytes: value.maxUploadBytes ?? DEFAULT_MAX_UPLOAD_BYTES,
     permissions: parsePermissionDefaults(value.permissions),
