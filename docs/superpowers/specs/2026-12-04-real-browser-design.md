@@ -82,7 +82,6 @@ Each requirement lists what "done" means. Tests extend the existing suites (`tes
 - Preferred fix: do not treat the launcher's exit as a failure on Windows. Find the real browser through `DevToolsActivePort` in the profile and track and stop it by profile directory, so Chrome keeps running without admin rights. Fallback if that proves fragile: add `--do-not-de-elevate` on Windows and document that Chrome then runs with the host's rights.
 - No orphaned Chrome after a failed start, a crash, or service shutdown.
 - Done when: the full suite passes on the Windows host as it runs (elevated), and no Chrome with an `openchamber-server-browser-` profile is left after the run.
-- Upstream PR candidate.
 
 ### R1. One saved profile that keeps everything
 
@@ -91,7 +90,6 @@ Each requirement lists what "done" means. Tests extend the existing suites (`tes
 - Kept across idle time, extension restart, OpenChamber restart and host reboot: cookies, local and session storage as Chrome keeps them, IndexedDB, cache, history, saved passwords (`--password-store=basic` is already set), site permissions (R5).
 - Chrome allows one running instance per profile, so persistent mode has exactly one Chrome. All chats share its cookies and logins. That is intended.
 - Done when: a test logs in to a local test site (cookie and localStorage), restarts Chrome and the service, and is still logged in; and a manual check on the server does the same with a real site after a host reboot.
-- Upstream PR candidate (as an option, default unchanged upstream).
 
 ### R2. It stays on, and chats get their own tabs
 
@@ -166,7 +164,7 @@ Each requirement lists what "done" means. Tests extend the existing suites (`tes
 | P4 | R5: site permissions | R5 check passes |
 | P5 | R4: uploads from the viewer's device | R4 check passes, or the limit is documented |
 | P6 | Server install and the checks in section 8 | Owner confirms it works from the desktop app and the phone |
-| P7 | Upstream pull requests for R0, R1 (as an option), R3, R5 | PRs open |
+| P7 | Dropped 2026-12-05: this is our own tool, nothing is offered upstream | - |
 | Parked | R6 visible-window mode, R9 extensions | Only on a real need |
 
 Each phase: build, then an independent review, then real checks on the running extension (not only unit tests). A phase that touches a live OpenChamber or browser profile waits for the owner's go.
