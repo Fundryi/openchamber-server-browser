@@ -10187,7 +10187,7 @@ var createSharedBrowser = ({
               const target = await current.cdp.send("Target.createTarget", { url: tab.url, newWindow: true, background: true });
               register({ targetId: target.targetId, url: tab.url, title: tab.title }, tab.owner, { agentOpened: tab.agentOpened });
               saved.sleeping = saved.sleeping.filter((candidate) => candidate !== tab);
-              opened.push({ targetId: target.targetId, agentOpened: tab.agentOpened, lastUsed: tab.lastUsed });
+              opened.push({ targetId: target.targetId, agentOpened: tab.agentOpened, lastUsed: tab.lastUsed, url: tab.url, title: tab.title });
               emit({ type: "assigned", targetId: target.targetId, key, openerId: null, restored: true, agentOpened: tab.agentOpened });
             } finally {
               release();
@@ -10824,6 +10824,7 @@ var connectSharedDownloads = (shared, downloads) => shared.subscribe((event) => 
 
 // src/browser-runtime.js
 var DOWNLOAD_BEGIN_GRACE_MS = 400;
+var REOPEN_WAIT_MS = 5e3;
 var BLOCKED_ERROR = /ERR_(?:TUNNEL|PROXY|CONNECTION)_/;
 var boundedText = (value, maximum = 1e3) => String(value ?? "").replace(/\s+/g, " ").trim().slice(0, maximum);
 var createTab = (targetId, sessionId, openerId) => ({
@@ -11376,20 +11377,48 @@ var createBrowserRuntime = ({
     if (!background) await activate(current);
     return current;
   };
-  const reopenSleeping = async () => {
+  const waitForDocument = async (current, deadline) => {
+    while (Date.now() < deadline && !closed2 && tabs.get(current.targetId) === current) {
+      const ready = await cdp.sendSession(current.sessionId, "Runtime.evaluate", {
+        expression: 'location.href !== "about:blank" && document.readyState !== "loading"',
+        returnByValue: true
+      }).then((response) => response.result?.value === true, () => false);
+      if (ready) return;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  };
+  const reopenSleeping = async (waitForPages) => {
     const opened = await (shared.reopenSleeping?.(owner) ?? []);
-    for (const { targetId, agentOpened } of opened.sort((a, b) => a.lastUsed - b.lastUsed)) {
+    const deadline = Date.now() + REOPEN_WAIT_MS;
+    const waits = [];
+    const remembered = [];
+    for (const { targetId, agentOpened, url, title } of opened.sort((a, b) => a.lastUsed - b.lastUsed)) {
       const current = await attachTab(targetId).catch(() => null);
       if (!current) continue;
       if (agentOpened) agentTargets.add(targetId);
       activations += 1;
       current.lastActive = activations;
+      remembered.push({ current, url, title });
+      if (waitForPages) waits.push(waitForDocument(current, deadline));
+    }
+    if (waits.length > 0) {
+      let timer;
+      const timeUp = new Promise((resolve) => {
+        timer = setTimeout(resolve, Math.max(0, deadline - Date.now()));
+      });
+      await Promise.race([Promise.all(waits), timeUp]);
+      clearTimeout(timer);
+    }
+    for (const { current, url, title } of remembered) {
+      if (current.url !== "about:blank" || !url) continue;
+      current.url = url;
+      if (typeof title === "string") current.title = title;
     }
   };
-  runtime.reopenSleeping = async () => {
+  runtime.reopenSleeping = async ({ waitForPages = false } = {}) => {
     if (!shared) return;
     await ensureStarted();
-    await reopenSleeping();
+    await reopenSleeping(waitForPages);
   };
   runtime.ensurePage = async () => {
     if (dead) throw dead;
@@ -11412,8 +11441,8 @@ var createBrowserRuntime = ({
     });
     return pageOf(await pagePromise);
   };
-  const agentTab = async (tabId) => {
-    await runtime.reopenSleeping();
+  const agentTab = async (tabId, { waitForPages = true } = {}) => {
+    await runtime.reopenSleeping({ waitForPages });
     if (tabId === void 0) {
       const own = tabs.get(lastUsedTargetId) ?? tabs.get([...agentTargets].at(-1));
       if (own) return own;
@@ -11472,7 +11501,7 @@ var createBrowserRuntime = ({
   runtime.agentOpenPage = async (tabId) => {
     if (shared) await ensureStarted();
     const known = new Set(tabs.keys());
-    const current = await agentTab(tabId);
+    const current = await agentTab(tabId, { waitForPages: false });
     if (tabId !== void 0) return useTab(current);
     const untouched = current.url === "about:blank" && !current.canGoBack && !current.canGoForward;
     const opened = untouched ? current : await openTab({ background: true, evictLater: true });

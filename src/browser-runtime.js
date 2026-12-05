@@ -17,6 +17,7 @@ import { createUploads } from './uploads.js';
 import { applyViewport, presetViewport, viewerScale } from './viewports.js';
 
 const DOWNLOAD_BEGIN_GRACE_MS = 400;
+const REOPEN_WAIT_MS = 5_000;
 const BLOCKED_ERROR = /ERR_(?:TUNNEL|PROXY|CONNECTION)_/;
 
 const boundedText = (value, maximum = 1_000) => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, maximum);
@@ -624,21 +625,48 @@ export const createBrowserRuntime = ({
     return current;
   };
 
-  const reopenSleeping = async () => {
+  const waitForDocument = async (current, deadline) => {
+    while (Date.now() < deadline && !closed && tabs.get(current.targetId) === current) {
+      const ready = await cdp.sendSession(current.sessionId, 'Runtime.evaluate', {
+        expression: 'location.href !== "about:blank" && document.readyState !== "loading"',
+        returnByValue: true,
+      }).then((response) => response.result?.value === true, () => false);
+      if (ready) return;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  };
+
+  const reopenSleeping = async (waitForPages) => {
     const opened = await (shared.reopenSleeping?.(owner) ?? []);
-    for (const { targetId, agentOpened } of opened.sort((a, b) => a.lastUsed - b.lastUsed)) {
+    const deadline = Date.now() + REOPEN_WAIT_MS;
+    const waits = [];
+    const remembered = [];
+    for (const { targetId, agentOpened, url, title } of opened.sort((a, b) => a.lastUsed - b.lastUsed)) {
       const current = await attachTab(targetId).catch(() => null);
       if (!current) continue;
       if (agentOpened) agentTargets.add(targetId);
       activations += 1;
       current.lastActive = activations;
+      remembered.push({ current, url, title });
+      if (waitForPages) waits.push(waitForDocument(current, deadline));
+    }
+    if (waits.length > 0) {
+      let timer;
+      const timeUp = new Promise((resolve) => { timer = setTimeout(resolve, Math.max(0, deadline - Date.now())); });
+      await Promise.race([Promise.all(waits), timeUp]);
+      clearTimeout(timer);
+    }
+    for (const { current, url, title } of remembered) {
+      if (current.url !== 'about:blank' || !url) continue;
+      current.url = url;
+      if (typeof title === 'string') current.title = title;
     }
   };
 
-  runtime.reopenSleeping = async () => {
+  runtime.reopenSleeping = async ({ waitForPages = false } = {}) => {
     if (!shared) return;
     await ensureStarted();
-    await reopenSleeping();
+    await reopenSleeping(waitForPages);
   };
 
   runtime.ensurePage = async () => {
@@ -665,8 +693,8 @@ export const createBrowserRuntime = ({
   // the tab the agent last used, else its newest, else the one the viewer sees,
   // as OpenChamber's tool tells agents. An id this browser did not issue is
   // refused, never replaced by another tab.
-  const agentTab = async (tabId) => {
-    await runtime.reopenSleeping();
+  const agentTab = async (tabId, { waitForPages = true } = {}) => {
+    await runtime.reopenSleeping({ waitForPages });
     if (tabId === undefined) {
       const own = tabs.get(lastUsedTargetId) ?? tabs.get([...agentTargets].at(-1));
       if (own) return own;
@@ -734,7 +762,7 @@ export const createBrowserRuntime = ({
   runtime.agentOpenPage = async (tabId) => {
     if (shared) await ensureStarted();
     const known = new Set(tabs.keys());
-    const current = await agentTab(tabId);
+    const current = await agentTab(tabId, { waitForPages: false });
     if (tabId !== undefined) return useTab(current);
     const untouched = current.url === 'about:blank' && !current.canGoBack && !current.canGoForward;
     const opened = untouched ? current : await openTab({ background: true, evictLater: true });

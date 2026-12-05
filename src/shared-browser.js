@@ -1023,7 +1023,7 @@ export const createSharedBrowser = ({
               const target = await current.cdp.send('Target.createTarget', { url: tab.url, newWindow: true, background: true });
               register({ targetId: target.targetId, url: tab.url, title: tab.title }, tab.owner, { agentOpened: tab.agentOpened });
               saved.sleeping = saved.sleeping.filter((candidate) => candidate !== tab);
-              opened.push({ targetId: target.targetId, agentOpened: tab.agentOpened, lastUsed: tab.lastUsed });
+              opened.push({ targetId: target.targetId, agentOpened: tab.agentOpened, lastUsed: tab.lastUsed, url: tab.url, title: tab.title });
               emit({ type: 'assigned', targetId: target.targetId, key, openerId: null, restored: true, agentOpened: tab.agentOpened });
             } finally {
               release();

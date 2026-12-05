@@ -1581,7 +1581,9 @@ test('shows Chrome DevTools for the visible tab, reaching it only through the re
   assert.equal(runtime.devtoolsOpen, false);
 });
 const startLoginFixture = async () => {
-  const server = http.createServer((request, response) => {
+  const fixture = { delayMs: 0 };
+  const server = http.createServer(async (request, response) => {
+    if (fixture.delayMs && !request.url.endsWith('?now')) await new Promise((resolve) => setTimeout(resolve, fixture.delayMs));
     response.setHeader('content-type', 'text/html; charset=utf-8');
     const sid = /sid=(\w+)/.exec(request.headers.cookie ?? '')?.[1] ?? 'none';
     if (request.url === '/login') {
@@ -1604,7 +1606,7 @@ const startLoginFixture = async () => {
     response.end(`<title>pending</title><script>document.title = "sid=${sid} user=" + localStorage.getItem("user")</script>`);
   });
   const port = await listen(server);
-  return { server, origin: `http://127.0.0.1:${port}` };
+  return Object.assign(fixture, { server, origin: `http://127.0.0.1:${port}` });
 };
 
 test('keeps one saved Chrome for every chat, each with its own tabs, across service and Chrome restarts', { skip: chromePath ? false : 'Chrome is unavailable', timeout: 240_000 }, async (context) => {
@@ -1906,8 +1908,12 @@ test('freezes a tab unused past idleFreezeMinutes and wakes it intact, closes it
   assert.deepEqual(JSON.parse(fs.readFileSync(saved.statePath, 'utf8')).sleeping.map((tab) => [tab.owner.sessionId, tab.url.replace(web.origin, ''), tab.position]), [['ses_a', '/counter', 0], ['ses_a', '/dialog', 1]]);
   assert.ok(lines.some((line) => /^Closed a tab unused for 25(\.\d)? h \(http:\/\/127\.0\.0\.1:\d+\); it reopens when its chat uses the browser$/.test(line)));
 
-  // When the chat uses the browser again, then the pages reopen from their addresses under new ids.
+  // When the chat uses the browser again while the site answers slowly, then the pages reopen from their addresses under new ids
+  // and the snapshot that reopened them already lists their addresses.
+  web.delayMs = 1_500;
   const snapshot = await saved.manager.perform('browser.snapshot', {}, undefined, chatA);
+  web.delayMs = 0;
+  assert.deepEqual(snapshot.tabs.map((tab) => tab.url.replace(web.origin, '')).sort(), ['/counter', '/dialog']);
   assert.deepEqual(saved.urls('ses_a'), ['/counter', '/dialog']);
   assert.deepEqual(counts('ses_a'), [2, 0, 0]);
   assert.ok(snapshot.tabs.some((tab) => tab.url.endsWith('/counter') && tab.id !== counter.tabId));
@@ -1944,6 +1950,46 @@ test('freezes a tab unused past idleFreezeMinutes and wakes it intact, closes it
     assert.ok(next?.sequence > streamed.sequence, `frame ${index + 1} after the switch`);
     streamed = next;
   }
+
+  // When the panel switches to a chat whose tab sleeps while the site answers slowly, then the first frame comes without
+  // waiting for the page, and the panel lists the tab's remembered address.
+  await saved.open('ses_d', '/counter');
+  await idleFor(25 * 60);
+  assert.deepEqual(counts('ses_d'), [0, 0, 1]);
+  web.delayMs = 6_000;
+  const switchedAt = Date.now();
+  await show('ses_d');
+  const switchMs = Date.now() - switchedAt;
+  web.delayMs = 0;
+  assert.ok(switchMs < 4_000, `first frame after ${switchMs} ms`);
+  assert.deepEqual(counts('ses_d'), [1, 0, 0]);
+  assert.ok(saved.scope('ses_d').tabs.some((entry) => entry.url.endsWith('/counter')));
+
+  // When an agent action reopens a sleeping tab whose site answers 8 s late, then it stops waiting after about 5 s and
+  // lists the remembered address.
+  await saved.open('ses_e', '/counter');
+  await idleFor(25 * 60);
+  assert.deepEqual(counts('ses_e'), [0, 0, 1]);
+  web.delayMs = 8_000;
+  const actedAt = Date.now();
+  const late = await saved.manager.perform('browser.snapshot', {}, undefined, { directory: '/repo', sessionId: 'ses_e' });
+  const actMs = Date.now() - actedAt;
+  web.delayMs = 0;
+  assert.ok(actMs < 6_500, `snapshot after ${actMs} ms`);
+  assert.deepEqual(late.tabs.map((tab) => tab.url.replace(web.origin, '')), ['/counter']);
+
+  // When browser.open reopens a sleeping tab whose site answers 8 s late, then it does not wait for that page and opens at once.
+  await saved.open('ses_f', '/counter');
+  await idleFor(25 * 60);
+  assert.deepEqual(counts('ses_f'), [0, 0, 1]);
+  web.delayMs = 8_000;
+  const openedAt = Date.now();
+  const quick = await saved.open('ses_f', '/quick?now');
+  const openMs = Date.now() - openedAt;
+  web.delayMs = 0;
+  assert.ok(openMs < 4_000, `open after ${openMs} ms`);
+  assert.ok(quick.url.endsWith('/quick?now'));
+  assert.deepEqual(counts('ses_f'), [2, 0, 0]);
 
   // When every tab of a chat sleeps, then browser.close still closes the agent's tab and it does not come back.
   await saved.open('ses_c', '/counter');
