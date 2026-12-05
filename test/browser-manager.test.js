@@ -31,7 +31,7 @@ const createRuntimeFactory = () => {
         calls.push(['frame', after]);
         return { sequence: 1, bytes: Buffer.from(scope.sessionId), mime: 'image/jpeg', width: 800, height: 600, title: runtime.title };
       },
-      async surfaceInput(events, theme) { calls.push(['input', events, theme]); },
+      async surfaceInput(events, theme, scale) { calls.push(['input', events, theme, scale]); },
       surfaceControl(controller) { runtime.controller = controller; calls.push(['control', controller]); },
       async surfaceResize(size) { calls.push(['resize', size]); return size; },
       async surfaceClipboard() { return scope.sessionId; },
@@ -196,14 +196,34 @@ test('refuses input and dock commands made on a picture of an earlier view', asy
   await assert.rejects(manager.reload(manager.state().generation, { frameSeq: first.sequence }), /view changed/);
 
   // When the viewer draws the new view, or has drawn nothing yet, then its input applies.
+  let source = 0;
+  let frameScale = { x: 2, y: 2 };
+  runtimes.get('ses_two').surfaceFrame = async () => ({ sequence: ++source, bytes: Buffer.from('ses_two'), mime: 'image/jpeg', width: 1600, height: 1200, inputScale: frameScale });
   const second = await manager.surfaceFrame({ after: first.sequence, wait: 0 });
   await manager.surfaceInput([{ type: 'text', text: 'seen' }], { viewer: 'viewer-a', frameSeq: second.sequence });
   await manager.surfaceInput([{ type: 'text', text: 'blind' }], { viewer: 'viewer-a', frameSeq: 0 });
 
+  // When a panel resize brings smaller frames, and many more follow while a slow viewer still shows an earlier one, then input keeps the mapping of the frame it was made on.
+  frameScale = { x: 1.25, y: 1.25 };
+  const resized = await manager.surfaceFrame({ after: second.sequence, wait: 0 });
+  let latest = resized;
+  for (let index = 0; index < 200; index += 1) latest = await manager.surfaceFrame({ after: latest.sequence, wait: 0 });
+  await manager.surfaceInput([{ type: 'text', text: 'on-second' }], { viewer: 'viewer-a', frameSeq: second.sequence });
+  await manager.surfaceInput([{ type: 'text', text: 'on-resized' }], { viewer: 'viewer-a', frameSeq: resized.sequence + 1 });
+  const scales = runtimes.get('ses_two').calls.filter(([kind]) => kind === 'input').map((call) => call[3]);
+  assert.deepEqual(scales, [{ x: 2, y: 2 }, null, { x: 2, y: 2 }, { x: 1.25, y: 1.25 }]);
+
+  // When eight more resizes follow, then a frame from before the oldest remembered one is refused.
+  for (let index = 1; index <= 8; index += 1) {
+    frameScale = { x: 1 + index / 10, y: 1 + index / 10 };
+    latest = await manager.surfaceFrame({ after: latest.sequence, wait: 0 });
+  }
+  await assert.rejects(manager.surfaceInput([{ type: 'text', text: 'forgotten' }], { viewer: 'viewer-a', frameSeq: second.sequence }), /view changed/);
+
   // When the page brings another tab forward, then input made on the old tab's frame is refused.
   runtimes.get('ses_two').tabs = [{ id: 'tab-2', active: true }];
   await assert.rejects(manager.surfaceInput([{ type: 'text', text: 'other-tab' }], { viewer: 'viewer-a', frameSeq: second.sequence }), /view changed/);
-  assert.deepEqual(inputs(), ['seen', 'blind']);
+  assert.deepEqual(inputs(), ['seen', 'blind', 'on-second', 'on-resized']);
 });
 
 test('opens DevTools in the viewer\'s color scheme and refuses input made on the page they replaced', async () => {
@@ -349,7 +369,7 @@ test('applies the current viewer size before publishing a newly selected scope',
   // When the user selects that scope, then the surface viewport is applied before it becomes visible.
   await manager.selectScope(manager.state().scopes[1].id, manager.state().generation);
   const calls = runtimes.get('ses_two').calls;
-  assert.deepEqual(calls.at(-1), ['resize', { width: 700, height: 500, scale: 1 }]);
+  assert.deepEqual(calls.at(-1), ['resize', { width: 700, height: 500, scale: 1, device: { width: 700, height: 500 } }]);
   assert.equal(manager.state().selectedScopeId, manager.state().scopes[1].id);
 });
 
@@ -372,7 +392,7 @@ test('gives agent tabs the desktop size once no viewer is attached, and the pane
   assert.equal(runtimes.get('ses_two').calls.some(([kind]) => kind === 'resize'), false);
 
   await manager.surfaceFrame({ after: 0, wait: 0 });
-  assert.deepEqual(runtimes.get('ses_two').calls.filter(([kind]) => kind === 'resize'), [['resize', { width: 482, height: 1041, scale: 1 }]]);
+  assert.deepEqual(runtimes.get('ses_two').calls.filter(([kind]) => kind === 'resize'), [['resize', { width: 482, height: 1041, scale: 1, device: { width: 482, height: 1041 } }]]);
 });
 
 test('keeps the old view when input arrives during scope resize', async () => {
@@ -547,14 +567,14 @@ test('converts the viewer panel with its pixel ratio and sizes a first scope cre
   // When the first scope appears, then it gets the panel's CSS size.
   await manager.perform('browser.snapshot', {}, undefined, context('/repo', 'ses_one'));
   const runtime = runtimes.get('ses_one');
-  assert.deepEqual(runtime.calls.find(([kind]) => kind === 'resize'), ['resize', { width: 700, height: 500, scale: 2 }]);
+  assert.deepEqual(runtime.calls.find(([kind]) => kind === 'resize'), ['resize', { width: 700, height: 500, scale: 2, device: { width: 1400, height: 1000 } }]);
 
   // When the window moves to a 1x display, then the page keeps its CSS size, and the host's next measurement uses the new ratio.
   const callCount = runtime.calls.length;
   await manager.setDevicePixelRatio(1);
   assert.equal(runtime.calls.length, callCount);
   await manager.surfaceResize({ width: 800, height: 600 });
-  assert.deepEqual(runtime.calls.at(-1), ['resize', { width: 800, height: 600, scale: 1 }]);
+  assert.deepEqual(runtime.calls.at(-1), ['resize', { width: 800, height: 600, scale: 1, device: { width: 800, height: 600 } }]);
 
   // When the dock sets a viewport, then it is marked as the viewer's and guarded like other dock mutations.
   await manager.setViewport({ mode: 'fixed', width: 500, height: 400, mobile: false }, manager.state().generation);
@@ -596,7 +616,7 @@ test('works out a panel measured before the dock reported its pixel ratio once t
 
   // When the ratio arrives, then the page gets the panel's CSS size.
   await manager.setDevicePixelRatio(2);
-  assert.deepEqual(runtime.calls.at(-1), ['resize', { width: 700, height: 500, scale: 2 }]);
+  assert.deepEqual(runtime.calls.at(-1), ['resize', { width: 700, height: 500, scale: 2, device: { width: 1400, height: 1000 } }]);
 });
 
 test('lists the visible tab\'s errors and warnings only for a dock whose console is open', async () => {
@@ -622,7 +642,7 @@ test('hands the viewer theme to surface input and reports a pending copy from th
   await manager.surfaceInput([{ type: 'text', text: 'x' }]);
   runtimes.get('ses_one').copyRequest = { id: 'copy-1', text: 'hello' };
 
-  assert.deepEqual(runtimes.get('ses_one').calls.at(-1), ['input', [{ type: 'text', text: 'x' }], theme]);
+  assert.deepEqual(runtimes.get('ses_one').calls.at(-1), ['input', [{ type: 'text', text: 'x' }], theme, null]);
   assert.deepEqual(manager.state().copy, { id: 'copy-1', text: 'hello' });
 });
 
@@ -749,7 +769,7 @@ test('brings the browser used last forward when the visible one closes, crashes,
   // When it is closed, then the one used last comes forward at the panel's size.
   await manager.closeScope(JSON.stringify(['/repo', 'ses_one']));
   assert.equal(visible(), 'ses_two');
-  assert.deepEqual(runtimes.get('ses_two').calls.at(-1), ['resize', { width: 800, height: 600, scale: 1 }]);
+  assert.deepEqual(runtimes.get('ses_two').calls.at(-1), ['resize', { width: 800, height: 600, scale: 1, device: { width: 800, height: 600 } }]);
 
   // When that Chrome crashes, then the next one comes forward and the crash is still reported.
   runtimes.get('ses_two').die();

@@ -4721,6 +4721,16 @@ var CODE_KEY_CODES = Object.freeze({
 });
 var virtualKeyCode = (key, code) => KEY_CODES[key] ?? (/^[a-z\d]$/i.test(key) ? key.toUpperCase().charCodeAt(0) : /^(Key[A-Z]|Digit\d)$/.test(code) ? code.charCodeAt(code.length - 1) : CODE_KEY_CODES[code] ?? 0);
 var modifiersMask = (modifiers) => (modifiers.alt ? 1 : 0) | (modifiers.ctrl ? 2 : 0) | (modifiers.meta ? 4 : 0) | (modifiers.shift ? 8 : 0);
+var jpegSize = (bytes) => {
+  for (let offset = 2; offset + 8 < bytes.length && bytes[offset] === 255; ) {
+    const marker = bytes[offset + 1];
+    if (marker >= 192 && marker <= 195) {
+      return { width: bytes.readUInt16BE(offset + 7), height: bytes.readUInt16BE(offset + 5) };
+    }
+    offset += 2 + bytes.readUInt16BE(offset + 2);
+  }
+  return null;
+};
 var mouseButton = (button) => BUTTON_NAMES[button] ?? "none";
 var heldButton = (buttons) => buttons & 1 ? "left" : buttons & 2 ? "right" : buttons & 4 ? "middle" : "none";
 var baseCharacter = (key, code) => code === `Key${key.toUpperCase()}` || code === `Digit${key}`;
@@ -4742,8 +4752,8 @@ var dispatchInput = async (page, event, scale, clickCount) => {
     const types = { down: "mousePressed", up: "mouseReleased", move: "mouseMoved" };
     await page.cdp.sendSession(page.sessionId, "Input.dispatchMouseEvent", {
       type: types[event.action],
-      x: event.x / scale,
-      y: event.y / scale,
+      x: event.x / scale.x,
+      y: event.y / scale.y,
       button: event.action === "move" ? heldButton(event.buttons) : mouseButton(event.button),
       buttons: event.buttons,
       clickCount,
@@ -4754,8 +4764,8 @@ var dispatchInput = async (page, event, scale, clickCount) => {
   if (event.type === "wheel") {
     await page.cdp.sendSession(page.sessionId, "Input.dispatchMouseEvent", {
       type: "mouseWheel",
-      x: event.x / scale,
-      y: event.y / scale,
+      x: event.x / scale.x,
+      y: event.y / scale.y,
       deltaX: event.deltaX,
       deltaY: event.deltaY,
       modifiers: modifiersMask(event.modifiers)
@@ -4848,6 +4858,8 @@ var createSurface = (runtime) => {
   let target = 0;
   let swallowEscapeUp = false;
   let lastPress = null;
+  let bound = null;
+  let streamedBound = null;
   const clickCount = (event) => {
     if (event.type !== "pointer" || event.action === "move") return 0;
     if (event.action === "up") return lastPress?.count ?? 1;
@@ -4880,9 +4892,10 @@ var createSurface = (runtime) => {
       const expected = target;
       const current = await runtime.surfacePage();
       if (closed2) throw new Error("Surface is closed");
-      if (page?.sessionId === current.sessionId && unsubscribe) return current;
+      if (page?.sessionId === current.sessionId && unsubscribe && streamedBound === bound) return current;
       detach();
       page = current;
+      streamedBound = bound;
       unsubscribe = current.cdp.onEvent((event) => {
         if (event.sessionId !== current.sessionId || event.method !== "Page.screencastFrame") return;
         void current.cdp.sendSession(current.sessionId, "Page.screencastFrameAck", {
@@ -4891,21 +4904,18 @@ var createSurface = (runtime) => {
         });
         const bytes = Buffer.from(String(event.params.data ?? ""), "base64");
         if (bytes.length === 0 || bytes.length > SURFACE_FRAME_MAX_BYTES) return;
+        const cssWidth = event.params.metadata?.deviceWidth ?? runtime.viewport?.width ?? 0;
+        const cssHeight = event.params.metadata?.deviceHeight ?? runtime.viewport?.height ?? 0;
+        const size = jpegSize(bytes) ?? { width: Math.round(cssWidth * runtime.scale), height: Math.round(cssHeight * runtime.scale) };
+        const inputScale = cssWidth > 0 && cssHeight > 0 ? { x: size.width / cssWidth, y: size.height / cssHeight } : { x: runtime.scale, y: runtime.scale };
         sequence += 1;
-        publish({
-          sequence,
-          bytes,
-          mime: "image/jpeg",
-          width: Math.round((event.params.metadata?.deviceWidth ?? runtime.viewport?.width ?? 0) * runtime.scale),
-          height: Math.round((event.params.metadata?.deviceHeight ?? runtime.viewport?.height ?? 0) * runtime.scale),
-          title: runtime.title
-        });
+        publish({ sequence, bytes, mime: "image/jpeg", ...size, inputScale, title: runtime.title });
       });
       try {
         await current.cdp.sendSession(current.sessionId, "Page.startScreencast", {
           format: "jpeg",
-          // DevTools is small text; 72 blurs it.
-          quality: current.devtools ? 90 : 72,
+          quality: current.devtools ? 90 : 55,
+          ...bound,
           everyNthFrame: 1
         });
       } catch (error) {
@@ -4955,7 +4965,7 @@ var createSurface = (runtime) => {
         waiters.add(waiter);
       });
     },
-    async input(events, theme = null) {
+    async input(events, theme = null, scale = null) {
       const current = await start();
       const menu = current.devtools ? null : runtime.contextMenu;
       for (const event of events) {
@@ -4975,7 +4985,7 @@ var createSurface = (runtime) => {
         if (runtime.dialog) return;
         if (secondary && event.action === "down") await menu.observe(current).catch(() => {
         });
-        await untilDialog(runtime, dispatchInput(current, event, runtime.scale, clickCount(event)));
+        await untilDialog(runtime, dispatchInput(current, event, scale ?? latest?.inputScale ?? { x: runtime.scale, y: runtime.scale }, clickCount(event)));
         if (secondary && event.action === "up") await menu.settle(current, theme).catch(() => {
         });
       }
@@ -4984,8 +4994,17 @@ var createSurface = (runtime) => {
       if (runtime.controller !== controller) void runtime.contextMenu.close();
       runtime.controller = controller;
     },
-    resize(size) {
-      return runtime.setPanelSize(size);
+    async resize(size) {
+      const result = await runtime.setPanelSize(size);
+      const maxWidth = Math.round(size.device?.width ?? 0);
+      const maxHeight = Math.round(size.device?.height ?? 0);
+      const next = maxWidth > 0 && maxHeight > 0 ? { maxWidth, maxHeight } : null;
+      if (next?.maxWidth !== bound?.maxWidth || next?.maxHeight !== bound?.maxHeight) {
+        bound = next;
+        if (page && !startPromise) void start().catch(() => {
+        });
+      }
+      return result;
     },
     async clipboard() {
       const current = await start();
@@ -5086,6 +5105,8 @@ var createBrowserManager = ({
   let operationQueue = Promise.resolve();
   let frameState = null;
   let frameSequence = 0;
+  const scaleChanges = [];
+  const scaleAt = (sequence) => scaleChanges.findLast((change) => change.sequence <= sequence);
   let viewGeneration = 0;
   const frameControllers = /* @__PURE__ */ new Set();
   const selectionWaiters = /* @__PURE__ */ new Set();
@@ -5524,7 +5545,7 @@ var createBrowserManager = ({
         const measuredWithoutRatio = devicePixelRatio === null;
         devicePixelRatio = ratio;
         if (!measuredWithoutRatio || !surfaceViewport) return;
-        surfaceSize = { ...cssSize(surfaceViewport, ratio), scale: ratio };
+        surfaceSize = { ...cssSize(surfaceViewport, ratio), scale: ratio, device: surfaceViewport };
         const entry = selected();
         if (entry) await entry.runtime.surfaceResize(surfaceSize);
       });
@@ -5598,6 +5619,12 @@ var createBrowserManager = ({
       observeView();
       frameSequence = Math.max(frameSequence + 1, after + 1);
       const wrapped = { ...frame, sequence: frameSequence };
+      const scale = frame.inputScale ?? null;
+      const last = scaleChanges.at(-1)?.scale;
+      if (!scaleChanges.length || last?.x !== scale?.x || last?.y !== scale?.y) {
+        scaleChanges.push({ sequence: frameSequence, scale });
+        if (scaleChanges.length > 8) scaleChanges.shift();
+      }
       frameState = {
         scopeId: entry.id,
         sourceSequence: frame.sequence,
@@ -5613,11 +5640,15 @@ var createBrowserManager = ({
       if (viewer) controllingViewer = viewer;
       return enqueue(async () => {
         const entry = requireSelected();
-        if (shownEarlierView(frameSeq)) throw new Error("The browser view changed before this input arrived");
+        const drawn = Number.isInteger(frameSeq) && frameSeq > 0;
+        const change = drawn ? scaleAt(frameSeq) : null;
+        if (shownEarlierView(frameSeq) || drawn && !change) {
+          throw new Error("The browser view changed before this input arrived");
+        }
         touch(entry);
         const { runtime } = entry;
         await runtime.surfaceControl("user");
-        return runtime.surfaceInput(events, viewerTheme);
+        return runtime.surfaceInput(events, viewerTheme, change?.scale ?? null);
       });
     },
     // What the user types in the dock's own field, for a phone whose keyboard
@@ -5664,7 +5695,7 @@ var createBrowserManager = ({
       viewerSeen();
       return enqueue(() => {
         surfaceViewport = size;
-        surfaceSize = { ...cssSize(size, devicePixelRatio ?? 1), scale: devicePixelRatio ?? 1 };
+        surfaceSize = { ...cssSize(size, devicePixelRatio ?? 1), scale: devicePixelRatio ?? 1, device: size };
         return requireSelected().runtime.surfaceResize(surfaceSize);
       });
     },
@@ -11538,7 +11569,7 @@ var createBrowserRuntime = ({
     await uploads.discardUnfinished({ owner: uploadOwner, chooserId });
   };
   runtime.surfaceFrame = (request) => surface.frame(request);
-  runtime.surfaceInput = (events, theme) => surface.input(events, theme);
+  runtime.surfaceInput = (events, theme, scale2) => surface.input(events, theme, scale2);
   runtime.surfacePaste = (text2) => surface.paste(text2);
   runtime.surfaceControl = (controller) => surface.control(controller);
   runtime.surfaceResize = (size) => surface.resize(size);

@@ -1453,6 +1453,34 @@ test('shows Chrome DevTools for the visible tab, reaching it only through the re
   const capture = Buffer.from((await runtime.perform('browser.capture', {})).base64, 'base64');
   assert.deepEqual([capture.readUInt32BE(16), capture.readUInt32BE(20)], [390, 844]);
 
+  // When the host reports a smaller panel in device pixels at 1.5x, then frames shrink to fit it, report their real size, and a click on a 14px target lands.
+  await pageEval('document.body.insertAdjacentHTML("beforeend", "<div id=dot style=\\"position:fixed;left:300px;top:700px;width:14px;height:14px\\" onclick=\\"window.dotHits = (window.dotHits || 0) + 1\\"></div>"); true');
+  await runtime.surfaceResize({ width: 667, height: 467, scale: 1.5, device: { width: 1000, height: 700 } });
+  let bounded = null;
+  await waitFor(async () => {
+    bounded = (await runtime.surfaceFrame({ after: bounded?.sequence ?? pageFrame.sequence, wait: 2_000 })) ?? bounded;
+    return bounded?.height === 700;
+  }, 10_000);
+  assert.deepEqual(jpegSize(bounded.bytes), [bounded.width, bounded.height]);
+  assert.ok(bounded.width < 780);
+  const at = (x, y) => ({ x: x * bounded.width / 390, y: y * bounded.height / 844 });
+  const clickDot = (scale) => runtime.surfaceInput([
+    { type: 'pointer', action: 'down', ...at(307, 707), button: 0, buttons: 1, modifiers },
+    { type: 'pointer', action: 'up', ...at(307, 707), button: 0, buttons: 0, modifiers },
+  ], null, scale);
+  await clickDot();
+  assert.equal(await pageEval('window.dotHits'), 1);
+
+  // When the panel grows again while the viewer still shows the smaller frame, then a click made on that frame keeps its mapping.
+  await runtime.surfaceResize({ width: 1000, height: 700, scale: 2 });
+  pageFrame = bounded;
+  await waitFor(async () => {
+    pageFrame = (await runtime.surfaceFrame({ after: pageFrame.sequence, wait: 2_000 })) ?? pageFrame;
+    return pageFrame.width === 780;
+  }, 10_000);
+  await clickDot(bounded.inputScale);
+  assert.equal(await pageEval('window.dotHits'), 2);
+
   // When the dock opens DevTools, then the surface shows Chrome's frontend at the panel's size and the viewer's ratio, connected to the page.
   await runtime.command('devtools', { open: true, colorScheme: 'dark' });
   assert.equal(runtime.devtoolsOpen, true);

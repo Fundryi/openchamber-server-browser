@@ -1078,7 +1078,7 @@ export const createBrowserRuntime = ({
     await uploads.discardUnfinished({ owner: uploadOwner, chooserId });
   };
   runtime.surfaceFrame = (request) => surface.frame(request);
-  runtime.surfaceInput = (events, theme) => surface.input(events, theme);
+  runtime.surfaceInput = (events, theme, scale) => surface.input(events, theme, scale);
   runtime.surfacePaste = (text) => surface.paste(text);
   runtime.surfaceControl = (controller) => surface.control(controller);
   runtime.surfaceResize = (size) => surface.resize(size);

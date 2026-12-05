@@ -44,6 +44,8 @@ export const createBrowserManager = ({
   let operationQueue = Promise.resolve();
   let frameState = null;
   let frameSequence = 0;
+  const scaleChanges = [];
+  const scaleAt = (sequence) => scaleChanges.findLast((change) => change.sequence <= sequence);
   let viewGeneration = 0;
   const frameControllers = new Set();
   const selectionWaiters = new Set();
@@ -528,7 +530,7 @@ export const createBrowserManager = ({
         const measuredWithoutRatio = devicePixelRatio === null;
         devicePixelRatio = ratio;
         if (!measuredWithoutRatio || !surfaceViewport) return;
-        surfaceSize = { ...cssSize(surfaceViewport, ratio), scale: ratio };
+        surfaceSize = { ...cssSize(surfaceViewport, ratio), scale: ratio, device: surfaceViewport };
         const entry = selected();
         if (entry) await entry.runtime.surfaceResize(surfaceSize);
       });
@@ -603,6 +605,12 @@ export const createBrowserManager = ({
       observeView();
       frameSequence = Math.max(frameSequence + 1, after + 1);
       const wrapped = { ...frame, sequence: frameSequence };
+      const scale = frame.inputScale ?? null;
+      const last = scaleChanges.at(-1)?.scale;
+      if (!scaleChanges.length || last?.x !== scale?.x || last?.y !== scale?.y) {
+        scaleChanges.push({ sequence: frameSequence, scale });
+        if (scaleChanges.length > 8) scaleChanges.shift();
+      }
       frameState = {
         scopeId: entry.id,
         sourceSequence: frame.sequence,
@@ -619,11 +627,15 @@ export const createBrowserManager = ({
       if (viewer) controllingViewer = viewer;
       return enqueue(async () => {
         const entry = requireSelected();
-        if (shownEarlierView(frameSeq)) throw new Error('The browser view changed before this input arrived');
+        const drawn = Number.isInteger(frameSeq) && frameSeq > 0;
+        const change = drawn ? scaleAt(frameSeq) : null;
+        if (shownEarlierView(frameSeq) || (drawn && !change)) {
+          throw new Error('The browser view changed before this input arrived');
+        }
         touch(entry);
         const { runtime } = entry;
         await runtime.surfaceControl('user');
-        return runtime.surfaceInput(events, viewerTheme);
+        return runtime.surfaceInput(events, viewerTheme, change?.scale ?? null);
       });
     },
     // What the user types in the dock's own field, for a phone whose keyboard
@@ -669,7 +681,7 @@ export const createBrowserManager = ({
       viewerSeen();
       return enqueue(() => {
         surfaceViewport = size;
-        surfaceSize = { ...cssSize(size, devicePixelRatio ?? 1), scale: devicePixelRatio ?? 1 };
+        surfaceSize = { ...cssSize(size, devicePixelRatio ?? 1), scale: devicePixelRatio ?? 1, device: size };
         return requireSelected().runtime.surfaceResize(surfaceSize);
       });
     },
