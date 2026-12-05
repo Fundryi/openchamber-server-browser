@@ -233,22 +233,20 @@ const handleInspector = async (runtime, operation, request, url) => {
   return runtime.inspectorRequest(captureId, entryId, body.includeBody);
 };
 
-const handleDownloads = async (runtime, request, response, url, access) => {
+const handleDownloads = async (runtime, request, response, url) => {
   try {
     if (request.method === 'GET' && url.pathname === '/browser/downloads') {
       const scopeId = url.searchParams.get('scopeId');
       if (!scopeId || scopeId.length > 8192) return text(response, 400, 'scopeId is required\n');
-      return json(response, 200, runtime.downloads(scopeId, access));
+      return json(response, 200, runtime.downloads(scopeId));
     }
     const operation = request.method === 'POST' ? /^\/browser\/downloads\/(save|remove|cancel)$/.exec(url.pathname)?.[1] : null;
     if (!operation) return text(response, 404, 'Not found\n');
-    if (!viewerOf(request)) return text(response, 403, 'Download commands come only from a viewer of the panel\n');
     const body = await readObjectBody(request);
     const scopeId = stringProperty(body, 'scopeId');
     const id = identityProperty(body, 'id');
-    const generation = generationProperty(body);
-    if (!scopeId || scopeId.length > 8192 || !id || generation === null) return text(response, 400, 'scopeId, id, and generation are required\n');
-    const result = await runtime.downloadOperation(operation, scopeId, id, generation, access);
+    if (!scopeId || scopeId.length > 8192 || !id) return text(response, 400, 'scopeId and id are required\n');
+    const result = await runtime.downloadOperation(operation, scopeId, id);
     return json(response, 200, { ok: true, ...result });
   } catch (error) {
     return json(response, dockErrorStatus(error), { ok: false, error: errorMessage(error) });
@@ -256,7 +254,6 @@ const handleDownloads = async (runtime, request, response, url, access) => {
 };
 
 const handlePermissions = async (runtime, request, response, url) => {
-  const viewer = viewerOf(request);
   try {
     if (url.pathname === '/browser/permissions' && request.method === 'GET') {
       const origin = normalizeOrigin(url.searchParams.get('origin'));
@@ -264,22 +261,19 @@ const handlePermissions = async (runtime, request, response, url) => {
       return json(response, 200, runtime.permissions(origin));
     }
     if (request.method === 'POST') {
-      if (!viewer) return json(response, 403, { ok: false, error: 'Site permissions change only from a viewer the host names' });
       const body = await readObjectBody(request);
       const origin = normalizeOrigin(body?.origin);
       if (!origin || !isPermissionName(body.name) || !isPermissionSetting(body.setting)) {
         return text(response, 400, 'Send an http(s) origin, a permission name, and a setting of ask, allow, or block\n');
       }
-      return json(response, 200, await runtime.setPermission(origin, body.name, body.setting, viewer));
+      return json(response, 200, await runtime.setPermission(origin, body.name, body.setting));
     }
   } catch (error) {
     const message = errorMessage(error);
     const status = error?.code === 'NOT_READY' ? 503
-      : /another viewer/i.test(message) ? 409
-        : /viewer the host names/i.test(message) ? 403
-          : /no browser scope/i.test(message) ? 404
-            : error?.code === 'CHROME_REFUSED' ? 502
-              : 500;
+      : /no browser scope/i.test(message) ? 404
+        : error?.code === 'CHROME_REFUSED' ? 502
+          : 500;
     return json(response, status, { ok: false, error: message });
   }
   return text(response, 404, 'Not found\n');
@@ -406,16 +400,15 @@ export const createService = ({ runtime, token, port = 0, config = null }) => {
     }
 
     if (request.method === 'POST' && url.pathname === '/browser/allow-blocked') {
-      const generation = generationProperty(await readObjectBody(request));
-      if (generation === null) return text(response, 400, 'generation is required\n');
-      const scope = runtime.state(access).scopes?.find((candidate) => candidate.selected);
+      const current = runtime.state(access);
+      const scope = current.scopes?.find((candidate) => candidate.selected);
       const origin = /^blocked: (\S+) is /.exec(scope?.blocked ?? '')?.[1];
       if (!origin || !config) return json(response, 409, { ok: false, error: 'This tab is not blocked' });
       try {
         addAllowedOrigin(config.state().path, origin);
         config.reload();
         if (!config.state().allowedOrigins.includes(origin)) throw new Error(config.state().error ?? `${origin} is not in force yet`);
-        await runtime.navigate(scope.blockedUrl ?? scope.url, generation, access);
+        await runtime.navigate(scope.blockedUrl ?? scope.url, current.generation, access);
         return json(response, 200, runtime.state(access));
       } catch (error) {
         return json(response, dockErrorStatus(error), { ok: false, error: errorMessage(error) });
@@ -487,11 +480,10 @@ export const createService = ({ runtime, token, port = 0, config = null }) => {
     if (request.method === 'POST' && url.pathname === '/browser/paste') {
       const body = await readObjectBody(request);
       const pasted = stringProperty(body, 'text');
-      const generation = generationProperty(body);
-      if (!pasted || generation === null) return text(response, 400, 'generation and text are required\n');
+      if (!pasted) return text(response, 400, 'text is required\n');
       if (pasted.length > PASTE_TEXT_MAX) return json(response, 413, { ok: false, error: `Paste at most ${PASTE_TEXT_MAX} characters` });
       try {
-        await runtime.pasteText(pasted, generation, access);
+        await runtime.pasteText(pasted, access);
         response.writeHead(204);
         return response.end();
       } catch (error) {
@@ -559,7 +551,7 @@ export const createService = ({ runtime, token, port = 0, config = null }) => {
     }
 
     if (url.pathname === '/browser/downloads' || url.pathname.startsWith('/browser/downloads/')) {
-      return handleDownloads(runtime, request, response, url, access);
+      return handleDownloads(runtime, request, response, url);
     }
 
     const uploadOperation = request.method === 'POST' ? /^\/browser\/upload\/(start|chunk|finish|cancel)$/.exec(url.pathname)?.[1] : null;

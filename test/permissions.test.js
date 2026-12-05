@@ -86,14 +86,12 @@ test('keeps a decision for replay when Chrome is not connected, and replays afte
   assert.deepEqual(JSON.parse(fs.readFileSync(filePath, 'utf8')).origins, { [origin]: { geolocation: 'block', notifications: 'allow' } });
 });
 
-test('a deferred store reads its file only once opened, and a check queued behind another change can stop a change before Chrome sees it', async (context) => {
+test('a deferred store reads its file only once opened', async (context) => {
   const filePath = path.join(tempDir(context), 'permissions.json');
   fs.writeFileSync(filePath, JSON.stringify({ version: 1, origins: { [origin]: { camera: 'block' } } }));
   const store = createPermissionStore({ filePath, deferred: true });
   const cdp = chromeStub();
-  let release = null;
   store.onApply(async (decision) => {
-    if (decision.name === 'microphone') await new Promise((resolve) => { release = resolve; });
     await applyPermission(cdp, decision);
     return true;
   });
@@ -105,17 +103,7 @@ test('a deferred store reads its file only once opened, and a check queued behin
   store.open();
   assert.equal(store.setting(origin, 'camera'), 'allow');
 
-  let otherViewerHasControl = false;
-  const first = store.set(origin, 'microphone', 'allow');
-  const second = store.set(origin, 'notifications', 'allow', () => {
-    if (otherViewerHasControl) throw new Error('Another viewer controls the browser');
-  });
-  await new Promise((resolve) => setImmediate(resolve));
-  otherViewerHasControl = true;
-  release();
-  assert.equal(await first, true);
-  await assert.rejects(second, /Another viewer controls the browser/);
+  assert.equal(await store.set(origin, 'microphone', 'allow'), true);
   assert.deepEqual(cdp.sent, ['microphone=granted']);
-  assert.equal(store.setting(origin, 'notifications'), 'ask');
   assert.deepEqual(JSON.parse(fs.readFileSync(filePath, 'utf8')).origins, { [origin]: { camera: 'allow', microphone: 'allow' } });
 });

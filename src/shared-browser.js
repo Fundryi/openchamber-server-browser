@@ -8,7 +8,7 @@ import { createUpgradeWatcher, versionOf } from './chrome-upgrade.js';
 import { adoptChrome, closeChrome, isProcessAlive, launchPersistentChrome } from './persistent-chrome.js';
 import { networkGrants, originGrants } from './config.js';
 import { applyPermission, applyStoredPermissions } from './permissions.js';
-import { PROXY_IDENTITY_HEADER, PROXY_IDENTITY_PATH, createPolicyProxy } from './policy-proxy.js';
+import { createPolicyProxy } from './policy-proxy.js';
 import { sweepUploads } from './uploads.js';
 
 const STATE_VERSION = 1;
@@ -18,11 +18,10 @@ const RESTORE_WAIT_MS = 5_000;
 const RESTART_DELAY_MS = 1_000;
 const RESTORE_WINDOW_MS = 10_000;
 const SHUTDOWN_DROP_MS = 3_000;
-const LOCK_RETRY_MS = 3_000;
+const PORT_RETRY_MS = 5_000;
 const CLOSE_CONFIRM_MS = 5_000;
 export const SHUTDOWN_DEADLINE_MS = 4_000;
-export const UNLOCK_RESERVE_MS = 1_000;
-const STATE_RACE_READ_MS = 2_000;
+export const CLOSE_RESERVE_MS = 1_000;
 const PROFILE_SIZE_TTL_MS = 5 * 60_000;
 export const RETRY_MISSING_MS = 10_000;
 export const RETRY_FIRST_MS = 10_000;
@@ -55,13 +54,12 @@ const validOwner = (owner) => Boolean(owner)
   && typeof owner.directory === 'string' && owner.directory.length > 0
   && typeof owner.sessionId === 'string' && owner.sessionId.length > 0;
 
-const emptyState = () => ({ proxyPort: null, token: null, browser: null, handbacks: {}, closing: [], tabs: [] });
+const emptyState = () => ({ proxyPort: null, browser: null, handbacks: {}, closing: [], tabs: [] });
 
 const parseState = (value) => {
   if (value?.version !== STATE_VERSION) throw new Error(`unknown state version ${JSON.stringify(value?.version)}`);
   return {
     proxyPort: Number.isInteger(value.proxyPort) && value.proxyPort > 0 && value.proxyPort < 65_536 ? value.proxyPort : null,
-    token: typeof value.token === 'string' && value.token.length > 0 ? value.token : null,
     browser: typeof value.browser === 'string' ? value.browser : null,
     handbacks: Object.fromEntries(Object.entries(value.handbacks ?? {}).filter(([, count]) => Number.isInteger(count) && count >= 0)),
     closing: (Array.isArray(value.closing) ? value.closing : []).filter((id) => typeof id === 'string' && id.length > 0),
@@ -150,8 +148,7 @@ const directoryBytes = async (directory) => {
 const wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
 export const tabLimitMessage = (maxTabs) => `The browser's tab limit (${maxTabs}) is reached; close tabs in this chat or ask the person.`;
-const UNKNOWN_HOLDER_MESSAGE = (port) => `The saved browser's proxy port ${port} is in use, and whatever holds it does not answer; this service leaves Chrome, its profile and its state alone. Free the port or stop the other program, then retry.`;
-export const ANOTHER_INSTANCE_MESSAGE = 'Another instance of the server browser service is running with this browser profile, so this one leaves Chrome alone. Stop the other instance and retry.';
+export const portInUseMessage = (port) => `The browser's proxy port ${port} is still in use, so this service leaves Chrome and its profile alone. Another copy of this service or another program holds it; stop it and retry.`;
 
 export const createSharedBrowser = ({
   chromePath = null,
@@ -165,11 +162,11 @@ export const createSharedBrowser = ({
   launch = launchPersistentChrome,
   stopChrome = closeChrome,
   now = Date.now,
-  lockRetryMs = LOCK_RETRY_MS,
+  portRetryMs = PORT_RETRY_MS,
   restoreWindowMs = RESTORE_WINDOW_MS,
   downloadPath = null,
-  onLocked = null,
-  beforeUnlock = null,
+  onProxyBound = null,
+  beforeProxyClose = null,
   permissionStore = null,
   policy = null,
   log = () => {},
@@ -184,11 +181,11 @@ export const createSharedBrowser = ({
   }
   const profileDir = configuredProfileDir ?? path.join(dataDir, 'chrome-profile');
   const statePath = path.join(dataDir, 'browser-state.json');
-  const proxyPolicy = Object.assign(policy ?? {
+  const proxyPolicy = policy ?? {
     grants: [...originGrants(allowedOrigins), ...networkGrants(allowedNetworks)],
     configPath,
     devServerGrants: devServers ? () => devServers.grants() : null,
-  }, { identity: null });
+  };
   const proxy = createPolicyProxy(proxyPolicy);
   const loaded = readState(statePath);
   const saved = loaded.state;
@@ -231,7 +228,7 @@ export const createSharedBrowser = ({
   let restartPromise = null;
   const idleChecks = new Set();
 
-  const locked = () => proxy.address !== null;
+  const bound = () => proxy.address !== null;
 
   const emit = (event) => {
     for (const listener of listeners) {
@@ -248,7 +245,6 @@ export const createSharedBrowser = ({
   const snapshot = () => ({
     version: STATE_VERSION,
     proxyPort: saved.proxyPort,
-    token: saved.token,
     browser: saved.browser,
     handbacks: saved.handbacks,
     closing: saved.closing,
@@ -275,7 +271,7 @@ export const createSharedBrowser = ({
   const flush = () => {
     clearTimeout(saveTimer);
     saveTimer = null;
-    if (!locked() || finished) return Promise.resolve();
+    if (!bound() || finished) return Promise.resolve();
     const contents = JSON.stringify(snapshot());
     saving = saving.catch(() => {}).then(async () => {
       await fs.promises.mkdir(dataDir, { recursive: true });
@@ -569,21 +565,6 @@ export const createSharedBrowser = ({
     reopenDelay = null;
   };
 
-  const probeHolder = async (port) => {
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      try {
-        const response = await fetch(`http://127.0.0.1:${port}${PROXY_IDENTITY_PATH}`, {
-          headers: { [PROXY_IDENTITY_HEADER]: saved.token ?? '' },
-          signal: AbortSignal.timeout(2_000),
-        });
-        await response.body?.cancel().catch(() => {});
-        return response.status === 204 ? 'ours' : 'foreign';
-      } catch {}
-      await wait(300);
-    }
-    return 'unknown';
-  };
-
   const freePort = () => new Promise((resolve, reject) => {
     const probe = net.createServer();
     probe.once('error', reject);
@@ -593,42 +574,10 @@ export const createSharedBrowser = ({
     });
   });
 
-  const reserveFreshState = async () => {
-    if (stateProblemPending) {
-      stateProblemPending = false;
-      await fs.promises.rename(statePath, `${statePath}.corrupt-${Date.now()}`).catch(() => {});
-    }
-    const proxyPort = await freePort();
-    const token = crypto.randomBytes(24).toString('hex');
-    await fs.promises.mkdir(dataDir, { recursive: true });
-    try {
-      await fs.promises.writeFile(statePath, JSON.stringify({ ...snapshot(), proxyPort, token }), { flag: 'wx', mode: 0o600 });
-      saved.proxyPort = proxyPort;
-      saved.token = token;
-    } catch (error) {
-      if (error?.code !== 'EEXIST') throw error;
-      const readDeadline = Date.now() + STATE_RACE_READ_MS;
-      let winner = readState(statePath);
-      while ((winner.problem || !winner.state.proxyPort) && Date.now() < readDeadline) {
-        await wait(50);
-        winner = readState(statePath);
-      }
-      if (winner.problem) throw new Error(`Another start wrote ${path.basename(statePath)} at the same time and it cannot be read yet; retry`);
-      if (winner.state.proxyPort) {
-        Object.assign(saved, winner.state);
-        unreconciled = [...saved.tabs];
-      } else {
-        saved.proxyPort = proxyPort;
-        saved.token ??= token;
-      }
-    }
-  };
-
-  const acquireLock = async () => {
-    if (locked()) return;
-    if (!saved.proxyPort) await reserveFreshState();
-    proxyPolicy.identity = saved.token;
-    const deadline = Date.now() + lockRetryMs;
+  const bindProxy = async () => {
+    if (bound()) return;
+    if (!saved.proxyPort) saved.proxyPort = await freePort();
+    const deadline = Date.now() + portRetryMs;
     for (;;) {
       try {
         await proxy.listen(saved.proxyPort);
@@ -636,22 +585,13 @@ export const createSharedBrowser = ({
       } catch (error) {
         if (error?.code !== 'EADDRINUSE' && error?.code !== 'EACCES') throw error;
       }
-      if (Date.now() >= deadline) {
-        const holder = await probeHolder(saved.proxyPort);
-        if (holder === 'ours') throw new Error(ANOTHER_INSTANCE_MESSAGE);
-        if (holder === 'unknown') throw new Error(UNKNOWN_HOLDER_MESSAGE(saved.proxyPort));
-        await proxy.listen(0);
-        break;
-      }
+      if (Date.now() >= deadline) throw new Error(portInUseMessage(saved.proxyPort));
       await wait(200);
     }
     if (stateProblemPending) {
       stateProblemPending = false;
       await fs.promises.rename(statePath, `${statePath}.corrupt-${Date.now()}`).catch(() => {});
     }
-    saved.proxyPort = Number(proxy.address.split(':').pop());
-    saved.token ??= crypto.randomBytes(24).toString('hex');
-    proxyPolicy.identity = saved.token;
     await flush();
     await sweepUploads(dataDir).catch(() => {});
   };
@@ -680,8 +620,8 @@ export const createSharedBrowser = ({
   };
 
   const start = async () => {
-    await acquireLock();
-    await onLocked?.();
+    await bindProxy();
+    await onProxyBound?.();
     if (closed) throw new Error('The browser is shutting down');
     if (chromeState !== 'restarting') setChromeState('starting');
     const proxyServer = `http://${proxy.address}`;
@@ -751,7 +691,7 @@ export const createSharedBrowser = ({
   };
 
   const scheduleRetry = (error) => {
-    if (closed || !locked() || browser?.ready) return;
+    if (closed || !bound() || browser?.ready) return;
     const missing = MISSING_CHROME.test(error?.message ?? '');
     retryDelay = missing ? 0 : Math.min(retryMaxMs, retryDelay ? retryDelay * 2 : retryFirstMs);
     clearTimeout(retryTimer);
@@ -767,7 +707,7 @@ export const createSharedBrowser = ({
     if (closed) return;
     if (message !== lastLaunchError?.message) log(`Chrome did not start: ${message}`);
     lastLaunchError = { at: new Date(now()).toISOString(), message };
-    if (locked()) setChromeState(MISSING_CHROME.test(message) ? 'missing' : 'failed');
+    if (bound()) setChromeState(MISSING_CHROME.test(message) ? 'missing' : 'failed');
     else emit({ type: 'state', state: chromeState });
     scheduleRetry(error);
   };
@@ -858,7 +798,7 @@ export const createSharedBrowser = ({
       return browser?.pid ?? null;
     },
     get identity() {
-      return saved.token;
+      return profileDir;
     },
     recentDenials: () => proxy.recentDenials(),
     policyChanged: () => proxy.policyChanged(),
@@ -897,7 +837,7 @@ export const createSharedBrowser = ({
       log(`chromePath is now ${value ?? 'unset (the installed Chrome)'}`);
       if (closed) return Promise.resolve();
       if (browser || startPromise) return controlledRestart('chromePath changed');
-      if (!locked()) return Promise.resolve();
+      if (!bound()) return Promise.resolve();
       clearTimeout(retryTimer);
       retryTimer = null;
       retryDelay = 0;
@@ -985,7 +925,7 @@ export const createSharedBrowser = ({
     },
     async closeSession(sessionId) {
       await ensure().catch(() => {});
-      if (!locked()) throw new Error(lastError?.message ?? 'The browser is not available');
+      if (!bound()) throw new Error(lastError?.message ?? 'The browser is not available');
       return admit(async () => {
         if (!saved.closing.includes(sessionId)) saved.closing = [...saved.closing, sessionId];
         restoring.tabs = restoring.tabs.filter((tab) => tab.owner.sessionId !== sessionId);
@@ -1035,7 +975,7 @@ export const createSharedBrowser = ({
       clearTimeout(retryTimer);
       retryTimer = null;
       const closeStarted = Date.now();
-      const left = () => Math.max(0, deadline - UNLOCK_RESERVE_MS - Date.now());
+      const left = () => Math.max(0, deadline - CLOSE_RESERVE_MS - Date.now());
       clearTimeout(restartTimer);
       clearTimeout(reopenTimer);
       let failure = null;
@@ -1049,7 +989,7 @@ export const createSharedBrowser = ({
           stopping = true;
           await flush().catch(() => {});
           if (!await stopChrome(current, left())) {
-            failure = new Error(`Chrome (PID ${current.pid}) did not confirm that it stopped within ${Math.round((deadline - UNLOCK_RESERVE_MS - closeStarted) / 100) / 10} s`);
+            failure = new Error(`Chrome (PID ${current.pid}) did not confirm that it stopped within ${Math.round((deadline - CLOSE_RESERVE_MS - closeStarted) / 100) / 10} s`);
           }
         }
       }
@@ -1059,7 +999,7 @@ export const createSharedBrowser = ({
       browser?.cdp.close();
       browser = null;
       chromeState = 'stopped';
-      if (locked()) await Promise.resolve().then(() => beforeUnlock?.({ deadline, failure })).catch(() => {});
+      if (bound()) await Promise.resolve().then(() => beforeProxyClose?.({ deadline, failure })).catch(() => {});
       await proxy.close();
       if (failure) throw failure;
     },

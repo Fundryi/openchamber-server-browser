@@ -2059,7 +2059,7 @@ ${GUEST_UI_LOOK_CSS}`;
     const dot = name.lastIndexOf(".");
     return dot > 0 && name.length - dot <= 12 ? [name.slice(0, dot), name.slice(dot)] : [name, ""];
   };
-  var createDownloadsSheet = ({ host: host2, scopeId, generation, keptFor, canOpenFiles = true, onChange = () => {
+  var createDownloadsSheet = ({ host: host2, scopeId, keptFor, canOpenFiles = true, onChange = () => {
   } }) => {
     const container = element("div", "sheet downloads-sheet");
     container.setAttribute("role", "dialog");
@@ -2073,7 +2073,6 @@ ${GUEST_UI_LOOK_CSS}`;
     container.append(header, list, empty);
     const local = /* @__PURE__ */ new Map();
     let items = [];
-    let canCancel = false;
     let openFiles = canOpenFiles;
     let signature = "";
     const setKept = (days) => {
@@ -2102,7 +2101,6 @@ ${GUEST_UI_LOOK_CSS}`;
         close = closeButton("Cancel download");
         close.dataset.action = "cancel";
         close.dataset.id = item.id;
-        close.disabled = !canCancel;
       } else if (item.state === "failed") {
         entry.dataset.state = "failed";
         meta.textContent = item.error ? `Failed: ${item.error}` : "Failed";
@@ -2159,7 +2157,7 @@ ${GUEST_UI_LOOK_CSS}`;
       return entry;
     };
     const render2 = () => {
-      const next = JSON.stringify([items, [...local], canCancel, openFiles]);
+      const next = JSON.stringify([items, [...local], openFiles]);
       if (next === signature) return;
       signature = next;
       const focused = list.contains(document.activeElement) ? [document.activeElement.dataset.action, document.activeElement.dataset.id] : null;
@@ -2170,7 +2168,6 @@ ${GUEST_UI_LOOK_CSS}`;
     };
     const update = (value) => {
       items = Array.isArray(value?.items) ? value.items : [];
-      canCancel = value?.canCancel === true;
       if (value?.keptForDays) setKept(value.keptForDays);
       for (const id of local.keys()) if (!items.some((item) => item.id === id)) local.delete(id);
       render2();
@@ -2198,7 +2195,7 @@ ${GUEST_UI_LOOK_CSS}`;
       if (action === "save") {
         local.set(id, "saving");
         render2();
-        void call(host2, "POST", "/browser/downloads/save", { scopeId, id, generation }).then((result) => {
+        void call(host2, "POST", "/browser/downloads/save", { scopeId, id }).then((result) => {
           local.delete(id);
           items = items.map((item) => item.id === id ? { ...item, savedPath: result.path } : item);
           render2();
@@ -2209,7 +2206,7 @@ ${GUEST_UI_LOOK_CSS}`;
         return;
       }
       button2.disabled = true;
-      void call(host2, "POST", `/browser/downloads/${action}`, { scopeId, id, generation }).then(() => {
+      void call(host2, "POST", `/browser/downloads/${action}`, { scopeId, id }).then(() => {
         if (action === "remove") items = items.filter((item) => item.id !== id);
         render2();
       }, (error) => {
@@ -2352,9 +2349,9 @@ ${GUEST_UI_LOOK_CSS}`;
     };
     const focusFirst = () => root2.querySelector('button:not(:disabled), [tabindex="0"]')?.focus();
     if (data.view === "downloads") {
-      const sheet = createDownloadsSheet({ host: host2, scopeId: data.scopeId, generation: data.generation, keptFor: data.keptFor, canOpenFiles: false, onChange: fit });
+      const sheet = createDownloadsSheet({ host: host2, scopeId: data.scopeId, keptFor: data.keptFor, canOpenFiles: false, onChange: fit });
       root2.append(sheet.element);
-      sheet.update({ items: data.items, canCancel: data.canCancel, keptForDays: data.keptFor });
+      sheet.update({ items: data.items, keptForDays: data.keptFor });
       window.setInterval(() => {
         void sheet.refresh();
       }, 1e3);
@@ -3069,7 +3066,7 @@ ${tab.url}`;
     downloadsButton.title = label;
     downloadsButton.setAttribute("aria-label", label);
     if (openSheet?.mode === "slot" && openSheet.kind === "downloads" && openSheet.scopeId === selected?.id) {
-      openSheet.sheet.update({ ...state?.downloads, items, canCancel: dockUsable() });
+      openSheet.sheet.update({ ...state?.downloads, items });
     }
   };
   var closeSheet = (reason = "closed") => {
@@ -3173,8 +3170,7 @@ ${tab.url}`;
       scopeId: selected.id,
       generation: state.generation,
       items,
-      keptFor: state.downloads?.keptForDays ?? null,
-      canCancel: dockUsable()
+      keptFor: state.downloads?.keptForDays ?? null
     }, 340, 44 + Math.max(1, items.length) * 58);
   }));
   siteInfo.addEventListener("click", () => toggleSheet("site", siteInfo, () => {
@@ -3327,7 +3323,7 @@ ${tab.url}`;
   dialogAccept.addEventListener("click", () => answerDialog(true));
   blockedAllow.addEventListener("click", () => {
     if (!state || blockedRow.hidden) return;
-    void request("/browser/allow-blocked", { generation: state.generation });
+    void request("/browser/allow-blocked", {});
   });
   dialogCancel.addEventListener("click", () => answerDialog(false));
   dialogInput.addEventListener("keydown", (event) => {
@@ -3611,7 +3607,7 @@ ${tab.url}`;
     const result = await host.serviceRequest({
       method: "POST",
       path: "/browser/paste",
-      body: JSON.stringify({ text: pasted, generation: state.generation })
+      body: JSON.stringify({ text: pasted })
     }).catch(() => null);
     if (result?.status === 204) return showPaste(false);
     pasteMessage.textContent = errorFromBody(result?.body) ?? "Paste failed";

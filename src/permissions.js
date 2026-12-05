@@ -117,7 +117,7 @@ const writeAtomically = async (filePath, contents) => {
   }
 };
 
-export const PERMISSIONS_NOT_READY = 'The browser is starting or another instance owns it';
+export const PERMISSIONS_NOT_READY = 'The browser is starting';
 
 export const createPermissionStore = ({ filePath = null, defaults = {}, deferred = false } = {}) => {
   let decisions = new Map();
@@ -211,12 +211,9 @@ export const createPermissionStore = ({ filePath = null, defaults = {}, deferred
       queue = run;
       return run;
     },
-    set(origin, name, value, check = null) {
+    set(origin, name, value) {
       requireOpen();
-      return this.exclusive(() => {
-        check?.();
-        return update(origin, name, value);
-      });
+      return this.exclusive(() => update(origin, name, value));
     },
     setDefaults(next) {
       return this.exclusive(async () => {

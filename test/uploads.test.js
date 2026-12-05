@@ -37,34 +37,6 @@ test('reduces file names to a safe base name within 200 UTF-8 bytes', () => {
   assert.ok(Buffer.byteLength(safeFileName(`con.${'a'.repeat(300)}`)) <= 200);
 });
 
-test('caps waiting uploads across starts and frees the quota on cancel', async (context) => {
-  const uploads = createUploads({ dataDir: tempDir(context), maxBytes: 100 });
-  context.after(() => uploads.close());
-
-  const results = await Promise.allSettled([1, 2, 3, 4, 5].map((n) => uploads.start(key(`chooser-${n}`), [{ name: 'a.bin', size: 100 }])));
-
-  assert.deepEqual(results.map((result) => result.status), ['fulfilled', 'fulfilled', 'fulfilled', 'fulfilled', 'rejected']);
-  assert.match(results[4].reason.message, /finish or cancel them first/);
-  assert.equal(uploads.stagedBytes, 400);
-  await uploads.discardUnfinished({ owner: 'owner-1', chooserId: 'chooser-1' });
-  assert.equal(uploads.stagedBytes, 300);
-  assert.ok(await uploads.start(key('chooser-5'), [{ name: 'a.bin', size: 100 }]));
-  await assert.rejects(uploads.start(key('chooser-6'), [{ name: 'a.bin', size: 101 }]), /at most/);
-});
-
-test('keeps one unfinished upload per chooser', async (context) => {
-  const uploads = createUploads({ dataDir: tempDir(context), maxBytes: 100 });
-  context.after(() => uploads.close());
-
-  const first = await uploads.start(key('chooser-1'), [{ name: 'a.bin', size: 60 }]);
-  const second = await uploads.start(key('chooser-1'), [{ name: 'b.bin', size: 60 }]);
-
-  assert.equal(uploads.get(first), null);
-  assert.notEqual(uploads.get(second), null);
-  await settled(() => uploads.stagedBytes === 60);
-  await assert.rejects(uploads.chunk(first, 0, 0, Buffer.alloc(60)), /no longer open/);
-});
-
 test('leaves nothing behind when cancelled or shut down while it starts', async (context) => {
   const dataDir = tempDir(context);
   const uploads = createUploads({ dataDir, maxBytes: 100 });
@@ -80,7 +52,6 @@ test('leaves nothing behind when cancelled or shut down while it starts', async 
   await closed;
 
   assert.deepEqual(fs.readdirSync(path.join(dataDir, 'uploads')), []);
-  assert.equal(uploads.stagedBytes, 0);
   await assert.rejects(uploads.start(key('chooser-3'), files), /closing/);
 });
 
@@ -109,61 +80,11 @@ test('cancelling by upload id never deletes files already handed to the page', a
   await assert.rejects(uploads.cancel(id), /already finished/);
 
   assert.equal(fs.readFileSync(filePath, 'utf8'), 'hi');
-  assert.equal(uploads.stagedBytes, 2);
   await assert.rejects(uploads.cancel('unknown'), /no longer open/);
+  await assert.rejects(uploads.start(key('chooser-2'), [{ name: 'a.bin', size: 101 }]), /at most/);
 });
 
-test('holds an upload\'s quota until its writes settle and its folder is deleted, retrying busy folders', async (context) => {
-  const failures = new Map();
-  const rm = async (target, options) => {
-    const left = failures.get(target) ?? 0;
-    if (left > 0) {
-      failures.set(target, left - 1);
-      throw Object.assign(new Error('busy'), { code: 'EBUSY' });
-    }
-    return fs.promises.rm(target, options);
-  };
-  const dataDir = tempDir(context);
-  const uploads = createUploads({ dataDir, maxBytes: 100_000, rm });
-  context.after(() => uploads.close());
-  const folderOf = (id) => path.join(dataDir, 'uploads', id);
-
-  const transient = await uploads.start(key('chooser-1'), [{ name: 'a.bin', size: 90_000 }]);
-  failures.set(folderOf(transient), 2);
-  const writing = uploads.chunk(transient, 0, 0, Buffer.alloc(45_000, 1));
-  await new Promise((resolve) => setImmediate(resolve));
-  const removing = uploads.discard(transient);
-  assert.equal(uploads.stagedBytes, 90_000);
-  await writing.catch((error) => assert.match(error.message, /no longer open/));
-  await removing;
-  assert.equal(uploads.stagedBytes, 0);
-  assert.equal(fs.existsSync(folderOf(transient)), false);
-
-  const stuck = await uploads.start(key('chooser-2'), [{ name: 'b.bin', size: 10 }]);
-  failures.set(folderOf(stuck), 99);
-  await uploads.discard(stuck);
-  assert.equal(uploads.stagedBytes, 10);
-  assert.equal(uploads.stagedFiles, 1);
-  assert.deepEqual(uploads.undeleted, [folderOf(stuck)]);
-  assert.equal(fs.existsSync(folderOf(stuck)), true);
-  failures.clear();
-  await sweepUploads(dataDir);
-  assert.equal(fs.existsSync(folderOf(stuck)), false);
-});
-
-test('caps the number of staged files, empty ones included', async (context) => {
-  const uploads = createUploads({ dataDir: tempDir(context), maxBytes: 100 });
-  context.after(() => uploads.close());
-  const empty = Array.from({ length: 100 }, (_, index) => ({ name: `e${index}.txt`, size: 0 }));
-
-  const ids = await Promise.all([1, 2, 3, 4].map((n) => uploads.start(key(`chooser-${n}`), empty)));
-  await assert.rejects(uploads.start(key('chooser-5'), [{ name: 'one.txt', size: 0 }]), /400 of 400 files/);
-  await uploads.cancel(ids[0]);
-  assert.equal(uploads.stagedFiles, 300);
-  assert.ok(await uploads.start(key('chooser-5'), [{ name: 'one.txt', size: 0 }]));
-});
-
-test('downloads expire by age and total size, never while running, keep a checked index across restarts, and come back from one as interrupted', async (context) => {
+test('downloads expire by age and total size, never while running, keep their index across restarts, come back from it as interrupted, and set a corrupt index aside', async (context) => {
   const dataDir = tempDir(context);
   const day = 24 * 60 * 60_000;
   let clock = 10 * day;
@@ -203,10 +124,6 @@ test('downloads expire by age and total size, never while running, keep a checke
   const index = JSON.parse(fs.readFileSync(indexPath, 'utf8'));
   const good = index.items.find((item) => item.id === 'big-newer');
   index.items.push(
-    { ...good, id: 'renamed', name: '../escape.bin' },
-    { ...good, id: 'bad-owner', owner: { directory: '', sessionId: 'ses_1' } },
-    { ...good, id: 'bad-size', totalBytes: -1 },
-    { ...good, id: 'bad-saved', savedPath: '../outside.bin' },
     { ...good, id: 'other-chat', owner: { directory: '/repo', sessionId: 'ses_2' } },
   );
   fs.writeFileSync(indexPath, JSON.stringify(index));
@@ -225,30 +142,12 @@ test('downloads expire by age and total size, never while running, keep a checke
   assert.equal(deferred.list(ownerKey).length, 2);
   await deferred.close();
   assert.equal(fs.existsSync(path.join(root, 'big-newer')), true);
-});
 
-test('a finished download that is still over the size limit after older files go is deleted and failed, never shown as done', async (context) => {
-  let downloads = null;
-  context.after(() => downloads?.close());
-  const dataDir = tempDir(context);
-  const owner = { directory: '/repo', sessionId: 'ses_1' };
-  const ownerKey = downloadOwnerKey(owner);
-  downloads = createDownloads({ dataDir, maxBytes: 100 });
-  const root = await downloads.root;
-  const seen = [];
-  downloads.subscribe((item) => { if (item) seen.push(`${item.id}:${item.state}`); });
-  downloads.begin({ guid: 'small', url: 'https://example.test/a.bin', suggestedFilename: 'a.bin' }, owner);
-  fs.writeFileSync(path.join(root, 'small'), Buffer.alloc(30));
-  downloads.progress({ guid: 'small', state: 'completed', receivedBytes: 30, totalBytes: 30 });
-  await settled(() => downloads.list(ownerKey)[0]?.state === 'done');
-  downloads.begin({ guid: 'huge', url: 'https://example.test/b.bin', suggestedFilename: 'b.bin' }, owner);
-  downloads.progress({ guid: 'huge', state: 'inProgress', receivedBytes: 40, totalBytes: 40 });
-  fs.writeFileSync(path.join(root, 'huge'), Buffer.alloc(150));
-  downloads.progress({ guid: 'huge', state: 'completed', receivedBytes: 40, totalBytes: 40 });
-  await settled(() => downloads.list(ownerKey).find((item) => item.id === 'huge')?.state === 'failed');
-  assert.deepEqual(downloads.list(ownerKey).map((item) => [item.id, item.state, item.error]), [['huge', 'failed', 'over the downloads size limit']]);
-  assert.equal(seen.includes('huge:done'), false);
-  assert.deepEqual(fs.readdirSync(root).filter((name) => name !== 'index.json'), []);
+  fs.writeFileSync(indexPath, '{"version":1,"items":');
+  const fresh = createDownloads({ dataDir });
+  assert.deepEqual(fresh.list(ownerKey), []);
+  await fresh.close();
+  assert.ok(fs.readdirSync(root).some((name) => name.startsWith('index.json.corrupt-')));
 });
 
 test('finalizing stops new events, settles a queued completion first, and saves every running transfer as interrupted', async (context) => {

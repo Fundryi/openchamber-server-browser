@@ -105,20 +105,20 @@ test('never touches a DevTools endpoint whose browser id does not match the prof
   assert.deepEqual(requests, ['/json/version']);
 });
 
-test('stops without touching anything when the saved port\'s holder does not answer', async (context) => {
-  // Given a saved state whose proxy port is held by something that drops every connection.
+test('stops without touching anything when the saved proxy port stays in use', async (context) => {
+  // Given a saved state whose proxy port is held by another program.
   const dataDir = tempDir(context);
   const holder = net.createServer((socket) => socket.destroy());
   const port = await listen(holder);
   context.after(() => holder.close());
   const statePath = path.join(dataDir, 'browser-state.json');
-  const state = JSON.stringify({ version: 1, proxyPort: port, token: 'saved-token', browser: null, handbacks: {}, closing: [], tabs: [] });
+  const state = JSON.stringify({ version: 1, proxyPort: port, browser: null, handbacks: {}, closing: [], tabs: [] });
   fs.writeFileSync(statePath, state);
   let launched = false;
-  const shared = createSharedBrowser({ dataDir, lockRetryMs: 100, launch: async () => { launched = true; throw new Error('no launch expected'); } });
+  const shared = createSharedBrowser({ dataDir, portRetryMs: 100, launch: async () => { launched = true; throw new Error('no launch expected'); } });
 
-  // When it starts, then it reports the unknown holder, launches nothing, and leaves the state file as it was.
-  await assert.rejects(shared.ensure(), /does not answer/);
+  // When it starts, then it names the port, launches nothing, and leaves the state file as it was.
+  await assert.rejects(shared.ensure(), new RegExp(`proxy port ${port} is still in use`));
   await shared.close();
   assert.equal(launched, false);
   assert.equal(fs.readFileSync(statePath, 'utf8'), state);
@@ -129,12 +129,12 @@ test('keeps saved tab ownership on disk when Chrome fails to start', async (cont
   const dataDir = tempDir(context);
   const statePath = path.join(dataDir, 'browser-state.json');
   const tabs = [tab('ses_a', 'https://a.test/', { agentOpened: true }), tab('ses_b', 'https://b.test/')];
-  fs.writeFileSync(statePath, JSON.stringify({ version: 1, proxyPort: null, token: null, browser: '/devtools/browser/old', handbacks: {}, closing: [], tabs }));
+  fs.writeFileSync(statePath, JSON.stringify({ version: 1, proxyPort: null, browser: '/devtools/browser/old', handbacks: {}, closing: [], tabs }));
   const unlocking = [];
   const shared = createSharedBrowser({
     dataDir,
     launch: async () => { throw new Error('Chrome is broken'); },
-    beforeUnlock: async ({ failure }) => {
+    beforeProxyClose: async ({ failure }) => {
       const port = JSON.parse(fs.readFileSync(statePath, 'utf8')).proxyPort;
       const held = await new Promise((resolve) => {
         const probe = net.createServer().once('error', () => resolve(true)).listen(port, '127.0.0.1', () => probe.close(() => resolve(false)));

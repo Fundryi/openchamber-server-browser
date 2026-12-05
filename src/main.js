@@ -37,14 +37,14 @@ const createSharedWithDownloads = (options) => {
   const shared = createSharedBrowser({
     ...options,
     downloadPath: options.dataDir ? path.join(options.dataDir, 'downloads') : null,
-    onLocked: () => {
+    onProxyBound: () => {
       options.permissionStore?.open();
       downloads.open();
-      options.onLocked?.();
+      options.onProxyBound?.();
     },
-    beforeUnlock: async (finalization) => {
+    beforeProxyClose: async (finalization) => {
       await downloads.finalize(finalization);
-      await options.beforeUnlock?.(finalization);
+      await options.beforeProxyClose?.(finalization);
     },
   });
   connectSharedDownloads(shared, downloads);
@@ -105,11 +105,11 @@ export const startService = async ({
       dataDir: env.OPENCHAMBER_SERVICE_DATA_DIR,
       permissionStore,
       log,
-      onLocked: () => {
+      onProxyBound: () => {
         serviceLog?.open();
         statusFile?.open();
       },
-      beforeUnlock: async ({ failure }) => {
+      beforeProxyClose: async ({ failure }) => {
         denialLog?.flush();
         log(failure ? `Service stopped: ${failure.message}` : 'Service stopped');
         await statusFile?.close();

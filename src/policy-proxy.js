@@ -241,9 +241,6 @@ const denialOf = (target, decision, now) => {
 
 export const blockedMessage = (denial, configPath) => `blocked: ${denial.origin} is a ${denial.reason}${denial.address ? ` (${denial.address})` : ''}. Add "${denial.origin}" to allowedOrigins in ${configPath ?? 'the extension\'s config.json'}.`;
 
-export const PROXY_IDENTITY_PATH = '/.openchamber-server-browser/identity';
-export const PROXY_IDENTITY_HEADER = 'x-openchamber-server-browser-identity';
-
 export const createPolicyProxy = (policy = {}, { now = Date.now } = {}) => {
   let denials = [];
   const denialListeners = new Set();
@@ -280,12 +277,6 @@ export const createPolicyProxy = (policy = {}, { now = Date.now } = {}) => {
   };
 
   const server = http.createServer((request, response) => {
-    if (request.url === PROXY_IDENTITY_PATH) {
-      const known = typeof policy.identity === 'string' && request.headers[PROXY_IDENTITY_HEADER] === policy.identity;
-      response.writeHead(known ? 204 : 404, { connection: 'close' });
-      response.end();
-      return;
-    }
     void (async () => {
       let upstream = null;
       let downstreamClosed = request.aborted || response.destroyed;

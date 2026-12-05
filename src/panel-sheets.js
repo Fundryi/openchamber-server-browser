@@ -82,7 +82,7 @@ const nameParts = (name) => {
   return dot > 0 && name.length - dot <= 12 ? [name.slice(0, dot), name.slice(dot)] : [name, ''];
 };
 
-export const createDownloadsSheet = ({ host, scopeId, generation, keptFor, canOpenFiles = true, onChange = () => {} }) => {
+export const createDownloadsSheet = ({ host, scopeId, keptFor, canOpenFiles = true, onChange = () => {} }) => {
   const container = element('div', 'sheet downloads-sheet');
   container.setAttribute('role', 'dialog');
   container.setAttribute('aria-label', 'Downloads');
@@ -95,7 +95,6 @@ export const createDownloadsSheet = ({ host, scopeId, generation, keptFor, canOp
   container.append(header, list, empty);
   const local = new Map();
   let items = [];
-  let canCancel = false;
   let openFiles = canOpenFiles;
   let signature = '';
 
@@ -126,7 +125,6 @@ export const createDownloadsSheet = ({ host, scopeId, generation, keptFor, canOp
       close = closeButton('Cancel download');
       close.dataset.action = 'cancel';
       close.dataset.id = item.id;
-      close.disabled = !canCancel;
     } else if (item.state === 'failed') {
       entry.dataset.state = 'failed';
       meta.textContent = item.error ? `Failed: ${item.error}` : 'Failed';
@@ -184,7 +182,7 @@ export const createDownloadsSheet = ({ host, scopeId, generation, keptFor, canOp
   };
 
   const render = () => {
-    const next = JSON.stringify([items, [...local], canCancel, openFiles]);
+    const next = JSON.stringify([items, [...local], openFiles]);
     if (next === signature) return;
     signature = next;
     const focused = list.contains(document.activeElement) ? [document.activeElement.dataset.action, document.activeElement.dataset.id] : null;
@@ -196,7 +194,6 @@ export const createDownloadsSheet = ({ host, scopeId, generation, keptFor, canOp
 
   const update = (value) => {
     items = Array.isArray(value?.items) ? value.items : [];
-    canCancel = value?.canCancel === true;
     if (value?.keptForDays) setKept(value.keptForDays);
     for (const id of local.keys()) if (!items.some((item) => item.id === id)) local.delete(id);
     render();
@@ -225,7 +222,7 @@ export const createDownloadsSheet = ({ host, scopeId, generation, keptFor, canOp
     if (action === 'save') {
       local.set(id, 'saving');
       render();
-      void call(host, 'POST', '/browser/downloads/save', { scopeId, id, generation }).then((result) => {
+      void call(host, 'POST', '/browser/downloads/save', { scopeId, id }).then((result) => {
         local.delete(id);
         items = items.map((item) => (item.id === id ? { ...item, savedPath: result.path } : item));
         render();
@@ -236,7 +233,7 @@ export const createDownloadsSheet = ({ host, scopeId, generation, keptFor, canOp
       return;
     }
     button.disabled = true;
-    void call(host, 'POST', `/browser/downloads/${action}`, { scopeId, id, generation }).then(() => {
+    void call(host, 'POST', `/browser/downloads/${action}`, { scopeId, id }).then(() => {
       if (action === 'remove') items = items.filter((item) => item.id !== id);
       render();
     }, (error) => {
@@ -379,9 +376,9 @@ export const mountPopover = (host, root, context) => {
   };
   const focusFirst = () => root.querySelector('button:not(:disabled), [tabindex="0"]')?.focus();
   if (data.view === 'downloads') {
-    const sheet = createDownloadsSheet({ host, scopeId: data.scopeId, generation: data.generation, keptFor: data.keptFor, canOpenFiles: false, onChange: fit });
+    const sheet = createDownloadsSheet({ host, scopeId: data.scopeId, keptFor: data.keptFor, canOpenFiles: false, onChange: fit });
     root.append(sheet.element);
-    sheet.update({ items: data.items, canCancel: data.canCancel, keptForDays: data.keptFor });
+    sheet.update({ items: data.items, keptForDays: data.keptFor });
     window.setInterval(() => { void sheet.refresh(); }, 1_000);
     void sheet.refresh();
   } else if (data.view === 'site') {

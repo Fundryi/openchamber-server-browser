@@ -12,10 +12,7 @@ const SWEEP_INTERVAL_MS = 60 * 60_000;
 const LIST_MAX = 20;
 const DAY_MS = 24 * 60 * 60_000;
 const GUID = /^[A-Za-z0-9-]{1,128}$/;
-const STATES = new Set(['in_progress', 'done', 'failed', 'canceled']);
-const SAVED_PATH = /^downloads\/[^/\\]+$/;
 const INTERRUPTED = 'interrupted';
-const OVER_LIMIT = 'over the downloads size limit';
 export const FINAL_FLUSH_RESERVE_MS = 500;
 
 export const downloadOwnerKey = (owner) => JSON.stringify([owner?.directory ?? '', owner?.sessionId ?? '']);
@@ -29,28 +26,20 @@ const ownerOf = (owner) => (validOwner(owner) ? { directory: owner.directory, se
 const wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
 const count = (value) => Number.isSafeInteger(value) && value >= 0;
-const time = (value) => Number.isFinite(value) && value >= 0;
-
-const parseRecord = (value) => {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-  const { id, owner, name, url, state, receivedBytes, totalBytes, startedAt, finishedAt, error, savedPath } = value;
-  if (typeof id !== 'string' || !GUID.test(id)) return null;
-  if (owner !== null && !validOwner(owner)) return null;
-  if (typeof name !== 'string' || name.length === 0 || safeFileName(name) !== name) return null;
-  if (typeof url !== 'string' || url.length > 2048) return null;
-  if (!STATES.has(state) || !count(receivedBytes) || !(totalBytes === null || count(totalBytes))) return null;
-  if (!time(startedAt) || !(finishedAt === null || time(finishedAt))) return null;
-  if (!(error === null || (typeof error === 'string' && error.length <= 500))) return null;
-  if (!(savedPath === null || (typeof savedPath === 'string' && SAVED_PATH.test(savedPath)))) return null;
-  return { id, owner: ownerOf(owner), name, url, state, receivedBytes, totalBytes, startedAt, finishedAt, error, savedPath };
-};
 
 const readIndex = (indexPath) => {
+  let text;
   try {
-    const value = JSON.parse(fsSync.readFileSync(indexPath, 'utf8'));
-    if (value?.version !== INDEX_VERSION || !Array.isArray(value.items)) return [];
-    return value.items.map(parseRecord).filter(Boolean);
+    text = fsSync.readFileSync(indexPath, 'utf8');
   } catch {
+    return [];
+  }
+  try {
+    const value = JSON.parse(text);
+    if (value?.version !== INDEX_VERSION || !Array.isArray(value.items)) throw new Error('unknown index');
+    return value.items.filter((item) => typeof item?.id === 'string');
+  } catch {
+    try { fsSync.renameSync(indexPath, `${indexPath}.corrupt-${Date.now()}`); } catch {}
     return [];
   }
 };
@@ -193,14 +182,8 @@ export const createDownloads = ({
     } else {
       item.receivedBytes = size;
       item.totalBytes = size;
-      evictFinished(item);
-      if (usedBytes() > maxBytes) {
-        fail(item, OVER_LIMIT);
-        await removeFile(item.id);
-      } else {
-        item.state = 'done';
-        item.finishedAt = now();
-      }
+      item.state = 'done';
+      item.finishedAt = now();
     }
     changed(item);
   };
@@ -209,32 +192,6 @@ export const createDownloads = ({
     settling.add(promise);
     void promise.finally(() => settling.delete(promise));
     return promise;
-  };
-
-  const usedBytes = () => [...items.values()].reduce((sum, item) => {
-    if (item.state === 'done') return sum + (item.totalBytes ?? 0);
-    if (item.state === 'in_progress') return sum + item.receivedBytes;
-    return sum;
-  }, 0);
-
-  const evictFinished = (item) => {
-    if (usedBytes() <= maxBytes) return;
-    const finished = [...items.values()]
-      .filter((candidate) => candidate.state === 'done' && candidate !== item)
-      .sort((a, b) => (a.finishedAt ?? a.startedAt) - (b.finishedAt ?? b.startedAt));
-    for (const candidate of finished) {
-      if (usedBytes() <= maxBytes) break;
-      items.delete(candidate.id);
-      void removeFile(candidate.id);
-    }
-  };
-
-  const enforceLimit = (item) => {
-    evictFinished(item);
-    if (usedBytes() <= maxBytes || item.state !== 'in_progress') return;
-    const cancel = cancelers.get(item.id);
-    fail(item, OVER_LIMIT);
-    void Promise.resolve(cancel?.(item.id)).catch(() => {}).then(() => removeFile(item.id));
   };
 
   const interruptRunning = () => {
@@ -325,10 +282,7 @@ export const createDownloads = ({
     progress({ guid, totalBytes, receivedBytes, state }) {
       const item = items.get(guid);
       if (stopped || !item) return;
-      if (item.state !== 'in_progress') {
-        if (state === 'completed' && item.error === OVER_LIMIT) void removeFile(guid);
-        return;
-      }
+      if (item.state !== 'in_progress') return;
       if (count(receivedBytes)) item.receivedBytes = receivedBytes;
       if (count(totalBytes) && totalBytes > 0) item.totalBytes = totalBytes;
       if (state === 'completed') {
@@ -345,8 +299,6 @@ export const createDownloads = ({
         }
         item.finishedAt = now();
         void removeFile(guid);
-      } else {
-        enforceLimit(item);
       }
       changed(item);
     },

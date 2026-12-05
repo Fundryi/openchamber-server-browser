@@ -254,15 +254,6 @@ export const createBrowserManager = ({
     if (!store) throw new Error('No browser scope is available yet');
     return store;
   };
-  const requirePermissionViewer = (viewer) => {
-    if (typeof viewer !== 'string' || viewer.length === 0) throw new Error('Site permissions change only from a viewer the host names');
-    requireNoOtherViewer(viewer);
-  };
-  const requireNoOtherViewer = (viewer) => {
-    if (controller === 'user' && controllingViewer !== null && viewer !== controllingViewer) {
-      throw new Error('Another viewer controls the browser');
-    }
-  };
 
   const dockCommand = (name, parameters, expectedGeneration, access) => enqueue(async () => {
     requireDockAccess(access);
@@ -481,16 +472,11 @@ export const createBrowserManager = ({
       touch(entry);
       return entry.runtime.answerDialog(accept, promptText);
     },
-    downloads(id, { viewer = null } = {}) {
-      const canCancel = controller === 'none' || (controller === 'user' && viewer !== null && viewer === controllingViewer);
-      return { ...downloadsOf(downloadScope(id)), canCancel };
+    downloads(id) {
+      return downloadsOf(downloadScope(id));
     },
-    async downloadOperation(operation, id, downloadId, expectedGeneration, access) {
-      requireGeneration(expectedGeneration);
-      if (selectedScopeId !== id) throw new Error('The browser view changed before the dock command ran');
+    async downloadOperation(operation, id, downloadId) {
       const entry = downloadScope(id);
-      if (operation === 'cancel') requireDockAccess(access);
-      else requireNoOtherViewer(access?.viewer ?? null);
       if (operation === 'save') return entry.runtime.downloads.save(downloadId);
       if (operation === 'remove') await entry.runtime.downloads.remove(downloadId);
       else await entry.runtime.downloads.cancel(downloadId);
@@ -528,10 +514,9 @@ export const createBrowserManager = ({
     permissions(origin) {
       return permissionsOf().view(origin);
     },
-    async setPermission(origin, name, setting, viewer) {
-      requirePermissionViewer(viewer);
+    async setPermission(origin, name, setting) {
       const store = permissionsOf();
-      await store.set(origin, name, setting, () => requirePermissionViewer(viewer));
+      await store.set(origin, name, setting);
       return store.view(origin);
     },
     setViewerTheme(theme) {
@@ -657,14 +642,12 @@ export const createBrowserManager = ({
         await entry.runtime.surfaceInput(events, viewerTheme);
       });
     },
-    pasteText(text, expectedGeneration, access = {}) {
+    pasteText(text, access = {}) {
       lastInputAt = now();
       return enqueue(async () => {
         if (controller !== 'user' || !access.viewer || access.viewer !== controllingViewer) {
           throw new Error(PASTE_NEEDS_FIELD);
         }
-        requireDockAccess(access);
-        requireGeneration(expectedGeneration);
         const entry = requireSelected();
         touch(entry);
         await entry.runtime.surfacePaste(text);

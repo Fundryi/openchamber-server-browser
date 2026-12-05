@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_MAX_UPLOAD_BYTES, UPLOAD_CHUNK_BYTES, UPLOAD_MAX_FILES, UPLOAD_NAME_MAX, UPLOAD_STAGED_FILES_MAX } from './upload-limits.js';
+import { DEFAULT_MAX_UPLOAD_BYTES, UPLOAD_CHUNK_BYTES, UPLOAD_MAX_FILES, UPLOAD_NAME_MAX } from './upload-limits.js';
 
 const UPLOAD_LIFETIME_MS = 60 * 60 * 1000;
 const NAME_BYTES_MAX = 200;
@@ -31,20 +31,6 @@ export const safeFileName = (name) => {
 const megabytes = (bytes) => `${Math.round((bytes / (1024 * 1024)) * 10) / 10} MB`;
 
 const gone = () => new Error('That upload is no longer open');
-
-const RETRYABLE_REMOVAL = new Set(['EBUSY', 'EPERM', 'ENOTEMPTY']);
-
-const removeDirectory = async (rm, directory) => {
-  for (let attempt = 1; ; attempt += 1) {
-    try {
-      await rm(directory, { recursive: true, force: true });
-      return true;
-    } catch (error) {
-      if (!RETRYABLE_REMOVAL.has(error?.code) || attempt >= 5) return false;
-      await new Promise((resolve) => setTimeout(resolve, 100 * attempt));
-    }
-  }
-};
 
 const writeAll = async (filePath, bytes, position) => {
   const handle = await fs.open(filePath, 'r+');
@@ -79,14 +65,8 @@ const validFiles = (files) => Array.isArray(files) && files.length > 0 && files.
 export const createUploads = ({
   dataDir = null,
   maxBytes = DEFAULT_MAX_UPLOAD_BYTES,
-  totalBytes = maxBytes * 4,
-  totalFiles = UPLOAD_STAGED_FILES_MAX,
-  rm = fs.rm,
 } = {}) => {
   const uploads = new Map();
-  const undeleted = new Set();
-  let staged = 0;
-  let stagedFiles = 0;
   let rootPromise = null;
   let ownRoot = null;
   let closed = false;
@@ -107,12 +87,7 @@ export const createUploads = ({
     upload.removal = (async () => {
       await upload.ready.catch(() => {});
       await Promise.allSettled(upload.writes);
-      if (upload.directory && !(await removeDirectory(rm, upload.directory))) {
-        undeleted.add(upload.directory);
-        return;
-      }
-      staged -= upload.bytes;
-      stagedFiles -= upload.fileCount;
+      if (upload.directory) await fs.rm(upload.directory, { recursive: true, force: true }).catch(() => {});
     })();
     return upload.removal;
   };
@@ -144,16 +119,6 @@ export const createUploads = ({
   return {
     setMaxBytes(value) {
       maxBytes = value;
-      totalBytes = value * 4;
-    },
-    get stagedBytes() {
-      return staged;
-    },
-    get stagedFiles() {
-      return stagedFiles;
-    },
-    get undeleted() {
-      return [...undeleted];
     },
     get(id) {
       const upload = uploads.get(id);
@@ -164,14 +129,8 @@ export const createUploads = ({
       if (!validFiles(files)) return Promise.reject(new Error(`Send from 1 to ${UPLOAD_MAX_FILES} files, each with a name and a size in bytes`));
       const bytes = files.reduce((sum, file) => sum + file.size, 0);
       if (bytes > maxBytes) return Promise.reject(new Error(`The files are ${megabytes(bytes)}; the browser takes at most ${megabytes(maxBytes)} per upload`));
-      for (const upload of uploads.values()) if (upload.chooserId === chooserId && !upload.finished) void remove(upload);
-      if (staged + bytes > totalBytes || stagedFiles + files.length > totalFiles) {
-        return Promise.reject(new Error(`Uploads already waiting in the browser take ${megabytes(staged)} of ${megabytes(totalBytes)} and ${stagedFiles} of ${totalFiles} files; finish or cancel them first`));
-      }
-      staged += bytes;
-      stagedFiles += files.length;
       const upload = {
-        id: crypto.randomUUID(), owner, tabId, chooserId, binding, bytes, fileCount: files.length,
+        id: crypto.randomUUID(), owner, tabId, chooserId, binding,
         directory: null, files: [], writes: new Set(), finished: false, removed: false, removal: null, timer: null,
       };
       uploads.set(upload.id, upload);
@@ -241,7 +200,7 @@ export const createUploads = ({
       const cleanup = (async () => {
         await Promise.all([...uploads.values()].map((upload) => remove(upload, true)));
         await rootPromise?.catch(() => {});
-        if (ownRoot) await removeDirectory(rm, ownRoot);
+        if (ownRoot) await fs.rm(ownRoot, { recursive: true, force: true }).catch(() => {});
       })();
       if (timeoutMs === Infinity) return cleanup;
       let timer;

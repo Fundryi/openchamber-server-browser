@@ -788,7 +788,7 @@ const renderDownloadsButton = (selected) => {
   downloadsButton.title = label;
   downloadsButton.setAttribute('aria-label', label);
   if (openSheet?.mode === 'slot' && openSheet.kind === 'downloads' && openSheet.scopeId === selected?.id) {
-    openSheet.sheet.update({ ...state?.downloads, items, canCancel: dockUsable() });
+    openSheet.sheet.update({ ...state?.downloads, items });
   }
 };
 
@@ -903,7 +903,6 @@ downloadsButton.addEventListener('click', () => toggleSheet('downloads', downloa
     generation: state.generation,
     items,
     keptFor: state.downloads?.keptForDays ?? null,
-    canCancel: dockUsable(),
   }, 340, 44 + Math.max(1, items.length) * 58);
 }));
 
@@ -1067,7 +1066,7 @@ const answerDialog = (accept) => {
 dialogAccept.addEventListener('click', () => answerDialog(true));
 blockedAllow.addEventListener('click', () => {
   if (!state || blockedRow.hidden) return;
-  void request('/browser/allow-blocked', { generation: state.generation });
+  void request('/browser/allow-blocked', {});
 });
 dialogCancel.addEventListener('click', () => answerDialog(false));
 // Frames have no forms, so Enter and Escape answer by hand.
@@ -1388,7 +1387,7 @@ const sendPaste = async (pasted) => {
   const result = await host.serviceRequest({
     method: 'POST',
     path: '/browser/paste',
-    body: JSON.stringify({ text: pasted, generation: state.generation }),
+    body: JSON.stringify({ text: pasted }),
   }).catch(() => null);
   if (result?.status === 204) return showPaste(false);
   pasteMessage.textContent = errorFromBody(result?.body) ?? 'Paste failed';
