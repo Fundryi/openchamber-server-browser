@@ -75,7 +75,7 @@ export const collectStatus = async ({
     tabs: {
       total: owners.reduce((sum, owner) => sum + owner.tabs, 0) + unassigned,
       maxTabs: shared.maxTabs ?? null,
-      byChat: owners.map(({ directory, sessionId, tabs }) => ({ directory, sessionId, tabs })),
+      byChat: owners.map(({ directory, sessionId, tabs, frozen = 0, sleeping = 0 }) => ({ directory, sessionId, tabs, frozen, sleeping })),
       unassigned,
     },
     memory: { pssBytes },

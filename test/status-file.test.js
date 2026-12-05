@@ -69,7 +69,7 @@ test('status.json says whether Chrome runs, with which config, and why its last 
       lastLaunchError: { at: '2026-01-02T02:59:00.000Z', message: 'Chrome or Chromium was not found.' },
       upgrade: null,
     }),
-    owners: () => ({ owners: [{ directory: '/repo', sessionId: 'ses_a', tabs: 2 }], unassigned: 1 }),
+    owners: () => ({ owners: [{ directory: '/repo', sessionId: 'ses_a', tabs: 2, frozen: 1, sleeping: 3 }], unassigned: 1 }),
   };
   let collected = 0;
   const statusFile = createStatusFile({
@@ -108,7 +108,7 @@ test('status.json says whether Chrome runs, with which config, and why its last 
     config: { path: '~/data/config.json', valid: true, allowedOrigins: ['https://app.example'] },
     recentDenials: [],
     viewer: { attached: true, lastInputAt: '2026-01-02T03:04:00.000Z' },
-    tabs: { total: 3, maxTabs: 20, byChat: [{ directory: '/repo', sessionId: 'ses_a', tabs: 2 }], unassigned: 1 },
+    tabs: { total: 3, maxTabs: 20, byChat: [{ directory: '/repo', sessionId: 'ses_a', tabs: 2, frozen: 1, sleeping: 3 }], unassigned: 1 },
     memory: { pssBytes: 123_456 },
     upgrade: null,
   });

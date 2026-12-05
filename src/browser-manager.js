@@ -64,6 +64,7 @@ export const createBrowserManager = ({
   let performing = 0;
   let viewerSeenAt = -Infinity;
   let lastInputAt = null;
+  let shownScope = { id: null, ready: null };
 
   const enqueue = (operation) => {
     const pending = operationQueue.catch(() => {}).then(operation);
@@ -287,7 +288,7 @@ export const createBrowserManager = ({
       const id = event.key ?? UNASSIGNED_ID;
       if (!scopes.has(id)) void syncScopes().catch(() => {});
     });
-    shared.protect(() => [selected()?.runtime.activeTargetId]);
+    shared.protect(() => (viewerAttached() || controller === 'user' ? [selected()?.runtime.activeTargetId] : []));
     shared.whenIdle?.(() => performing === 0 && (lastInputAt === null || now() - lastInputAt >= VIEWER_INPUT_QUIET_MS));
   }
 
@@ -572,7 +573,11 @@ export const createBrowserManager = ({
         });
       }
       touch(entry);
+      if (!viewerAttached() || shownScope.id !== entry.id) {
+        shownScope = { id: entry.id, ready: entry.runtime.reopenSleeping?.().catch(() => {}) ?? null };
+      }
       viewerSeen();
+      await shownScope.ready;
       if (entry.panelReleased && surfaceSize) {
         entry.panelReleased = false;
         await entry.runtime.surfaceResize(surfaceSize).catch(() => {});

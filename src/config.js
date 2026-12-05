@@ -9,7 +9,16 @@ import { DEFAULT_MAX_UPLOAD_BYTES } from './upload-limits.js';
 
 const HTTP_PROTOCOLS = new Set(['http:', 'https:']);
 const PROFILE_MODES = new Set(['persistent', 'temporary']);
-const DEFAULT_MAX_TABS = 20;
+export const DEFAULT_IDLE_FREEZE_MINUTES = 60;
+export const DEFAULT_IDLE_CLOSE_HOURS = 24;
+
+const parseIdle = (value, key, max, unit) => {
+  if (value[key] === undefined) return null;
+  if (typeof value[key] !== 'number' || !Number.isFinite(value[key]) || value[key] < 0 || value[key] > max) {
+    throw new Error(`config.${key} must be a number of ${unit} from 0 (off) to ${max}`);
+  }
+  return value[key];
+};
 
 const parseAllowedOrigin = (value, index) => {
   if (typeof value !== 'string' || value.trim() !== value || value.length === 0) {
@@ -104,6 +113,8 @@ export const parseConfig = (value) => {
   if (value.maxUploadBytes !== undefined && (!Number.isSafeInteger(value.maxUploadBytes) || value.maxUploadBytes < 1)) {
     throw new Error('config.maxUploadBytes must be a positive whole number of bytes');
   }
+  const idleFreezeMinutes = parseIdle(value, 'idleFreezeMinutes', 10_080, 'minutes') ?? DEFAULT_IDLE_FREEZE_MINUTES;
+  const idleCloseHours = parseIdle(value, 'idleCloseHours', 8_760, 'hours') ?? DEFAULT_IDLE_CLOSE_HOURS;
   const profileDir = value.profileDir === undefined ? null : parseProfileDir(value.profileDir);
   const allowedOrigins = (value.allowedOrigins ?? []).map(parseAllowedOrigin);
   const downloads = parseDownloadLimits(value);
@@ -115,7 +126,9 @@ export const parseConfig = (value) => {
     discoverDevServers: value.discoverDevServers === true,
     profile: value.profile ?? 'persistent',
     profileDir,
-    maxTabs: value.maxTabs ?? DEFAULT_MAX_TABS,
+    maxTabs: value.maxTabs ?? null,
+    idleFreezeMinutes,
+    idleCloseHours,
     maxUploadBytes: value.maxUploadBytes ?? DEFAULT_MAX_UPLOAD_BYTES,
     permissions: parsePermissionDefaults(value.permissions),
   });

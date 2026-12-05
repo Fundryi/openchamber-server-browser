@@ -1589,6 +1589,14 @@ const startLoginFixture = async () => {
       response.end('<title>Login</title><script>localStorage.setItem("user", "alice")</script>');
       return;
     }
+    if (request.url === '/counter') {
+      response.end('<title>Counter</title><script>window.n = 0; setInterval(() => { n += 1; document.body.textContent = n; }, 20)</script>');
+      return;
+    }
+    if (request.url === '/dialog') {
+      response.end('<title>Dialog</title><script>setTimeout(() => confirm("Stay?"), 1_500)</script>');
+      return;
+    }
     if (request.url === '/popup') {
       response.end('<title>Popup</title><button id="open" style="width:300px;height:200px" onclick="window.open(\'/child\')">Open</button>');
       return;
@@ -1819,10 +1827,133 @@ test('at the tab limit, a chat closes only its own least recently used hidden ta
   // When chat A, whose only tab the viewer shows, opens another, then it is refused and nobody's tab closes.
   await saved.manager.selectScope(saved.scope('ses_a').id, saved.manager.state().generation);
   await saved.manager.selectTab(saved.scope('ses_a').tabs[0].id, saved.manager.state().generation);
+  await saved.manager.surfaceFrame({ after: 0, wait: 3_000 });
   await assert.rejects(saved.open('ses_a', '/a2'), /tab limit \(3\) is reached; close tabs in this chat or ask the person/);
   assert.deepEqual(saved.urls('ses_a'), ['/a']);
   assert.deepEqual(saved.urls('ses_b'), bTabs);
   assert.equal(saved.manager.state().browser.tabs, 3);
+});
+
+test('freezes a tab unused past idleFreezeMinutes and wakes it intact, closes it past idleCloseHours and reopens it by URL on the chat\'s next action, and archive forgets it', { skip: chromePath ? false : 'Chrome is unavailable', timeout: 120_000 }, async (context) => {
+  // Given a saved browser with no tab limit and a clock the test moves: chat A has a counting page and a page that
+  // opens a dialog, chat B has a page the viewer shows.
+  const web = await startLoginFixture();
+  context.after(() => close(web.server));
+  const saved = await createSavedBrowser(context, web);
+  let clock = Date.now();
+  const lines = [];
+  await saved.start({ now: () => clock, idleSweepMs: 3_600_000, log: (line) => lines.push(line) });
+  assert.equal(saved.shared.maxTabs, null);
+  const chatA = { directory: '/repo', sessionId: 'ses_a' };
+  const counter = await saved.open('ses_a', '/counter');
+  await saved.open('ses_a', '/dialog');
+  await saved.open('ses_b', '/b');
+  await new Promise((resolve) => setTimeout(resolve, 2_500));
+  const show = async (sessionId) => {
+    if (!saved.scope(sessionId).selected) await saved.manager.selectScope(saved.scope(sessionId).id, saved.manager.state().generation);
+    return saved.manager.surfaceFrame({ after: 0, wait: 3_000 });
+  };
+  const counts = (sessionId) => {
+    const owner = saved.shared.owners().owners.find((entry) => entry.sessionId === sessionId);
+    return owner ? [owner.tabs, owner.frozen, owner.sleeping] : null;
+  };
+  const read = async () => {
+    const cdp = await connectCdp((await saved.shared.ensure()).endpoint);
+    try {
+      const { sessionId } = await cdp.send('Target.attachToTarget', { targetId: counter.tabId, flatten: true });
+      return (await cdp.sendSession(sessionId, 'Runtime.evaluate', { expression: 'n', returnByValue: true })).result.value;
+    } finally {
+      cdp.close();
+    }
+  };
+  const counting = async () => {
+    const first = await read();
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    return [first, await read()];
+  };
+  const idleFor = async (minutes, sessionId = 'ses_b') => {
+    await show(sessionId);
+    clock += minutes * 60_000;
+    await saved.shared.sweepIdle();
+  };
+
+  // When an hour passes, then the counting page freezes with its count kept; the dialog page and the shown page stay awake.
+  await idleFor(61);
+  assert.deepEqual(counts('ses_a'), [2, 1, 0]);
+  assert.deepEqual(counts('ses_b'), [1, 0, 0]);
+  const [frozenAt, frozenLater] = await counting();
+  assert.ok(frozenAt > 0);
+  assert.equal(frozenLater, frozenAt);
+  assert.ok(lines.some((line) => /^Froze a tab unused for 61 min \(http:\/\/127\.0\.0\.1:\d+\)$/.test(line)));
+
+  // When the agent acts on it, then it wakes and counts on from where it stopped.
+  await saved.manager.perform('browser.snapshot', { tabId: counter.tabId }, undefined, chatA);
+  assert.deepEqual(counts('ses_a'), [2, 0, 0]);
+  const [wokenAt, wokenLater] = await counting();
+  assert.ok(wokenAt >= frozenAt && wokenLater > wokenAt, `${frozenAt} → ${wokenAt} → ${wokenLater}`);
+
+  // When both freeze (the agent's action answered the dialog) and the panel shows that chat, then its shown tab wakes and the live view moves.
+  await idleFor(61);
+  assert.deepEqual(counts('ses_a'), [2, 2, 0]);
+  const frame = await show('ses_a');
+  assert.deepEqual(counts('ses_a'), [2, 1, 0]);
+  assert.ok((await saved.manager.surfaceFrame({ after: frame.sequence, wait: 3_000 }))?.sequence > frame.sequence);
+
+  // When a day passes, then both pages close and are remembered in order.
+  await idleFor(25 * 60);
+  assert.deepEqual(counts('ses_a'), [0, 0, 2]);
+  assert.deepEqual(saved.urls('ses_a'), []);
+  assert.deepEqual(JSON.parse(fs.readFileSync(saved.statePath, 'utf8')).sleeping.map((tab) => [tab.owner.sessionId, tab.url.replace(web.origin, ''), tab.position]), [['ses_a', '/counter', 0], ['ses_a', '/dialog', 1]]);
+  assert.ok(lines.some((line) => /^Closed a tab unused for 25(\.\d)? h \(http:\/\/127\.0\.0\.1:\d+\); it reopens when its chat uses the browser$/.test(line)));
+
+  // When the chat uses the browser again, then the pages reopen from their addresses under new ids.
+  const snapshot = await saved.manager.perform('browser.snapshot', {}, undefined, chatA);
+  assert.deepEqual(saved.urls('ses_a'), ['/counter', '/dialog']);
+  assert.deepEqual(counts('ses_a'), [2, 0, 0]);
+  assert.ok(snapshot.tabs.some((tab) => tab.url.endsWith('/counter') && tab.id !== counter.tabId));
+
+  // When they sleep again and the chat is archived, then its tabs close and nothing is remembered for it.
+  await idleFor(25 * 60);
+  assert.ok(counts('ses_a')[2] >= 1);
+  await saved.manager.closeSession('ses_a');
+  assert.equal(counts('ses_a'), null);
+  assert.deepEqual(JSON.parse(fs.readFileSync(saved.statePath, 'utf8')).sleeping, []);
+  assert.deepEqual(counts('ses_b'), [1, 0, 0]);
+
+  // When chat B's background tab sleeps while the panel keeps showing its first tab, then frame polling does not reopen it.
+  const chatB = { directory: '/repo', sessionId: 'ses_b' };
+  const background = await saved.open('ses_b', '/counter');
+  await idleFor(25 * 60);
+  assert.deepEqual(counts('ses_b'), [1, 0, 1]);
+  let polled = await show('ses_b');
+  for (let index = 0; index < 3; index += 1) polled = (await saved.manager.surfaceFrame({ after: polled?.sequence ?? 0, wait: 500 })) ?? polled;
+  assert.deepEqual(counts('ses_b'), [1, 0, 1]);
+
+  // When the agent brings it back and it freezes in the background, then switching the panel to it streams it continuously.
+  await saved.manager.perform('browser.snapshot', {}, undefined, chatB);
+  assert.deepEqual(counts('ses_b'), [2, 0, 0]);
+  const reopened = saved.scope('ses_b').tabs.find((entry) => entry.url.endsWith('/counter'));
+  assert.notEqual(reopened.id, background.tabId);
+  await idleFor(61);
+  assert.deepEqual(counts('ses_b'), [2, 1, 0]);
+  await saved.manager.selectTab(reopened.id, saved.manager.state().generation);
+  assert.deepEqual(counts('ses_b'), [2, 0, 0]);
+  let streamed = await saved.manager.surfaceFrame({ after: 0, wait: 3_000 });
+  for (let index = 0; index < 3; index += 1) {
+    const next = await saved.manager.surfaceFrame({ after: streamed.sequence, wait: 3_000 });
+    assert.ok(next?.sequence > streamed.sequence, `frame ${index + 1} after the switch`);
+    streamed = next;
+  }
+
+  // When every tab of a chat sleeps, then browser.close still closes the agent's tab and it does not come back.
+  await saved.open('ses_c', '/counter');
+  await idleFor(25 * 60);
+  assert.deepEqual(counts('ses_c'), [0, 0, 1]);
+  await saved.manager.perform('browser.close', {}, undefined, { directory: '/repo', sessionId: 'ses_c' });
+  await waitFor(() => counts('ses_c') === null, 5_000);
+  assert.deepEqual(JSON.parse(fs.readFileSync(saved.statePath, 'utf8')).sleeping.filter((tab) => tab.owner.sessionId === 'ses_c'), []);
+  await saved.manager.perform('browser.snapshot', {}, undefined, { directory: '/repo', sessionId: 'ses_c' });
+  assert.ok(!saved.urls('ses_c').includes('/counter'));
 });
 
 test('a second service on the saved browser stops with the port error, and tabs come back after a hard kill', { skip: chromePath ? false : 'Chrome is unavailable', timeout: 180_000 }, async (context) => {

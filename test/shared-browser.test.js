@@ -9,7 +9,7 @@ import { adoptChrome, browserHasSwitches } from '../src/persistent-chrome.js';
 import { createSharedBrowser, matchRestoredTabs } from '../src/shared-browser.js';
 import { createUpgradeProbes, createUpgradeWatcher } from '../src/chrome-upgrade.js';
 
-const tab = (sessionId, url, extra = {}) => ({ targetId: `old-${sessionId}-${url}`, owner: { directory: '/repo', sessionId }, agentOpened: false, url, lastUsed: 1, ...extra });
+const tab = (sessionId, url, extra = {}) => ({ targetId: `old-${sessionId}-${url}`, owner: { directory: '/repo', sessionId }, agentOpened: false, url, lastUsed: 1, frozen: false, ...extra });
 
 const tempDir = (context) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'openchamber-server-browser-'));

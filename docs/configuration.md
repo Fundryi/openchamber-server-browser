@@ -16,7 +16,9 @@ When neither exists, the service names the data-folder path wherever it mentions
 | --- | --- | --- |
 | `profile` | `"persistent"` | One shared Chrome with a saved profile, or `"temporary"` for one disposable Chrome per chat |
 | `profileDir` | `<data folder>/chrome-profile` | Where the saved profile lives; an absolute path or one starting with `~` |
-| `maxTabs` | `20` | Tab limit for the shared Chrome, 1 to 500 |
+| `maxTabs` | none | Optional tab limit for the shared Chrome, 1 to 500 |
+| `idleFreezeMinutes` | `60` | Minutes unused before a tab is frozen; `0` to 10,080, `0` turns it off |
+| `idleCloseHours` | `24` | Hours unused before a tab is closed and remembered; `0` to 8,760, fractions allowed, `0` turns it off |
 | `maxUploadBytes` | 52,428,800 (50 MiB) | Largest upload from the viewer's device, all its files together |
 | `downloadsMaxAgeDays` | `7` | Days a finished download is kept |
 | `downloadsMaxBytes` | 2 GiB | Total size of kept downloads |
@@ -33,11 +35,11 @@ The service checks both possible files once a second and reloads 300 ms after a 
 | `allowedOrigins`, `allowedNetworks`, `discoverDevServers` | At once, for every chat, Chrome keeps running. With the saved profile, open connections to a site no longer allowed are cut (`policyChanged` in `src/policy-proxy.js`) |
 | `maxUploadBytes` | At once, for every chat |
 | `downloadsMaxAgeDays`, `downloadsMaxBytes`, `permissions` | At once with the saved profile. With temporary profiles, a chat browser already open keeps the old values and new ones get the new values |
-| `maxTabs` | At once (saved profile only) |
+| `maxTabs`, `idleFreezeMinutes`, `idleCloseHours` | At once (saved profile only); the idle times count at the next check, at most a minute later |
 | `chromePath` | Saved profile: the service restarts Chrome in a controlled way, as after a Chrome upgrade, and the tabs come back. Temporary profiles: chat browsers started after the change |
 | `profile`, `profileDir` | Only after the extension restarts. Until then, **Settings → Extensions → Server Browser** shows "Restart the extension to use the profile settings in `<path>`." and `status.json` lists the key under `config.restartNeeded` |
 
-`src/main.js` (`watcher.subscribe`) applies the changes; `src/shared-browser.js` (`setChromePath`, `setMaxTabs`) handles the two saved-profile keys. `service.log` gets a line `config: reloaded <path> (...)` for every applied change.
+`src/main.js` (`watcher.subscribe`) applies the changes; `src/shared-browser.js` (`setChromePath`, `setMaxTabs`, `setIdle`) handles the saved-profile keys. `service.log` gets a line `config: reloaded <path> (...)` for every applied change.
 
 ## A broken file
 
@@ -64,14 +66,15 @@ EOF
 
 The path above is OpenChamber's default data folder on Linux when `OPENCHAMBER_DATA_DIR` is not set; use yours if it differs.
 
-## Saved profile and tab limit
+## Saved profile, idle tabs and tab limit
 
 By default every chat shares one Chrome with a saved profile, so sign-ins, cookies and site data stay across restarts:
 
 ```json
 {
   "profile": "persistent",
-  "maxTabs": 20
+  "idleFreezeMinutes": 60,
+  "idleCloseHours": 24
 }
 ```
 
@@ -84,7 +87,8 @@ By default every chat shares one Chrome with a saved profile, so sign-ins, cooki
 - **Lifetime.** When the service stops normally, it closes Chrome before releasing its proxy; the next start opens Chrome again with its tabs. If the service is killed, Chrome keeps running without network access for new requests, and the next start takes it over after verifying it. If Chrome stops, the service starts it again. Tabs come back under the chat that owned them; tabs Chrome does not restore itself, as after a crash, the service reopens by address. Details in [How it works](how-it-works.md).
 - **One service per profile.** OpenChamber runs one service per extension and starts the next only after the old one exited. The service listens on the proxy port saved in the data folder; if that port is still taken after 5 seconds (`PORT_RETRY_MS` in `src/shared-browser.js`), it stops with an error naming the port and leaves Chrome, the profile and its state alone.
 - **Tabs.** Each chat sees only its own tabs; a popup belongs to the chat of the page that opened it. Tabs no chat owns show under **Browser** in the panel's picker. Archiving or deleting a chat, or **Close tabs** in Work Status, closes only that chat's tabs.
-- **Tab limit.** `maxTabs` (1 to 500) counts every tab in the browser. At the limit, a chat's new tab first closes that chat's own least recently used tab that is not shown, not in use, and has no open dialog; if it has none, the new tab is refused. Other chats' tabs and unassigned tabs are never closed for it.
+- **Idle tabs.** A chat's tab nobody used for `idleFreezeMinutes` is frozen: its page keeps everything (typed text, scroll, in-page state) but runs no code until it is used again, and wakes before any agent action on it or when the panel shows it. A tab unused for `idleCloseHours` is closed and remembered with its address; when its chat next uses the browser, or a panel opens on that chat or switches to it, it opens again from that address under a new tab id, signed in but without unsaved input. A tab is used when an agent acts on it, when the panel shows it, and when someone types or clicks in it. Never frozen or closed for being idle: the tab an attached panel shows, a tab an agent is working in, the tab the person controls, and a tab with an open dialog or file chooser. Tabs no chat owns are left alone. Remembered tabs are dropped when their chat is archived or deleted, on **Close tabs** in Work Status, and after 30 days. See [How it works](how-it-works.md#idle-tabs).
+- **Tab limit.** There is none unless `maxTabs` is set. `maxTabs` (1 to 500) counts every tab in the browser. At the limit, a chat's new tab first closes that chat's own least recently used tab that is not shown, not in use, and has no open dialog; if it has none, the new tab is refused. Other chats' tabs and unassigned tabs are never closed for it.
 - **Temporary mode.** `"profile": "temporary"` gives each chat one disposable Chrome, removed when the chat's browser closes or after five minutes unused, as upstream does. Downloads then go to a temporary store and permission choices stay in memory; the service still runs all the time.
 
 ## Local development servers

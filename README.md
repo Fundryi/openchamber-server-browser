@@ -27,7 +27,8 @@ Set `"profile": "temporary"` to get upstream's behavior back: one disposable Chr
 | New key | Default | What it does |
 | --- | --- | --- |
 | `profile` | `"persistent"` | Saved shared profile, or `"temporary"` |
-| `maxTabs` | `20` | Tab limit for the shared Chrome |
+| `maxTabs` | none | Optional tab limit for the shared Chrome |
+| `idleFreezeMinutes`, `idleCloseHours` | 60 minutes, 24 hours | When an unused tab is frozen, and when it is closed and remembered; `0` turns a step off |
 | `maxUploadBytes` | 52,428,800 (50 MiB) | Largest upload |
 | `downloadsMaxAgeDays`, `downloadsMaxBytes` | 7 days, 2 GiB | How long and how much downloads are kept |
 | `permissions` | none | Site permissions allowed from the start |
@@ -125,7 +126,7 @@ How it runs there:
   `systemctl show -p KillMode openchamber.service` should print `KillMode=mixed`. The restart applies it; it is the last stop under the old mode. A user unit uses `~/.config/systemd/user/<unit>.d/` and `systemctl --user` instead.
 - **The profile** is `chrome-profile/` in the extension's data folder, `<OpenChamber data folder>/guest-data/<extension id>/`, next to `downloads/`, `permissions.json` and your `config.json`. **Uninstalling the extension deletes all of it**, logins included, unless `profileDir` puts the profile elsewhere. Updates keep it.
 - **Memory.** About 350 MiB (335 to 366 MiB PSS) with 0 to 1 tabs open and idle, measured on one x86-64 Ubuntu server with Chrome 158; more tabs take more. Work Status and `status.json` show Chrome's memory.
-- **Keeping logins across an uninstall.** Set `profileDir` in `config.json` to a folder outside the data folder; uninstalling then leaves the profile alone. Steps to move an existing profile: [Configuration](docs/configuration.md#saved-profile-and-tab-limit).
+- **Keeping logins across an uninstall.** Set `profileDir` in `config.json` to a folder outside the data folder; uninstalling then leaves the profile alone. Steps to move an existing profile: [Configuration](docs/configuration.md#saved-profile-idle-tabs-and-tab-limit).
 - **Scripts and cron jobs** can use the same Chrome and its logins: connect Playwright's `chromium.connectOverCDP` to `chrome.cdpUrl` from `status.json`, work in `browser.contexts()[0]`, and close only your own pages. See [How it works](docs/how-it-works.md#scripts-on-the-same-chrome).
 - **Checking on it from a shell.** `status.json` and `service.log` sit in the data folder; see [How it works](docs/how-it-works.md#status-file-and-log).
 

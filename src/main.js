@@ -138,7 +138,8 @@ export const startService = async ({
         sources: {
           config: () => {
             const state = watcher.state();
-            return { ...state, loadedAt: state.loadedAt === null ? null : new Date(state.loadedAt).toISOString(), maxTabs: watcher.config.maxTabs };
+            const { maxTabs, idleFreezeMinutes, idleCloseHours } = watcher.config;
+            return { ...state, loadedAt: state.loadedAt === null ? null : new Date(state.loadedAt).toISOString(), maxTabs, idleFreezeMinutes, idleCloseHours };
           },
           denials: () => shared.recentDenials(),
           viewer: () => browserRuntime.viewerStatus?.() ?? null,
@@ -175,6 +176,7 @@ export const startService = async ({
     downloads?.setLimits({ maxAgeDays: next.downloadsMaxAgeDays, maxBytes: next.downloadsMaxBytes });
     if (JSON.stringify(next.permissions) !== JSON.stringify(previous.permissions)) void permissionStore?.setDefaults(next.permissions);
     if (next.maxTabs !== previous.maxTabs) shared?.setMaxTabs(next.maxTabs);
+    shared?.setIdle({ freezeMinutes: next.idleFreezeMinutes, closeHours: next.idleCloseHours });
     if (next.chromePath !== previous.chromePath) void shared?.setChromePath(next.chromePath).catch(() => {});
     if (next.profile !== previous.profile || next.profileDir !== previous.profileDir) {
       configProblem = watcher.restartNeeded().length ? new Error(PROFILE_RESTART_MESSAGE) : null;

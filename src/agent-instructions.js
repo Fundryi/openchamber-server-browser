@@ -6,7 +6,8 @@ const BROWSER = {
 export const agentInstructions = (profile) => [
   BROWSER[profile] ?? BROWSER.persistent,
   'For a sign-in, a captcha or a file upload, ask the person to take over in the Server Browser panel and wait until they hand it back: use the server-browser/handback wait if your tools offer it, otherwise ask them to say when they are done.',
+  profile === 'temporary' ? null : 'A tab unused for a day is reopened from its address, so unsaved input may be gone; take fresh tab ids from browser.snapshot.',
   'If a page needs a site permission, ask the person to set it with the site button in the panel\'s address bar.',
   'Downloads are listed in the action result and in the panel, where the person can save them into the project.',
   'Private network addresses are blocked unless the extension\'s config.json allows them. Opening one fails with an error starting "blocked:" that names the allowedOrigins entry to add; ask the person to add it.',
-].join('\n');
+].filter(Boolean).join('\n');

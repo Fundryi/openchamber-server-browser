@@ -269,7 +269,9 @@ export const createBrowserRuntime = ({
     current.navigationTimer.unref?.();
   };
 
-  const activate = async (current) => {
+  const activate = async (current, { use = true } = {}) => {
+    if (activeTargetId === current.targetId || tabs.get(current.targetId) !== current) return;
+    if (use) await shared?.touch(current.targetId);
     if (activeTargetId === current.targetId || tabs.get(current.targetId) !== current) return;
     const previous = activeTab();
     if (previous) inspector.endTab(previous.sessionId);
@@ -277,7 +279,6 @@ export const createBrowserRuntime = ({
     // following it; reopen them there if switching tabs while inspecting is common.
     if (devtools?.targetId) void devtools.close();
     activeTargetId = current.targetId;
-    shared?.touch(current.targetId);
     activations += 1;
     current.lastActive = activations;
     void contextMenu.close();
@@ -306,7 +307,7 @@ export const createBrowserRuntime = ({
     surface.retarget();
     const fallback = tabs.get(current.openerId)
       ?? [...tabs.values()].reduce((best, candidate) => (!best || candidate.lastActive > best.lastActive ? candidate : best), null);
-    if (fallback) void activate(fallback);
+    if (fallback) void activate(fallback, { use: false });
     else notifyTabs();
   };
 
@@ -523,7 +524,8 @@ export const createBrowserRuntime = ({
           .catch(() => {});
       }));
       sharedCleanup.push(shared.protect(() => [...tabs.values()]
-        .filter((current) => current.dialog || current.targetId === servingTargetId)
+        .filter((current) => current.dialog || current.fileChooser || current.targetId === servingTargetId
+          || (runtime.controller === 'user' && current.targetId === activeTargetId))
         .map((current) => current.targetId)));
       await cdp.send('Target.setDiscoverTargets', { discover: true });
       for (const { targetId, agentOpened } of shared.targetsOf(key)) {
@@ -622,6 +624,23 @@ export const createBrowserRuntime = ({
     return current;
   };
 
+  const reopenSleeping = async () => {
+    const opened = await (shared.reopenSleeping?.(owner) ?? []);
+    for (const { targetId, agentOpened } of opened.sort((a, b) => a.lastUsed - b.lastUsed)) {
+      const current = await attachTab(targetId).catch(() => null);
+      if (!current) continue;
+      if (agentOpened) agentTargets.add(targetId);
+      activations += 1;
+      current.lastActive = activations;
+    }
+  };
+
+  runtime.reopenSleeping = async () => {
+    if (!shared) return;
+    await ensureStarted();
+    await reopenSleeping();
+  };
+
   runtime.ensurePage = async () => {
     if (dead) throw dead;
     if (shared && !activeTab()) {
@@ -634,7 +653,10 @@ export const createBrowserRuntime = ({
       if (latest) await activate(latest);
     }
     const current = activeTab();
-    if (current) return pageOf(current);
+    if (current) {
+      await shared?.touch(current.targetId);
+      return pageOf(current);
+    }
     if (!pagePromise) pagePromise = openTab().finally(() => { pagePromise = null; });
     return pageOf(await pagePromise);
   };
@@ -644,7 +666,7 @@ export const createBrowserRuntime = ({
   // as OpenChamber's tool tells agents. An id this browser did not issue is
   // refused, never replaced by another tab.
   const agentTab = async (tabId) => {
-    if (shared) await ensureStarted();
+    await runtime.reopenSleeping();
     if (tabId === undefined) {
       const own = tabs.get(lastUsedTargetId) ?? tabs.get([...agentTargets].at(-1));
       if (own) return own;
@@ -655,10 +677,10 @@ export const createBrowserRuntime = ({
     if (!current) throw new Error(`This chat's browser has no tab ${JSON.stringify(String(tabId))}. Use an id from browser.snapshot's tabs.`);
     return current;
   };
-  const useTab = (current) => {
+  const useTab = async (current) => {
     lastUsedTargetId = current.targetId;
     if (runtime.agentActive) servingTargetId = current.targetId;
-    shared?.touch(current.targetId);
+    await shared?.touch(current.targetId);
     return pageOf(current);
   };
   runtime.agentPage = async (tabId) => useTab(await agentTab(tabId));
@@ -719,7 +741,7 @@ export const createBrowserRuntime = ({
     agentTargets.delete(opened.targetId);
     agentTargets.add(opened.targetId);
     shared?.markAgentOpened(opened.targetId);
-    return { ...useTab(opened), created: !known.has(opened.targetId) };
+    return { ...(await useTab(opened)), created: !known.has(opened.targetId) };
   };
 
   runtime.settleTabLimit = async (targetId) => {
@@ -739,6 +761,7 @@ export const createBrowserRuntime = ({
   };
 
   runtime.agentCloseTab = async (tabId) => {
+    await runtime.reopenSleeping();
     const targetId = tabId ?? [...agentTargets].at(-1);
     if (targetId === undefined) throw new Error('The agent has no tab of its own open in this chat\'s browser; browser.close closes only tabs browser.open opened.');
     if (!tabs.has(targetId)) throw new Error(`This chat's browser has no tab ${JSON.stringify(String(targetId))}. Use an id from browser.snapshot's tabs.`);

@@ -28,6 +28,9 @@ export const RETRY_FIRST_MS = 10_000;
 export const RETRY_MAX_MS = 5 * 60_000;
 export const RESTART_IDLE_WAIT_MS = 10 * 60_000;
 const IDLE_POLL_MS = 1_000;
+export const IDLE_SWEEP_MS = 60_000;
+export const SLEEPING_KEEP_MS = 30 * 24 * 60 * 60_000;
+const TOUCH_SAVE_MS = 5_000;
 const MISSING_CHROME = /^(Chrome or Chromium was not found|config\.chromePath is not an executable)/;
 
 const guessBinary = (chromePath) => {
@@ -54,7 +57,27 @@ const validOwner = (owner) => Boolean(owner)
   && typeof owner.directory === 'string' && owner.directory.length > 0
   && typeof owner.sessionId === 'string' && owner.sessionId.length > 0;
 
-const emptyState = () => ({ proxyPort: null, browser: null, handbacks: {}, closing: [], tabs: [] });
+const emptyState = () => ({ proxyPort: null, browser: null, handbacks: {}, closing: [], tabs: [], sleeping: [] });
+
+const parseSleeping = (value) => (Array.isArray(value) ? value : [])
+  .filter((tab) => typeof tab?.url === 'string' && tab.url.length > 0 && validOwner(tab.owner))
+  .map((tab) => ({
+    owner: { directory: tab.owner.directory, sessionId: tab.owner.sessionId },
+    url: tab.url,
+    title: typeof tab.title === 'string' ? tab.title : '',
+    position: Number.isInteger(tab.position) ? tab.position : 0,
+    agentOpened: tab.agentOpened === true,
+    lastUsed: Number.isFinite(tab.lastUsed) ? tab.lastUsed : 0,
+  }));
+
+export const originOf = (url) => {
+  try {
+    const parsed = new URL(url);
+    return parsed.origin === 'null' ? `${parsed.protocol}` : parsed.origin;
+  } catch {
+    return 'an unknown address';
+  }
+};
 
 const parseState = (value) => {
   if (value?.version !== STATE_VERSION) throw new Error(`unknown state version ${JSON.stringify(value?.version)}`);
@@ -71,7 +94,9 @@ const parseState = (value) => {
         agentOpened: tab.agentOpened === true,
         url: typeof tab.url === 'string' ? tab.url : '',
         lastUsed: Number.isFinite(tab.lastUsed) ? tab.lastUsed : 0,
+        frozen: tab.frozen === true,
       })),
+    sleeping: parseSleeping(value.sleeping),
   };
 };
 
@@ -158,7 +183,10 @@ export const createSharedBrowser = ({
   allowedNetworks = [],
   configPath = null,
   devServers = null,
-  maxTabs = 20,
+  maxTabs = null,
+  idleFreezeMinutes = 60,
+  idleCloseHours = 24,
+  idleSweepMs = IDLE_SWEEP_MS,
   launch = launchPersistentChrome,
   stopChrome = closeChrome,
   now = Date.now,
@@ -248,9 +276,10 @@ export const createSharedBrowser = ({
     browser: saved.browser,
     handbacks: saved.handbacks,
     closing: saved.closing,
-    tabs: ownedEntries().map(({ targetId, owner, agentOpened, url, lastUsed }) => ({
-      targetId, owner, agentOpened, url, lastUsed,
+    tabs: ownedEntries().map(({ targetId, owner, agentOpened, url, lastUsed, frozen }) => ({
+      targetId, owner, agentOpened, url, lastUsed, frozen: frozen === true,
     })),
+    sleeping: saved.sleeping,
   });
 
   const ownedEntries = () => {
@@ -310,7 +339,10 @@ export const createSharedBrowser = ({
       owner: validOwner(owner) ? { directory: owner.directory, sessionId: owner.sessionId } : null,
       agentOpened: prior?.agentOpened === true,
       url: typeof info.url === 'string' ? info.url : '',
+      title: typeof info.title === 'string' ? info.title : '',
       lastUsed: prior?.lastUsed || now(),
+      frozen: false,
+      lifecycle: null,
     };
     records.set(info.targetId, record);
     emit({ type: 'tabs' });
@@ -356,6 +388,7 @@ export const createSharedBrowser = ({
   };
 
   const evictionPlan = (owner, extra, keep = null) => {
+    if (maxTabs === null) return [];
     const excess = records.size + extra - maxTabs;
     if (excess <= 0) return [];
     if (!validOwner(owner)) return null;
@@ -390,10 +423,10 @@ export const createSharedBrowser = ({
     const opener = info.openerId ? records.get(info.openerId) ?? null : null;
     const restored = opener || info.openerId ? null : takeRestored(info.url);
     const owner = opener?.owner ?? restored?.owner ?? null;
-    register(info, owner, restored);
+    register(info, owner, restored && { agentOpened: restored.agentOpened });
     if (owner) void flush().catch(() => {});
     emit({ type: 'assigned', targetId: info.targetId, key: ownerKey(owner), openerId: info.openerId ?? null, restored: restored !== null, agentOpened: restored?.agentOpened === true });
-    if (records.size > maxTabs && owner) void admit(() => evictFor(owner, 0, info.targetId)).catch(() => {});
+    if (maxTabs !== null && records.size > maxTabs && owner) void admit(() => evictFor(owner, 0, info.targetId)).catch(() => {});
   };
 
   const apply = (event) => {
@@ -401,6 +434,7 @@ export const createSharedBrowser = ({
     if (event.method === 'Target.targetCreated' && isUserPage(info)) created(info);
     else if (event.method === 'Target.targetInfoChanged' && info) {
       const record = records.get(info.targetId);
+      if (record && typeof info.title === 'string') record.title = info.title;
       if (record && typeof info.url === 'string' && record.url !== info.url) {
         record.url = info.url;
         if (record.owner) scheduleSave();
@@ -519,11 +553,14 @@ export const createSharedBrowser = ({
       const byId = new Map(previous.map((tab) => [tab.targetId, tab]));
       for (const info of pages) {
         const prior = byId.get(info.targetId);
-        register(info, prior?.owner ?? null, prior);
+        register(info, prior?.owner ?? null, prior).frozen = prior?.frozen === true;
       }
     } else {
       const { matched, missing } = matchRestoredTabs(pages, previous);
-      for (const info of pages) register(info, matched.get(info.targetId)?.owner ?? null, matched.get(info.targetId));
+      for (const info of pages) {
+        const prior = matched.get(info.targetId);
+        register(info, prior?.owner ?? null, prior && { agentOpened: prior.agentOpened });
+      }
       restoring = { tabs: missing.filter((tab) => !saved.closing.includes(tab.owner.sessionId)), until: now() + restoreWindowMs };
       if (restoring.tabs.length > 0) reopenDelay = pages.every((info) => STARTUP_BLANKS.has(info.url)) ? 0 : restoreWindowMs;
     }
@@ -541,12 +578,12 @@ export const createSharedBrowser = ({
   const reopenMissing = (current) => admit(async () => {
     if (!current || browser !== current || closed) return;
     for (const tab of [...restoring.tabs]) {
-      if (records.size >= maxTabs || !current.cdp.isOpen) break;
+      if ((maxTabs !== null && records.size >= maxTabs) || !current.cdp.isOpen) break;
       if (!restoring.tabs.includes(tab) || saved.closing.includes(tab.owner.sessionId)) continue;
       hold();
       try {
         const target = await current.cdp.send('Target.createTarget', { url: tab.url || 'about:blank', newWindow: true, background: true });
-        register({ targetId: target.targetId, url: tab.url }, tab.owner, tab);
+        register({ targetId: target.targetId, url: tab.url }, tab.owner, { agentOpened: tab.agentOpened });
         restoring.tabs = restoring.tabs.filter((candidate) => candidate !== tab);
         await flush();
         emit({ type: 'assigned', targetId: target.targetId, key: ownerKey(tab.owner), openerId: null, restored: true, agentOpened: tab.agentOpened });
@@ -801,6 +838,106 @@ export const createSharedBrowser = ({
 
   const ownerTabs = (predicate) => [...records.values()].filter((record) => record.owner && predicate(record.owner));
 
+  const sendLifecycle = async (targetId, state) => {
+    const cdp = browser?.cdp;
+    if (!cdp?.isOpen || !records.has(targetId)) return;
+    const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+    try {
+      await cdp.sendSession(sessionId, 'Page.setWebLifecycleState', { state });
+    } finally {
+      await cdp.send('Target.detachFromTarget', { sessionId }).catch(() => {});
+    }
+    if (state !== 'active') return;
+    const { windowId } = await cdp.send('Browser.getWindowForTarget', { targetId });
+    await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } });
+    await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'normal' } });
+  };
+
+  const lifecycleChanged = (record, frozen) => {
+    record.frozen = frozen;
+    if (record.owner) scheduleSave();
+    emit({ type: 'tabs' });
+  };
+
+  const queueLifecycle = (record, state) => {
+    const run = (record.lifecycle ?? Promise.resolve()).catch(() => {}).then(() => sendLifecycle(record.targetId, state));
+    record.lifecycle = run;
+    return run;
+  };
+
+  const freeze = async (record) => {
+    lifecycleChanged(record, true);
+    try {
+      await queueLifecycle(record, 'frozen');
+    } catch (error) {
+      if (!record.waking) lifecycleChanged(record, false);
+      throw error;
+    }
+  };
+
+  const wake = (record) => {
+    if (record.waking) return record.waking;
+    if (!record.frozen) return Promise.resolve();
+    record.waking = queueLifecycle(record, 'active')
+      .then(() => lifecycleChanged(record, false))
+      .finally(() => { record.waking = null; });
+    return record.waking;
+  };
+
+  const dropOldSleeping = () => {
+    const kept = saved.sleeping.filter((tab) => now() - tab.lastUsed < SLEEPING_KEEP_MS);
+    if (kept.length === saved.sleeping.length) return false;
+    saved.sleeping = kept;
+    return true;
+  };
+
+  const putToSleep = async (record) => {
+    const key = ownerKey(record.owner);
+    const entry = {
+      owner: record.owner,
+      url: record.url,
+      title: record.title,
+      position: ownSleeping(key).length + ownerTabs((owner) => ownerKey(owner) === key).indexOf(record),
+      agentOpened: record.agentOpened,
+      lastUsed: record.lastUsed,
+    };
+    const remember = /^https?:/.test(record.url);
+    if (remember) saved.sleeping = [...saved.sleeping, entry];
+    try {
+      await confirmClose(record.targetId);
+    } catch (error) {
+      saved.sleeping = saved.sleeping.filter((tab) => tab !== entry);
+      throw error;
+    }
+    log(`Closed a tab unused for ${Math.round((now() - record.lastUsed) / 360_000) / 10} h (${originOf(record.url)})${remember ? '; it reopens when its chat uses the browser' : ''}`);
+    await flush();
+  };
+
+  const sweepIdle = () => admit(async () => {
+    if (dropOldSleeping()) await flush().catch(() => {});
+    const current = browser;
+    if (closed || !current?.ready || !current.cdp.isOpen) return;
+    const freezeMs = idleFreezeMinutes * 60_000;
+    const closeMs = idleCloseHours * 3_600_000;
+    for (const record of [...records.values()]) {
+      if (browser !== current || records.get(record.targetId) !== record || !record.owner || saved.closing.includes(record.owner.sessionId)) continue;
+      if (record.waking || protectedTargets().has(record.targetId)) continue;
+      const idle = now() - record.lastUsed;
+      try {
+        if (closeMs > 0 && idle >= closeMs) await putToSleep(record);
+        else if (freezeMs > 0 && idle >= freezeMs && !record.frozen) {
+          await freeze(record);
+          log(`Froze a tab unused for ${Math.round(idle / 60_000)} min (${originOf(record.url)})`);
+        }
+      } catch {}
+    }
+  });
+
+  const sweepTimer = setInterval(() => { void sweepIdle().catch(() => {}); }, idleSweepMs);
+  sweepTimer.unref?.();
+
+  const ownSleeping = (key) => saved.sleeping.filter((tab) => ownerKey(tab.owner) === key);
+
   return {
     profileDir,
     statePath,
@@ -854,11 +991,52 @@ export const createSharedBrowser = ({
       return ensure().then(() => {});
     },
     setMaxTabs(next) {
-      if (!Number.isInteger(next) || next < 1) throw new Error('maxTabs must be a positive integer');
-      if (next === maxTabs) return;
-      maxTabs = next;
-      log(`maxTabs is now ${next}`);
+      const value = next ?? null;
+      if (value !== null && (!Number.isInteger(value) || value < 1)) throw new Error('maxTabs must be a positive integer');
+      if (value === maxTabs) return;
+      maxTabs = value;
+      log(value === null ? 'maxTabs is now unset (no tab limit)' : `maxTabs is now ${value}`);
       emit({ type: 'state', state: chromeState });
+    },
+    setIdle({ freezeMinutes = idleFreezeMinutes, closeHours = idleCloseHours } = {}) {
+      if (freezeMinutes === idleFreezeMinutes && closeHours === idleCloseHours) return;
+      idleFreezeMinutes = freezeMinutes;
+      idleCloseHours = closeHours;
+      log(`Idle tabs now freeze after ${freezeMinutes || 'never (off)'}${freezeMinutes ? ' min' : ''} and close after ${closeHours || 'never (off)'}${closeHours ? ' h' : ''}`);
+    },
+    sweepIdle() {
+      return sweepIdle();
+    },
+    reopenSleeping(owner) {
+      if (!validOwner(owner)) return Promise.resolve([]);
+      const key = ownerKey(owner);
+      if (ownSleeping(key).length === 0) return Promise.resolve([]);
+      return admit(async () => {
+        const current = await ensure();
+        const opened = [];
+        try {
+          for (const tab of ownSleeping(key).sort((a, b) => a.position - b.position)) {
+            if (!current.cdp.isOpen) break;
+            if (!await evictFor(owner, 1)) throw new Error(tabLimitMessage(maxTabs));
+            hold();
+            try {
+              const target = await current.cdp.send('Target.createTarget', { url: tab.url, newWindow: true, background: true });
+              register({ targetId: target.targetId, url: tab.url, title: tab.title }, tab.owner, { agentOpened: tab.agentOpened });
+              saved.sleeping = saved.sleeping.filter((candidate) => candidate !== tab);
+              opened.push({ targetId: target.targetId, agentOpened: tab.agentOpened, lastUsed: tab.lastUsed });
+              emit({ type: 'assigned', targetId: target.targetId, key, openerId: null, restored: true, agentOpened: tab.agentOpened });
+            } finally {
+              release();
+            }
+          }
+        } finally {
+          if (opened.length > 0) {
+            log(`Reopened ${opened.length} tab${opened.length === 1 ? '' : 's'} of a chat that used the browser again`);
+            await flush();
+          }
+        }
+        return opened;
+      });
     },
     async ensure() {
       const current = await ensure();
@@ -867,20 +1045,27 @@ export const createSharedBrowser = ({
     owners() {
       const counts = new Map();
       let unassigned = 0;
+      const entryOf = (owner) => {
+        const key = ownerKey(owner);
+        const entry = counts.get(key) ?? { directory: owner.directory, sessionId: owner.sessionId, tabs: 0, frozen: 0, sleeping: 0 };
+        counts.set(key, entry);
+        return entry;
+      };
       for (const record of records.values()) {
         if (!record.owner) {
           unassigned += 1;
           continue;
         }
-        const key = ownerKey(record.owner);
-        const entry = counts.get(key) ?? { directory: record.owner.directory, sessionId: record.owner.sessionId, tabs: 0 };
+        const entry = entryOf(record.owner);
         entry.tabs += 1;
-        counts.set(key, entry);
+        if (record.frozen) entry.frozen += 1;
       }
+      for (const tab of saved.sleeping) entryOf(tab.owner).sleeping += 1;
       return { owners: [...counts.values()], unassigned };
     },
     owns(key) {
       return [...records.values()].some((record) => ownerKey(record.owner) === key)
+        || ownSleeping(key).length > 0
         || (!browser && saved.tabs.some((tab) => ownerKey(tab.owner) === key));
     },
     targetsOf(key) {
@@ -913,9 +1098,11 @@ export const createSharedBrowser = ({
     },
     touch(targetId) {
       const record = records.get(targetId);
-      if (!record) return;
+      if (!record) return Promise.resolve();
+      const previous = record.lastUsed;
       record.lastUsed = now();
-      if (record.owner) scheduleSave();
+      if (record.owner && record.lastUsed - previous >= TOUCH_SAVE_MS) scheduleSave();
+      return wake(record);
     },
     markAgentOpened(targetId) {
       const record = records.get(targetId);
@@ -929,6 +1116,10 @@ export const createSharedBrowser = ({
     },
     closeOwnerTabs(key) {
       return admit(async () => {
+        if (ownSleeping(key).length > 0) {
+          saved.sleeping = saved.sleeping.filter((tab) => ownerKey(tab.owner) !== key);
+          await flush();
+        }
         const targets = [...records.values()].filter((record) => ownerKey(record.owner) === key);
         await Promise.all(targets.map((record) => confirmClose(record.targetId)));
       });
@@ -939,6 +1130,7 @@ export const createSharedBrowser = ({
       return admit(async () => {
         if (!saved.closing.includes(sessionId)) saved.closing = [...saved.closing, sessionId];
         restoring.tabs = restoring.tabs.filter((tab) => tab.owner.sessionId !== sessionId);
+        saved.sleeping = saved.sleeping.filter((tab) => tab.owner.sessionId !== sessionId);
         await flush();
         if (browser) {
           await Promise.all(ownerTabs((owner) => owner.sessionId === sessionId).map((record) => confirmClose(record.targetId)));
@@ -980,6 +1172,7 @@ export const createSharedBrowser = ({
     async close({ stopBrowser = true, deadline = Date.now() + SHUTDOWN_DEADLINE_MS } = {}) {
       if (closed) return;
       closed = true;
+      clearInterval(sweepTimer);
       stopApplyingPermissions();
       upgrades.stop();
       clearTimeout(retryTimer);

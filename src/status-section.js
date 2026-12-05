@@ -122,7 +122,7 @@ export const statusView = (state, { directory = null, memory = null, history = [
       value: bytes === undefined ? `${browser.tabs} ${browser.tabs === 1 ? 'tab' : 'tabs'}` : formatBytes(bytes),
       tooltip: clip([
         browser.pid ? `PID ${browser.pid}` : 'Not running',
-        `${browser.tabs} of ${browser.maxTabs} tabs, all chats`,
+        browser.maxTabs ? `${browser.tabs} of ${browser.maxTabs} tabs, all chats` : `${browser.tabs} ${browser.tabs === 1 ? 'tab' : 'tabs'}, all chats`,
         browser.profileBytes === null ? null : `profile ${formatBytes(browser.profileBytes)}`,
         browser.error,
       ].filter(Boolean).join(' · '), TEXT_MAX),

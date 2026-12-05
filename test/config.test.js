@@ -47,7 +47,7 @@ test('reads config.json from the data folder before the extension folder, and na
 test('defaults to no private origin grants', () => {
   const config = parseConfig({});
 
-  assert.deepEqual(config, { chromePath: null, allowedOrigins: [], allowedNetworks: [], discoverDevServers: false, profile: 'persistent', profileDir: null, maxTabs: 20, maxUploadBytes: 50 * 1024 * 1024, downloadsMaxAgeDays: 7, downloadsMaxBytes: 2 * 1024 ** 3, permissions: {} });
+  assert.deepEqual(config, { chromePath: null, allowedOrigins: [], allowedNetworks: [], discoverDevServers: false, profile: 'persistent', profileDir: null, maxTabs: null, idleFreezeMinutes: 60, idleCloseHours: 24, maxUploadBytes: 50 * 1024 * 1024, downloadsMaxAgeDays: 7, downloadsMaxBytes: 2 * 1024 ** 3, permissions: {} });
   assert.deepEqual(originGrants(config.allowedOrigins), []);
   assert.equal(parseConfig({ maxUploadBytes: 1_000 }).maxUploadBytes, 1_000);
   assert.throws(() => parseConfig({ maxUploadBytes: 0 }), /maxUploadBytes/);
@@ -65,6 +65,9 @@ test('takes a temporary or persistent profile and a bounded tab limit', () => {
   assert.throws(() => parseConfig({ profileDir: 'relative/profile' }), /config\.profileDir must be an absolute path/);
   assert.throws(() => parseConfig({ profileDir: '' }), /config\.profileDir must be a non-empty path/);
   for (const maxTabs of [0, 1.5, '5', 501]) assert.throws(() => parseConfig({ maxTabs }), /config\.maxTabs must be/);
+  assert.deepEqual(parseConfig({ idleFreezeMinutes: 0, idleCloseHours: 0.5 }), { ...parseConfig({}), idleFreezeMinutes: 0, idleCloseHours: 0.5 });
+  for (const idleFreezeMinutes of [-1, '60', 10_081, Infinity]) assert.throws(() => parseConfig({ idleFreezeMinutes }), /config\.idleFreezeMinutes must be/);
+  for (const idleCloseHours of [-1, null, 8_761]) assert.throws(() => parseConfig({ idleCloseHours }), /config\.idleCloseHours must be/);
 });
 
 test('normalizes explicit origins into exact host and port grants', () => {
@@ -207,7 +210,9 @@ test('starts with the built-in defaults when config.json is broken from the star
 
 test('tells agents that their tabs share the saved logins and how a blocked site fails', () => {
   const text = agentInstructions('persistent');
-  assert.ok(text.length < 1_000);
+  assert.ok(text.length < 1_200);
   assert.match(text, /Tabs you open use these shared logins too/);
+  assert.match(text, /reopened from its address/);
+  assert.doesNotMatch(agentInstructions('temporary'), /reopened from its address/);
   assert.match(text, /fails with an error starting "blocked:" that names the allowedOrigins entry to add/);
 });
