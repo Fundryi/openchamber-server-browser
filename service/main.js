@@ -9336,7 +9336,6 @@ var createSharedBrowser = ({
   let starting = null;
   let previousExitType = null;
   let launchedChromePath = chromePath;
-  let exitTypeLogged = false;
   let recentDrops = [];
   let browser = null;
   let stopping = false;
@@ -9760,14 +9759,10 @@ var createSharedBrowser = ({
     const proxyServer = `http://${proxy.address}`;
     const adopted = await adoptChrome({ profileDir, proxyServer });
     if (closed2) throw new Error("The browser is shutting down");
-    if (!adopted) {
-      const exitType = readPreviousExitType(profileDir);
-      if (exitType !== previousExitType || !exitTypeLogged) log(`chrome: previous exit ${exitType}`);
-      previousExitType = exitType;
-      exitTypeLogged = true;
-    }
+    if (!adopted) previousExitType = readPreviousExitType(profileDir);
     const launchPath = chromePath;
     const live = adopted ?? await launch({ chromePath: launchPath, profileDir, proxyServer });
+    if (!adopted) log(`chrome: previous exit ${previousExitType}`);
     launchedChromePath = launchPath;
     chromeInfo = {
       pid: live.pid,

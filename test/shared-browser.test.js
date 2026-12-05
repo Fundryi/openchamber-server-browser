@@ -175,12 +175,11 @@ test('keeps starting Chrome in the background: every few seconds while it is mis
   assert.equal(shared.chromeStatus().state, 'missing');
   assert.match(shared.chromeStatus().lastLaunchError.message, /not found/);
   assert.equal(shared.chromeStatus().previousExitType, null);
-  assert.ok(lines.includes('chrome: previous exit null'));
+  assert.equal(lines.some((line) => line.startsWith('chrome: previous exit')), false);
 
   fs.mkdirSync(path.join(dataDir, 'chrome-profile', 'Default'), { recursive: true });
   fs.writeFileSync(path.join(dataDir, 'chrome-profile', 'Default', 'Preferences'), JSON.stringify({ profile: { exit_type: 'Crashed' } }));
   await waitFor(() => shared.chromeStatus().previousExitType === 'Crashed');
-  assert.ok(lines.includes('chrome: previous exit Crashed'));
 
   failure = new Error('Chrome exited during startup (code 1, signal none)');
   await waitFor(() => shared.chromeStatus().state === 'failed');

@@ -1756,7 +1756,8 @@ test('restarts the saved Chrome for a new chromePath and after an upgrade on dis
   assert.equal((await saved.open('ses_a', '/check')).title, 'sid=alice user=alice');
   assert.equal(lines.filter((line) => /^Restarting Chrome: chromePath changed/.test(line)).length, 2);
   assert.ok(lines.some((line) => /^Restarting Chrome: Chrome was upgraded on disk/.test(line)));
-  assert.deepEqual(lines.filter((line) => line.startsWith('chrome: previous exit')), ['chrome: previous exit null', 'chrome: previous exit Normal']);
+  const launches = lines.flatMap((line, index) => (/^Chrome .* launched from /.test(line) ? [lines[index - 1]] : []));
+  assert.deepEqual(launches, ['chrome: previous exit null', ...Array(launches.length - 1).fill('chrome: previous exit Normal')]);
   const stops = lines.filter((line) => / stopped/.test(line));
   assert.equal(stops.length, 3);
   for (const line of stops) assert.match(line, /^Chrome \(PID \d+\) stopped \(closed through DevTools(, exit code 0)?\)$/);
