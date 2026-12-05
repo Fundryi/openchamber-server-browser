@@ -210,3 +210,9 @@ The first install on an always-on Linux server produced a backlog (kept outside 
 - Our own tool: nothing is offered upstream or filed with OpenChamber. OpenChamber moving keyboard focus to its chat after a window switch is handled by a Paste box in our toolbar.
 - Added: scripts on the shared Chrome through Chrome's own DevTools endpoint (`chrome.cdpUrl` in `status.json`), `profileDir`, an Allow button on the blocked row, config and last block in Work Status.
 - From the first server test: removing a site closes its open tunnels; the upgrade restart waits only on recent viewer input; `status.json` reports the real Chrome executable and the viewer.
+
+## 12. 0.15.0: a lighter live view
+
+- Measured cause of the lag: bytes per frame. The capture followed the viewer's rounded pixel ratio (a 150% display became 2x), so a fixed 1440x900 page went out as 2880x1800 JPEGs of about 500 kB although the panel showed it smaller; the viewer's decode and draw took only 9 to 20 ms. OpenChamber sends one frame per viewer until it is drawn, so frame size and link speed set the frame rate.
+- Decision: frames are bounded to the panel's device pixels (`Page.startScreencast` `maxWidth`/`maxHeight`), the page keeps its pixel ratio, page JPEG quality is 55 (DevTools 90), and input is mapped with the scale of the frame the viewer drew.
+- Not done, on purpose: an adaptive "light" mode for slow links, and video streaming (WebRTC/H.264 needs a virtual desktop and an encoder stack). Revisit only if the phone is still too slow in real use.
