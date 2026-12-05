@@ -31,6 +31,7 @@ import {
   readWaitCheckRequest,
   readWaitStartRequest,
 } from '@openchamber/sdk';
+import { addAllowedOrigin } from './config.js';
 import { readMenuTheme } from './context-menu.js';
 import { checkHandbackWait, startHandbackWait } from './handback-wait.js';
 import { InspectorError } from './inspector.js';
@@ -40,6 +41,7 @@ import { UPLOAD_CHUNK_BASE64_MAX, UPLOAD_MAX_FILES, UPLOAD_NAME_MAX } from './up
 import { MAX_VIEWPORT_DIMENSION } from './viewports.js';
 
 const BODY_MAX_BYTES = 17 * 1024 * 1024;
+const PASTE_TEXT_MAX = 64_000;
 
 const json = (response, status, body) => {
   const bytes = Buffer.from(JSON.stringify(body));
@@ -283,12 +285,12 @@ const handlePermissions = async (runtime, request, response, url) => {
   return text(response, 404, 'Not found\n');
 };
 
-export const createService = ({ runtime, token, port = 0 }) => {
+export const createService = ({ runtime, token, port = 0, config = null }) => {
   if (!runtime?.perform || !runtime?.close) throw new Error('createService requires a browser runtime');
   if (typeof token !== 'string' || token.length === 0) throw new Error('createService requires a bearer token');
   if (!Number.isInteger(port) || port < 0 || port > 65_535) throw new Error('Service port must be from 0 to 65535');
   const activeRequests = new Set();
-  const status = createStatusSection({ runtime });
+  const status = createStatusSection({ runtime, config });
   let listening = false;
   let closePromise = null;
 
@@ -403,6 +405,23 @@ export const createService = ({ runtime, token, port = 0 }) => {
       }
     }
 
+    if (request.method === 'POST' && url.pathname === '/browser/allow-blocked') {
+      const generation = generationProperty(await readObjectBody(request));
+      if (generation === null) return text(response, 400, 'generation is required\n');
+      const scope = runtime.state(access).scopes?.find((candidate) => candidate.selected);
+      const origin = /^blocked: (\S+) is /.exec(scope?.blocked ?? '')?.[1];
+      if (!origin || !config) return json(response, 409, { ok: false, error: 'This tab is not blocked' });
+      try {
+        addAllowedOrigin(config.state().path, origin);
+        config.reload();
+        if (!config.state().allowedOrigins.includes(origin)) throw new Error(config.state().error ?? `${origin} is not in force yet`);
+        await runtime.navigate(scope.blockedUrl ?? scope.url, generation, access);
+        return json(response, 200, runtime.state(access));
+      } catch (error) {
+        return json(response, dockErrorStatus(error), { ok: false, error: errorMessage(error) });
+      }
+    }
+
     const historyCommands = ['/browser/back', '/browser/forward', '/browser/reload', '/browser/stop'];
     if (request.method === 'POST' && historyCommands.includes(url.pathname)) {
       const body = await readObjectBody(request);
@@ -460,6 +479,21 @@ export const createService = ({ runtime, token, port = 0 }) => {
       try {
         await runtime.setViewport(viewport, generation, access);
         return json(response, 200, runtime.state(access));
+      } catch (error) {
+        return json(response, dockErrorStatus(error), { ok: false, error: errorMessage(error) });
+      }
+    }
+
+    if (request.method === 'POST' && url.pathname === '/browser/paste') {
+      const body = await readObjectBody(request);
+      const pasted = stringProperty(body, 'text');
+      const generation = generationProperty(body);
+      if (!pasted || generation === null) return text(response, 400, 'generation and text are required\n');
+      if (pasted.length > PASTE_TEXT_MAX) return json(response, 413, { ok: false, error: `Paste at most ${PASTE_TEXT_MAX} characters` });
+      try {
+        await runtime.pasteText(pasted, generation, access);
+        response.writeHead(204);
+        return response.end();
       } catch (error) {
         return json(response, dockErrorStatus(error), { ok: false, error: errorMessage(error) });
       }

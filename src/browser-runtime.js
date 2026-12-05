@@ -168,6 +168,9 @@ export const createBrowserRuntime = ({
     get blocked() {
       return activeTab()?.blocked ?? null;
     },
+    get blockedUrl() {
+      return activeTab()?.blockedUrl ?? null;
+    },
     get fileChooser() {
       const chooser = activeTab()?.fileChooser;
       return chooser ? { id: chooser.id, multiple: chooser.multiple } : null;
@@ -679,9 +682,9 @@ export const createBrowserRuntime = ({
   runtime.navigationBlocked = (targetId, target, errorText, since) => {
     const message = runtime.blockedFor(target, errorText, since);
     const current = tabs.get(targetId);
-    if (message && current) {
+    if (current) {
       current.blocked = message;
-      current.blockedUrl = target;
+      current.blockedUrl = message ? target : null;
     }
     return message;
   };
@@ -1076,6 +1079,7 @@ export const createBrowserRuntime = ({
   };
   runtime.surfaceFrame = (request) => surface.frame(request);
   runtime.surfaceInput = (events, theme) => surface.input(events, theme);
+  runtime.surfacePaste = (text) => surface.paste(text);
   runtime.surfaceControl = (controller) => surface.control(controller);
   runtime.surfaceResize = (size) => surface.resize(size);
   // DevTools copy some things themselves on Cmd/Ctrl+C, such as a selected

@@ -233,11 +233,12 @@ const denialOf = (target, decision, now) => {
     port,
     origin: `${scheme}://${shownHost}${port === DEFAULT_PORTS[scheme] ? '' : `:${port}`}`,
     reason: denialReason(decision),
+    address: decision.address ?? null,
     grantable: decision.grantable === true,
   };
 };
 
-export const blockedMessage = (denial, configPath) => `blocked: ${denial.origin} is a ${denial.reason}. Add "${denial.origin}" to allowedOrigins in ${configPath ?? 'the extension\'s config.json'}.`;
+export const blockedMessage = (denial, configPath) => `blocked: ${denial.origin} is a ${denial.reason}${denial.address ? ` (${denial.address})` : ''}. Add "${denial.origin}" to allowedOrigins in ${configPath ?? 'the extension\'s config.json'}.`;
 
 export const PROXY_IDENTITY_PATH = '/.openchamber-server-browser/identity';
 export const PROXY_IDENTITY_HEADER = 'x-openchamber-server-browser-identity';

@@ -165,6 +165,7 @@ export const startService = async ({
     runtime: browserRuntime,
     token,
     port: readPort(env.OPENCHAMBER_SERVICE_PORT),
+    config: { state: () => watcher.state(), reload: () => watcher.reload(), denials: () => shared?.recentDenials() ?? [] },
   });
   watcher.subscribe((next, previous) => {
     live.apply(next);
@@ -179,7 +180,6 @@ export const startService = async ({
     }
     statusChanged();
   });
-  service.configState = () => watcher.state();
   try {
     await service.listen();
   } catch (error) {

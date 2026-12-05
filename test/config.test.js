@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { loadConfig, networkGrants, originGrants, parseConfig } from '../src/config.js';
+import { addAllowedOrigin, loadConfig, networkGrants, originGrants, parseConfig } from '../src/config.js';
 import { createConfigWatcher, createLivePolicy } from '../src/config-watch.js';
 import { agentInstructions } from '../src/agent-instructions.js';
 
@@ -30,6 +30,18 @@ test('reads config.json from the data folder before the extension folder, and na
   assert.equal(loadConfig({ entryUrl, dataDir }).maxTabs, 4);
   assert.equal(loadConfig({ entryUrl, dataDir }).configPath, dataPath);
   assert.equal(loadConfig({ entryUrl }).maxTabs, 3);
+
+  fs.writeFileSync(dataPath, JSON.stringify({ maxTabs: 4, allowedOrigins: ['https://a.test'], downloadsMaxAgeDays: 3 }));
+  addAllowedOrigin(dataPath, 'https://127.0.0.1:8443');
+  addAllowedOrigin(dataPath, 'https://127.0.0.1:8443');
+  assert.deepEqual(JSON.parse(fs.readFileSync(dataPath, 'utf8')), { maxTabs: 4, allowedOrigins: ['https://a.test', 'https://127.0.0.1:8443'], downloadsMaxAgeDays: 3 });
+  assert.match(fs.readFileSync(dataPath, 'utf8'), /^\{\n {2}"maxTabs": 4,/);
+  fs.writeFileSync(dataPath, '{"maxTabs": ');
+  assert.throws(() => addAllowedOrigin(dataPath, 'https://192.0.2.1'), /not valid.*nothing was changed/);
+  assert.equal(fs.readFileSync(dataPath, 'utf8'), '{"maxTabs": ');
+  const fresh = path.join(root, 'fresh', 'config.json');
+  addAllowedOrigin(fresh, 'https://192.0.2.1');
+  assert.deepEqual(JSON.parse(fs.readFileSync(fresh, 'utf8')), { allowedOrigins: ['https://192.0.2.1'] });
 });
 
 test('defaults to no private origin grants', () => {

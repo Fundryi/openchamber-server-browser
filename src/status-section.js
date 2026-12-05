@@ -24,6 +24,8 @@ const formatBytes = (bytes) => (bytes >= 1024 ** 3
   ? `${(bytes / 1024 ** 3).toFixed(1)} GB`
   : `${Math.max(1, Math.round(bytes / 1024 ** 2))} MB`);
 
+const timeOf = (at) => new Date(at).toLocaleString('en-GB', { dateStyle: 'short', timeStyle: 'medium' });
+
 const pageHost = (url) => {
   try {
     return new URL(url).host;
@@ -104,7 +106,7 @@ export const createMemoryReader = ({ platform = process.platform, spawn = spawnP
 
 // The host sends the project directory but not the chat, so the rows are the
 // project's browsers. Memory is per browser only when there is more than one.
-export const statusView = (state, { directory = null, memory = null, history = [] } = {}) => {
+export const statusView = (state, { directory = null, memory = null, history = [], config = null, denials = [] } = {}) => {
   const rows = [];
   const scopes = state.scopes;
   const bytesOf = (scope) => memory?.get(scope.chromePid);
@@ -176,10 +178,39 @@ export const statusView = (state, { directory = null, memory = null, history = [
       text: `No browser ${directory ? 'in this project' : 'yet'}. The agent opens one with openchamber_web.`,
     });
   }
+  if (config) {
+    const origins = config.allowedOrigins ?? [];
+    rows.push({
+      kind: 'line',
+      id: 'config',
+      label: 'Config',
+      dot: config.valid ? 'success' : 'error',
+      value: config.valid ? `${origins.length} allowed ${origins.length === 1 ? 'origin' : 'origins'}` : 'Invalid',
+      valueTone: 'muted',
+      tooltip: clip([
+        config.loadedAt ? `loaded ${timeOf(config.loadedAt)}` : null,
+        config.valid ? null : config.error,
+        origins.length > 0 ? origins.join(', ') : null,
+        config.path,
+      ].filter(Boolean).join(' · '), TEXT_MAX),
+    });
+  }
+  const denial = denials[0];
+  if (denial) {
+    rows.push({
+      kind: 'line',
+      id: 'last-block',
+      label: 'Last block',
+      dot: 'warning',
+      value: clip(denial.origin, LABEL_MAX),
+      valueTone: 'muted',
+      tooltip: clip(`${denial.origin} is a ${denial.reason}${denial.address ? ` (${denial.address})` : ''} · ${timeOf(denial.at)}`, TEXT_MAX),
+    });
+  }
   return { rows };
 };
 
-export const createStatusSection = ({ runtime, readMemory = createMemoryReader(), now = Date.now }) => {
+export const createStatusSection = ({ runtime, config = null, readMemory = createMemoryReader(), now = Date.now }) => {
   let memory = null;
   let history = [];
   let sampledAt = -Infinity;
@@ -213,7 +244,7 @@ export const createStatusSection = ({ runtime, readMemory = createMemoryReader()
     async view(directory) {
       const state = runtime.state();
       await sample((state.browser ? [state.browser.pid] : state.scopes.map((scope) => scope.chromePid)).filter(Number.isInteger));
-      return statusView(runtime.state(), { directory, memory, history });
+      return statusView(runtime.state(), { directory, memory, history, config: config?.state() ?? null, denials: config?.denials() ?? [] });
     },
     async act(id) {
       const scope = runtime.state().scopes.find((candidate) => id === `close-${scopeKey(candidate.id)}`);

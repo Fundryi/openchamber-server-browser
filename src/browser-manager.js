@@ -1,4 +1,5 @@
 import { InspectorError } from './inspector.js';
+import { PASTE_NEEDS_FIELD } from './surface.js';
 import { cssSize } from './viewports.js';
 
 const DEFAULT_MAX_SCOPES = 4;
@@ -369,6 +370,7 @@ export const createBrowserManager = ({
           dialog: entry.runtime.dialog ?? null,
           fileChooser: entry.runtime.fileChooser ?? null,
           blocked: entry.runtime.blocked ?? null,
+          blockedUrl: entry.runtime.blockedUrl ?? null,
           siteOrigin: entry.runtime.siteOrigin ?? null,
         })),
       };
@@ -649,6 +651,18 @@ export const createBrowserManager = ({
         const entry = requireSelected();
         touch(entry);
         await entry.runtime.surfaceInput(events, viewerTheme);
+      });
+    },
+    pasteText(text, expectedGeneration, access = {}) {
+      return enqueue(async () => {
+        if (controller !== 'user' || !access.viewer || access.viewer !== controllingViewer) {
+          throw new Error(PASTE_NEEDS_FIELD);
+        }
+        requireDockAccess(access);
+        requireGeneration(expectedGeneration);
+        const entry = requireSelected();
+        touch(entry);
+        await entry.runtime.surfacePaste(text);
       });
     },
     surfaceControl(nextController, viewer = null) {

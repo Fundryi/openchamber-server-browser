@@ -4684,6 +4684,346 @@ var createInspector = ({ send }) => {
   };
 };
 
+// src/surface.js
+var BUTTON_NAMES = ["left", "middle", "right"];
+var MULTI_CLICK_MS = 500;
+var MULTI_CLICK_DISTANCE = 4;
+var KEY_CODES = Object.freeze({
+  Backspace: 8,
+  Tab: 9,
+  Enter: 13,
+  Escape: 27,
+  PageUp: 33,
+  PageDown: 34,
+  End: 35,
+  Home: 36,
+  ArrowLeft: 37,
+  ArrowUp: 38,
+  ArrowRight: 39,
+  ArrowDown: 40,
+  Insert: 45,
+  Delete: 46
+});
+var CODE_KEY_CODES = Object.freeze({
+  Space: 32,
+  Semicolon: 186,
+  Equal: 187,
+  Comma: 188,
+  Minus: 189,
+  Period: 190,
+  Slash: 191,
+  Backquote: 192,
+  BracketLeft: 219,
+  Backslash: 220,
+  BracketRight: 221,
+  Quote: 222,
+  IntlBackslash: 226
+});
+var virtualKeyCode = (key, code) => KEY_CODES[key] ?? (/^[a-z\d]$/i.test(key) ? key.toUpperCase().charCodeAt(0) : /^(Key[A-Z]|Digit\d)$/.test(code) ? code.charCodeAt(code.length - 1) : CODE_KEY_CODES[code] ?? 0);
+var modifiersMask = (modifiers) => (modifiers.alt ? 1 : 0) | (modifiers.ctrl ? 2 : 0) | (modifiers.meta ? 4 : 0) | (modifiers.shift ? 8 : 0);
+var mouseButton = (button) => BUTTON_NAMES[button] ?? "none";
+var heldButton = (buttons) => buttons & 1 ? "left" : buttons & 2 ? "right" : buttons & 4 ? "middle" : "none";
+var baseCharacter = (key, code) => code === `Key${key.toUpperCase()}` || code === `Digit${key}`;
+var untilDialog = (runtime, dispatched) => new Promise((resolve, reject2) => {
+  const stop = runtime.onDialog(() => {
+    stop();
+    dispatched.catch(() => {
+    });
+    resolve();
+  });
+  dispatched.then(resolve, reject2).finally(stop);
+});
+var dispatchInput = async (page, event, scale, clickCount) => {
+  if (event.type === "text") {
+    await page.cdp.sendSession(page.sessionId, "Input.insertText", { text: event.text });
+    return;
+  }
+  if (event.type === "pointer") {
+    const types = { down: "mousePressed", up: "mouseReleased", move: "mouseMoved" };
+    await page.cdp.sendSession(page.sessionId, "Input.dispatchMouseEvent", {
+      type: types[event.action],
+      x: event.x / scale,
+      y: event.y / scale,
+      button: event.action === "move" ? heldButton(event.buttons) : mouseButton(event.button),
+      buttons: event.buttons,
+      clickCount,
+      modifiers: modifiersMask(event.modifiers)
+    });
+    return;
+  }
+  if (event.type === "wheel") {
+    await page.cdp.sendSession(page.sessionId, "Input.dispatchMouseEvent", {
+      type: "mouseWheel",
+      x: event.x / scale,
+      y: event.y / scale,
+      deltaX: event.deltaX,
+      deltaY: event.deltaY,
+      modifiers: modifiersMask(event.modifiers)
+    });
+    return;
+  }
+  const { alt, ctrl, meta, shift } = event.modifiers;
+  const keyCode = event.keyCode || virtualKeyCode(event.key, event.code);
+  const single = [...event.key].length === 1;
+  const composed = single && alt && !baseCharacter(event.key, event.code);
+  const modifiers = composed && ctrl ? { alt: false, ctrl: false, meta, shift } : event.modifiers;
+  const down = event.action === "down";
+  const text2 = down && single && !meta && (composed || !alt && !ctrl) ? event.key : down && event.key === "Enter" && !alt && !ctrl && !meta ? "\r" : null;
+  const selectAll = down && event.key.toLowerCase() === "a" && (ctrl || meta) && !alt && !shift;
+  await page.cdp.sendSession(page.sessionId, "Input.dispatchKeyEvent", {
+    type: down ? "keyDown" : "keyUp",
+    key: event.key,
+    code: event.code,
+    modifiers: modifiersMask(modifiers),
+    windowsVirtualKeyCode: keyCode,
+    nativeVirtualKeyCode: keyCode,
+    ...text2 ? { text: text2, unmodifiedText: text2 } : {},
+    ...selectAll ? { commands: ["selectAll"] } : {}
+  });
+};
+var clipboardExpression = `(() => {
+  let root = document;
+  let ownerDocument = document;
+  for (let depth = 0; depth < 64; depth += 1) {
+    const active = root.activeElement;
+    if (active?.tagName === 'IFRAME' || active?.tagName === 'FRAME') {
+      const childDocument = active.contentDocument;
+      if (!childDocument) return '';
+      root = childDocument;
+      ownerDocument = childDocument;
+      continue;
+    }
+    if (active?.shadowRoot) {
+      root = active.shadowRoot;
+      continue;
+    }
+    let text;
+    if (active?.tagName === 'INPUT' || active?.tagName === 'TEXTAREA') {
+      if (active.type === 'password' || !Number.isInteger(active.selectionStart)
+        || !Number.isInteger(active.selectionEnd)
+        || active.selectionEnd - active.selectionStart > ${SURFACE_TEXT_MAX}) return '';
+      text = active.value.slice(active.selectionStart, active.selectionEnd);
+    } else {
+      const selection = root.getSelection?.() ?? ownerDocument.getSelection();
+      text = selection?.toString() ?? '';
+    }
+    return text.length > ${SURFACE_TEXT_MAX} ? '' : text;
+  }
+  return '';
+})()`;
+var editableExpression = `(() => {
+  let root = document;
+  for (let depth = 0; depth < 64; depth += 1) {
+    const active = root.activeElement;
+    if (active?.tagName === 'IFRAME' || active?.tagName === 'FRAME') {
+      if (!active.contentDocument) return true;
+      root = active.contentDocument;
+      continue;
+    }
+    if (active?.shadowRoot) {
+      root = active.shadowRoot;
+      continue;
+    }
+    if (active?.tagName === 'TEXTAREA') return !active.disabled && !active.readOnly;
+    if (active?.tagName === 'INPUT') {
+      return !active.disabled && !active.readOnly && !['button', 'checkbox', 'color', 'file', 'hidden', 'image', 'radio', 'range', 'reset', 'submit'].includes(active.type);
+    }
+    return active?.isContentEditable === true;
+  }
+  return false;
+})()`;
+var PASTE_NEEDS_FIELD = "Click the field in the page first";
+var stopScreencast = (page) => {
+  if (page?.cdp.isOpen) void page.cdp.sendSession(page.sessionId, "Page.stopScreencast").catch(() => {
+  });
+};
+var createSurface = (runtime) => {
+  const waiters = /* @__PURE__ */ new Set();
+  let page = null;
+  let unsubscribe = null;
+  let latest = null;
+  let sequence = 0;
+  let closed2 = false;
+  let startPromise = null;
+  let target = 0;
+  let swallowEscapeUp = false;
+  let lastPress = null;
+  const clickCount = (event) => {
+    if (event.type !== "pointer" || event.action === "move") return 0;
+    if (event.action === "up") return lastPress?.count ?? 1;
+    const now = Date.now();
+    const continues = lastPress?.button === event.button && now - lastPress.at <= MULTI_CLICK_MS && Math.abs(event.x - lastPress.x) <= MULTI_CLICK_DISTANCE && Math.abs(event.y - lastPress.y) <= MULTI_CLICK_DISTANCE;
+    lastPress = { at: now, x: event.x, y: event.y, button: event.button, count: continues ? lastPress.count + 1 : 1 };
+    return lastPress.count;
+  };
+  const finishWaiter = (waiter, value) => {
+    if (!waiters.delete(waiter)) return;
+    clearTimeout(waiter.timer);
+    waiter.signal?.removeEventListener("abort", waiter.onAbort);
+    waiter.resolve(value);
+  };
+  const publish = (frame) => {
+    latest = frame;
+    for (const waiter of waiters) {
+      if (frame.sequence > waiter.after) finishWaiter(waiter, frame);
+    }
+  };
+  const detach = () => {
+    unsubscribe?.();
+    unsubscribe = null;
+    stopScreencast(page);
+    page = null;
+  };
+  const startSurface = async () => {
+    const retryUntil = Date.now() + 2e3;
+    for (; ; ) {
+      const expected = target;
+      const current = await runtime.surfacePage();
+      if (closed2) throw new Error("Surface is closed");
+      if (page?.sessionId === current.sessionId && unsubscribe) return current;
+      detach();
+      page = current;
+      unsubscribe = current.cdp.onEvent((event) => {
+        if (event.sessionId !== current.sessionId || event.method !== "Page.screencastFrame") return;
+        void current.cdp.sendSession(current.sessionId, "Page.screencastFrameAck", {
+          sessionId: event.params.sessionId
+        }).catch(() => {
+        });
+        const bytes = Buffer.from(String(event.params.data ?? ""), "base64");
+        if (bytes.length === 0 || bytes.length > SURFACE_FRAME_MAX_BYTES) return;
+        sequence += 1;
+        publish({
+          sequence,
+          bytes,
+          mime: "image/jpeg",
+          width: Math.round((event.params.metadata?.deviceWidth ?? runtime.viewport?.width ?? 0) * runtime.scale),
+          height: Math.round((event.params.metadata?.deviceHeight ?? runtime.viewport?.height ?? 0) * runtime.scale),
+          title: runtime.title
+        });
+      });
+      try {
+        await current.cdp.sendSession(current.sessionId, "Page.startScreencast", {
+          format: "jpeg",
+          // DevTools is small text; 72 blurs it.
+          quality: current.devtools ? 90 : 72,
+          everyNthFrame: 1
+        });
+      } catch (error) {
+        detach();
+        if (closed2 || Date.now() > retryUntil) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        continue;
+      }
+      if (closed2) {
+        detach();
+        throw new Error("Surface is closed");
+      }
+      if (expected === target) return current;
+      detach();
+    }
+  };
+  const start = () => {
+    if (closed2) return Promise.reject(new Error("Surface is closed"));
+    if (!startPromise) startPromise = startSurface().catch((error) => {
+      unsubscribe?.();
+      unsubscribe = null;
+      page = null;
+      throw error;
+    }).finally(() => {
+      startPromise = null;
+    });
+    return startPromise;
+  };
+  return {
+    async frame({ after, wait: wait6, signal }) {
+      if (closed2) return null;
+      signal?.throwIfAborted();
+      await start();
+      signal?.throwIfAborted();
+      if (latest && latest.sequence > after) return latest;
+      if (wait6 === 0) return null;
+      return new Promise((resolve, reject2) => {
+        const waiter = { after, signal, resolve, reject: reject2, timer: null, onAbort: null };
+        waiter.onAbort = () => {
+          if (!waiters.delete(waiter)) return;
+          clearTimeout(waiter.timer);
+          reject2(signal.reason ?? new DOMException("Frame request cancelled", "AbortError"));
+        };
+        waiter.timer = setTimeout(() => finishWaiter(waiter, null), wait6);
+        waiter.timer.unref?.();
+        signal?.addEventListener("abort", waiter.onAbort, { once: true });
+        waiters.add(waiter);
+      });
+    },
+    async input(events, theme = null) {
+      const current = await start();
+      const menu = current.devtools ? null : runtime.contextMenu;
+      for (const event of events) {
+        if (event.type === "key" && event.key === "Escape" && event.action === "up" && swallowEscapeUp) {
+          swallowEscapeUp = false;
+          continue;
+        }
+        const secondary = menu !== null && event.type === "pointer" && event.button === 2;
+        if (menu?.isOpen) {
+          const dismissOnly = event.type === "wheel" || event.type === "key" && event.key === "Escape";
+          if (dismissOnly || event.type === "key" || secondary && event.action === "down") await menu.close();
+          if (dismissOnly) {
+            swallowEscapeUp = event.type === "key";
+            continue;
+          }
+        }
+        if (runtime.dialog) return;
+        if (secondary && event.action === "down") await menu.observe(current).catch(() => {
+        });
+        await untilDialog(runtime, dispatchInput(current, event, runtime.scale, clickCount(event)));
+        if (secondary && event.action === "up") await menu.settle(current, theme).catch(() => {
+        });
+      }
+    },
+    control(controller) {
+      if (runtime.controller !== controller) void runtime.contextMenu.close();
+      runtime.controller = controller;
+    },
+    resize(size) {
+      return runtime.setPanelSize(size);
+    },
+    async clipboard() {
+      const current = await start();
+      const response = await current.cdp.sendSession(current.sessionId, "Runtime.evaluate", {
+        expression: clipboardExpression,
+        returnByValue: true
+      });
+      return typeof response.result?.value === "string" ? response.result.value : "";
+    },
+    async paste(text2) {
+      const current = await start();
+      const response = await current.cdp.sendSession(current.sessionId, "Runtime.evaluate", {
+        expression: editableExpression,
+        returnByValue: true
+      });
+      if (response.result?.value !== true) throw new Error(PASTE_NEEDS_FIELD);
+      await current.cdp.sendSession(current.sessionId, "Input.insertText", { text: text2 });
+    },
+    // The active tab changed: stop streaming the old one and wake long polls so
+    // the next request starts on the new tab.
+    retarget() {
+      target += 1;
+      lastPress = null;
+      detach();
+      latest = null;
+      for (const waiter of waiters) finishWaiter(waiter, null);
+    },
+    async close() {
+      if (closed2) return;
+      closed2 = true;
+      for (const waiter of waiters) finishWaiter(waiter, null);
+      await startPromise?.catch(() => {
+      });
+      detach();
+    }
+  };
+};
+
 // src/viewports.js
 var PRESETS = Object.freeze({
   mobile: Object.freeze({ width: 390, height: 844, mobile: true }),
@@ -5025,6 +5365,7 @@ var createBrowserManager = ({
           dialog: entry.runtime.dialog ?? null,
           fileChooser: entry.runtime.fileChooser ?? null,
           blocked: entry.runtime.blocked ?? null,
+          blockedUrl: entry.runtime.blockedUrl ?? null,
           siteOrigin: entry.runtime.siteOrigin ?? null
         }))
       };
@@ -5304,6 +5645,18 @@ var createBrowserManager = ({
         const entry = requireSelected();
         touch(entry);
         await entry.runtime.surfaceInput(events, viewerTheme);
+      });
+    },
+    pasteText(text2, expectedGeneration, access = {}) {
+      return enqueue(async () => {
+        if (controller !== "user" || !access.viewer || access.viewer !== controllingViewer) {
+          throw new Error(PASTE_NEEDS_FIELD);
+        }
+        requireDockAccess(access);
+        requireGeneration(expectedGeneration);
+        const entry = requireSelected();
+        touch(entry);
+        await entry.runtime.surfacePaste(text2);
       });
     },
     surfaceControl(nextController, viewer = null) {
@@ -7655,10 +8008,11 @@ var denialOf = (target, decision, now) => {
     port,
     origin: `${scheme}://${shownHost}${port === DEFAULT_PORTS[scheme] ? "" : `:${port}`}`,
     reason: denialReason(decision),
+    address: decision.address ?? null,
     grantable: decision.grantable === true
   };
 };
-var blockedMessage = (denial, configPath) => `blocked: ${denial.origin} is a ${denial.reason}. Add "${denial.origin}" to allowedOrigins in ${configPath ?? "the extension's config.json"}.`;
+var blockedMessage = (denial, configPath) => `blocked: ${denial.origin} is a ${denial.reason}${denial.address ? ` (${denial.address})` : ""}. Add "${denial.origin}" to allowedOrigins in ${configPath ?? "the extension's config.json"}.`;
 var PROXY_IDENTITY_PATH = "/.openchamber-server-browser/identity";
 var PROXY_IDENTITY_HEADER = "x-openchamber-server-browser-identity";
 var createPolicyProxy = (policy = {}, { now = Date.now } = {}) => {
@@ -7985,6 +8339,28 @@ var loadConfig = ({ entryUrl = import.meta.url, configPath, dataDir = null } = {
     if (error?.code !== "ENOENT") throw error;
   }
   return Object.freeze({ ...parseConfig(value), configPath: resolvedPath });
+};
+var addAllowedOrigin = (configPath, origin) => {
+  let value = {};
+  try {
+    value = JSON.parse(fs3.readFileSync(configPath, "utf8"));
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw new Error(`${configPath} is not valid (${error.message}). Fix it first; nothing was changed.`);
+  }
+  try {
+    parseConfig(value);
+  } catch (error) {
+    throw new Error(`${configPath} is not valid (${error.message}). Fix it first; nothing was changed.`);
+  }
+  const allowedOrigins = value.allowedOrigins ?? [];
+  if (allowedOrigins.includes(origin)) return;
+  const next = { ...value, allowedOrigins: [...allowedOrigins, origin] };
+  parseConfig(next);
+  const temporary = `${configPath}.${process.pid}.tmp`;
+  fs3.mkdirSync(path3.dirname(configPath), { recursive: true });
+  fs3.writeFileSync(temporary, `${JSON.stringify(next, null, 2)}
+`);
+  fs3.renameSync(temporary, configPath);
 };
 var originGrants = (allowedOrigins) => allowedOrigins.map((origin) => {
   const url = new URL(origin);
@@ -9854,315 +10230,6 @@ var createSharedBrowser = ({
   };
 };
 
-// src/surface.js
-var BUTTON_NAMES = ["left", "middle", "right"];
-var MULTI_CLICK_MS = 500;
-var MULTI_CLICK_DISTANCE = 4;
-var KEY_CODES = Object.freeze({
-  Backspace: 8,
-  Tab: 9,
-  Enter: 13,
-  Escape: 27,
-  PageUp: 33,
-  PageDown: 34,
-  End: 35,
-  Home: 36,
-  ArrowLeft: 37,
-  ArrowUp: 38,
-  ArrowRight: 39,
-  ArrowDown: 40,
-  Insert: 45,
-  Delete: 46
-});
-var CODE_KEY_CODES = Object.freeze({
-  Space: 32,
-  Semicolon: 186,
-  Equal: 187,
-  Comma: 188,
-  Minus: 189,
-  Period: 190,
-  Slash: 191,
-  Backquote: 192,
-  BracketLeft: 219,
-  Backslash: 220,
-  BracketRight: 221,
-  Quote: 222,
-  IntlBackslash: 226
-});
-var virtualKeyCode = (key, code) => KEY_CODES[key] ?? (/^[a-z\d]$/i.test(key) ? key.toUpperCase().charCodeAt(0) : /^(Key[A-Z]|Digit\d)$/.test(code) ? code.charCodeAt(code.length - 1) : CODE_KEY_CODES[code] ?? 0);
-var modifiersMask = (modifiers) => (modifiers.alt ? 1 : 0) | (modifiers.ctrl ? 2 : 0) | (modifiers.meta ? 4 : 0) | (modifiers.shift ? 8 : 0);
-var mouseButton = (button) => BUTTON_NAMES[button] ?? "none";
-var heldButton = (buttons) => buttons & 1 ? "left" : buttons & 2 ? "right" : buttons & 4 ? "middle" : "none";
-var baseCharacter = (key, code) => code === `Key${key.toUpperCase()}` || code === `Digit${key}`;
-var untilDialog = (runtime, dispatched) => new Promise((resolve, reject2) => {
-  const stop = runtime.onDialog(() => {
-    stop();
-    dispatched.catch(() => {
-    });
-    resolve();
-  });
-  dispatched.then(resolve, reject2).finally(stop);
-});
-var dispatchInput = async (page, event, scale, clickCount) => {
-  if (event.type === "text") {
-    await page.cdp.sendSession(page.sessionId, "Input.insertText", { text: event.text });
-    return;
-  }
-  if (event.type === "pointer") {
-    const types = { down: "mousePressed", up: "mouseReleased", move: "mouseMoved" };
-    await page.cdp.sendSession(page.sessionId, "Input.dispatchMouseEvent", {
-      type: types[event.action],
-      x: event.x / scale,
-      y: event.y / scale,
-      button: event.action === "move" ? heldButton(event.buttons) : mouseButton(event.button),
-      buttons: event.buttons,
-      clickCount,
-      modifiers: modifiersMask(event.modifiers)
-    });
-    return;
-  }
-  if (event.type === "wheel") {
-    await page.cdp.sendSession(page.sessionId, "Input.dispatchMouseEvent", {
-      type: "mouseWheel",
-      x: event.x / scale,
-      y: event.y / scale,
-      deltaX: event.deltaX,
-      deltaY: event.deltaY,
-      modifiers: modifiersMask(event.modifiers)
-    });
-    return;
-  }
-  const { alt, ctrl, meta, shift } = event.modifiers;
-  const keyCode = event.keyCode || virtualKeyCode(event.key, event.code);
-  const single = [...event.key].length === 1;
-  const composed = single && alt && !baseCharacter(event.key, event.code);
-  const modifiers = composed && ctrl ? { alt: false, ctrl: false, meta, shift } : event.modifiers;
-  const down = event.action === "down";
-  const text2 = down && single && !meta && (composed || !alt && !ctrl) ? event.key : down && event.key === "Enter" && !alt && !ctrl && !meta ? "\r" : null;
-  const selectAll = down && event.key.toLowerCase() === "a" && (ctrl || meta) && !alt && !shift;
-  await page.cdp.sendSession(page.sessionId, "Input.dispatchKeyEvent", {
-    type: down ? "keyDown" : "keyUp",
-    key: event.key,
-    code: event.code,
-    modifiers: modifiersMask(modifiers),
-    windowsVirtualKeyCode: keyCode,
-    nativeVirtualKeyCode: keyCode,
-    ...text2 ? { text: text2, unmodifiedText: text2 } : {},
-    ...selectAll ? { commands: ["selectAll"] } : {}
-  });
-};
-var clipboardExpression = `(() => {
-  let root = document;
-  let ownerDocument = document;
-  for (let depth = 0; depth < 64; depth += 1) {
-    const active = root.activeElement;
-    if (active?.tagName === 'IFRAME' || active?.tagName === 'FRAME') {
-      const childDocument = active.contentDocument;
-      if (!childDocument) return '';
-      root = childDocument;
-      ownerDocument = childDocument;
-      continue;
-    }
-    if (active?.shadowRoot) {
-      root = active.shadowRoot;
-      continue;
-    }
-    let text;
-    if (active?.tagName === 'INPUT' || active?.tagName === 'TEXTAREA') {
-      if (active.type === 'password' || !Number.isInteger(active.selectionStart)
-        || !Number.isInteger(active.selectionEnd)
-        || active.selectionEnd - active.selectionStart > ${SURFACE_TEXT_MAX}) return '';
-      text = active.value.slice(active.selectionStart, active.selectionEnd);
-    } else {
-      const selection = root.getSelection?.() ?? ownerDocument.getSelection();
-      text = selection?.toString() ?? '';
-    }
-    return text.length > ${SURFACE_TEXT_MAX} ? '' : text;
-  }
-  return '';
-})()`;
-var stopScreencast = (page) => {
-  if (page?.cdp.isOpen) void page.cdp.sendSession(page.sessionId, "Page.stopScreencast").catch(() => {
-  });
-};
-var createSurface = (runtime) => {
-  const waiters = /* @__PURE__ */ new Set();
-  let page = null;
-  let unsubscribe = null;
-  let latest = null;
-  let sequence = 0;
-  let closed2 = false;
-  let startPromise = null;
-  let target = 0;
-  let swallowEscapeUp = false;
-  let lastPress = null;
-  const clickCount = (event) => {
-    if (event.type !== "pointer" || event.action === "move") return 0;
-    if (event.action === "up") return lastPress?.count ?? 1;
-    const now = Date.now();
-    const continues = lastPress?.button === event.button && now - lastPress.at <= MULTI_CLICK_MS && Math.abs(event.x - lastPress.x) <= MULTI_CLICK_DISTANCE && Math.abs(event.y - lastPress.y) <= MULTI_CLICK_DISTANCE;
-    lastPress = { at: now, x: event.x, y: event.y, button: event.button, count: continues ? lastPress.count + 1 : 1 };
-    return lastPress.count;
-  };
-  const finishWaiter = (waiter, value) => {
-    if (!waiters.delete(waiter)) return;
-    clearTimeout(waiter.timer);
-    waiter.signal?.removeEventListener("abort", waiter.onAbort);
-    waiter.resolve(value);
-  };
-  const publish = (frame) => {
-    latest = frame;
-    for (const waiter of waiters) {
-      if (frame.sequence > waiter.after) finishWaiter(waiter, frame);
-    }
-  };
-  const detach = () => {
-    unsubscribe?.();
-    unsubscribe = null;
-    stopScreencast(page);
-    page = null;
-  };
-  const startSurface = async () => {
-    const retryUntil = Date.now() + 2e3;
-    for (; ; ) {
-      const expected = target;
-      const current = await runtime.surfacePage();
-      if (closed2) throw new Error("Surface is closed");
-      if (page?.sessionId === current.sessionId && unsubscribe) return current;
-      detach();
-      page = current;
-      unsubscribe = current.cdp.onEvent((event) => {
-        if (event.sessionId !== current.sessionId || event.method !== "Page.screencastFrame") return;
-        void current.cdp.sendSession(current.sessionId, "Page.screencastFrameAck", {
-          sessionId: event.params.sessionId
-        }).catch(() => {
-        });
-        const bytes = Buffer.from(String(event.params.data ?? ""), "base64");
-        if (bytes.length === 0 || bytes.length > SURFACE_FRAME_MAX_BYTES) return;
-        sequence += 1;
-        publish({
-          sequence,
-          bytes,
-          mime: "image/jpeg",
-          width: Math.round((event.params.metadata?.deviceWidth ?? runtime.viewport?.width ?? 0) * runtime.scale),
-          height: Math.round((event.params.metadata?.deviceHeight ?? runtime.viewport?.height ?? 0) * runtime.scale),
-          title: runtime.title
-        });
-      });
-      try {
-        await current.cdp.sendSession(current.sessionId, "Page.startScreencast", {
-          format: "jpeg",
-          // DevTools is small text; 72 blurs it.
-          quality: current.devtools ? 90 : 72,
-          everyNthFrame: 1
-        });
-      } catch (error) {
-        detach();
-        if (closed2 || Date.now() > retryUntil) throw error;
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        continue;
-      }
-      if (closed2) {
-        detach();
-        throw new Error("Surface is closed");
-      }
-      if (expected === target) return current;
-      detach();
-    }
-  };
-  const start = () => {
-    if (closed2) return Promise.reject(new Error("Surface is closed"));
-    if (!startPromise) startPromise = startSurface().catch((error) => {
-      unsubscribe?.();
-      unsubscribe = null;
-      page = null;
-      throw error;
-    }).finally(() => {
-      startPromise = null;
-    });
-    return startPromise;
-  };
-  return {
-    async frame({ after, wait: wait6, signal }) {
-      if (closed2) return null;
-      signal?.throwIfAborted();
-      await start();
-      signal?.throwIfAborted();
-      if (latest && latest.sequence > after) return latest;
-      if (wait6 === 0) return null;
-      return new Promise((resolve, reject2) => {
-        const waiter = { after, signal, resolve, reject: reject2, timer: null, onAbort: null };
-        waiter.onAbort = () => {
-          if (!waiters.delete(waiter)) return;
-          clearTimeout(waiter.timer);
-          reject2(signal.reason ?? new DOMException("Frame request cancelled", "AbortError"));
-        };
-        waiter.timer = setTimeout(() => finishWaiter(waiter, null), wait6);
-        waiter.timer.unref?.();
-        signal?.addEventListener("abort", waiter.onAbort, { once: true });
-        waiters.add(waiter);
-      });
-    },
-    async input(events, theme = null) {
-      const current = await start();
-      const menu = current.devtools ? null : runtime.contextMenu;
-      for (const event of events) {
-        if (event.type === "key" && event.key === "Escape" && event.action === "up" && swallowEscapeUp) {
-          swallowEscapeUp = false;
-          continue;
-        }
-        const secondary = menu !== null && event.type === "pointer" && event.button === 2;
-        if (menu?.isOpen) {
-          const dismissOnly = event.type === "wheel" || event.type === "key" && event.key === "Escape";
-          if (dismissOnly || event.type === "key" || secondary && event.action === "down") await menu.close();
-          if (dismissOnly) {
-            swallowEscapeUp = event.type === "key";
-            continue;
-          }
-        }
-        if (runtime.dialog) return;
-        if (secondary && event.action === "down") await menu.observe(current).catch(() => {
-        });
-        await untilDialog(runtime, dispatchInput(current, event, runtime.scale, clickCount(event)));
-        if (secondary && event.action === "up") await menu.settle(current, theme).catch(() => {
-        });
-      }
-    },
-    control(controller) {
-      if (runtime.controller !== controller) void runtime.contextMenu.close();
-      runtime.controller = controller;
-    },
-    resize(size) {
-      return runtime.setPanelSize(size);
-    },
-    async clipboard() {
-      const current = await start();
-      const response = await current.cdp.sendSession(current.sessionId, "Runtime.evaluate", {
-        expression: clipboardExpression,
-        returnByValue: true
-      });
-      return typeof response.result?.value === "string" ? response.result.value : "";
-    },
-    // The active tab changed: stop streaming the old one and wake long polls so
-    // the next request starts on the new tab.
-    retarget() {
-      target += 1;
-      lastPress = null;
-      detach();
-      latest = null;
-      for (const waiter of waiters) finishWaiter(waiter, null);
-    },
-    async close() {
-      if (closed2) return;
-      closed2 = true;
-      for (const waiter of waiters) finishWaiter(waiter, null);
-      await startPromise?.catch(() => {
-      });
-      detach();
-    }
-  };
-};
-
 // src/downloads.js
 import crypto7 from "node:crypto";
 import fsSync from "node:fs";
@@ -10784,6 +10851,9 @@ var createBrowserRuntime = ({
     get blocked() {
       return activeTab()?.blocked ?? null;
     },
+    get blockedUrl() {
+      return activeTab()?.blockedUrl ?? null;
+    },
     get fileChooser() {
       const chooser = activeTab()?.fileChooser;
       return chooser ? { id: chooser.id, multiple: chooser.multiple } : null;
@@ -11251,9 +11321,9 @@ var createBrowserRuntime = ({
   runtime.navigationBlocked = (targetId, target, errorText2, since) => {
     const message = runtime.blockedFor(target, errorText2, since);
     const current = tabs.get(targetId);
-    if (message && current) {
+    if (current) {
       current.blocked = message;
-      current.blockedUrl = target;
+      current.blockedUrl = message ? target : null;
     }
     return message;
   };
@@ -11597,6 +11667,7 @@ var createBrowserRuntime = ({
   };
   runtime.surfaceFrame = (request) => surface.frame(request);
   runtime.surfaceInput = (events, theme) => surface.input(events, theme);
+  runtime.surfacePaste = (text2) => surface.paste(text2);
   runtime.surfaceControl = (controller) => surface.control(controller);
   runtime.surfaceResize = (size) => surface.resize(size);
   runtime.surfaceClipboard = async () => {
@@ -12305,6 +12376,7 @@ var TEXT_MAX = 200;
 var clip = (text2, max) => text2.length > max ? `${text2.slice(0, max - 1)}\u2026` : text2;
 var scopeKey = (id) => crypto10.createHash("sha256").update(id).digest("hex").slice(0, 16);
 var formatBytes = (bytes) => bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1024 ** 2))} MB`;
+var timeOf = (at) => new Date(at).toLocaleString("en-GB", { dateStyle: "short", timeStyle: "medium" });
 var pageHost = (url) => {
   try {
     return new URL(url).host;
@@ -12363,7 +12435,7 @@ var createMemoryReader = ({ platform = process.platform, spawn: spawn3 = spawnPr
   }
   return treeBytes(processes, roots);
 };
-var statusView = (state, { directory = null, memory = null, history = [] } = {}) => {
+var statusView = (state, { directory = null, memory = null, history = [], config = null, denials = [] } = {}) => {
   const rows = [];
   const scopes = state.scopes;
   const bytesOf = (scope) => memory?.get(scope.chromePid);
@@ -12435,9 +12507,38 @@ var statusView = (state, { directory = null, memory = null, history = [] } = {})
       text: `No browser ${directory ? "in this project" : "yet"}. The agent opens one with openchamber_web.`
     });
   }
+  if (config) {
+    const origins = config.allowedOrigins ?? [];
+    rows.push({
+      kind: "line",
+      id: "config",
+      label: "Config",
+      dot: config.valid ? "success" : "error",
+      value: config.valid ? `${origins.length} allowed ${origins.length === 1 ? "origin" : "origins"}` : "Invalid",
+      valueTone: "muted",
+      tooltip: clip([
+        config.loadedAt ? `loaded ${timeOf(config.loadedAt)}` : null,
+        config.valid ? null : config.error,
+        origins.length > 0 ? origins.join(", ") : null,
+        config.path
+      ].filter(Boolean).join(" \xB7 "), TEXT_MAX)
+    });
+  }
+  const denial = denials[0];
+  if (denial) {
+    rows.push({
+      kind: "line",
+      id: "last-block",
+      label: "Last block",
+      dot: "warning",
+      value: clip(denial.origin, LABEL_MAX),
+      valueTone: "muted",
+      tooltip: clip(`${denial.origin} is a ${denial.reason}${denial.address ? ` (${denial.address})` : ""} \xB7 ${timeOf(denial.at)}`, TEXT_MAX)
+    });
+  }
   return { rows };
 };
-var createStatusSection = ({ runtime, readMemory = createMemoryReader(), now = Date.now }) => {
+var createStatusSection = ({ runtime, config = null, readMemory = createMemoryReader(), now = Date.now }) => {
   let memory = null;
   let history = [];
   let sampledAt = -Infinity;
@@ -12469,7 +12570,7 @@ var createStatusSection = ({ runtime, readMemory = createMemoryReader(), now = D
     async view(directory) {
       const state = runtime.state();
       await sample((state.browser ? [state.browser.pid] : state.scopes.map((scope) => scope.chromePid)).filter(Number.isInteger));
-      return statusView(runtime.state(), { directory, memory, history });
+      return statusView(runtime.state(), { directory, memory, history, config: config?.state() ?? null, denials: config?.denials() ?? [] });
     },
     async act(id) {
       const scope = runtime.state().scopes.find((candidate) => id === `close-${scopeKey(candidate.id)}`);
@@ -12504,6 +12605,7 @@ var checkHandbackWait = (runtime, { id, state }) => {
 
 // src/service.js
 var BODY_MAX_BYTES = 17 * 1024 * 1024;
+var PASTE_TEXT_MAX = 64e3;
 var json = (response, status, body) => {
   const bytes = Buffer.from(JSON.stringify(body));
   response.writeHead(status, {
@@ -12702,12 +12804,12 @@ var handlePermissions = async (runtime, request, response, url) => {
   }
   return text(response, 404, "Not found\n");
 };
-var createService = ({ runtime, token, port = 0 }) => {
+var createService = ({ runtime, token, port = 0, config = null }) => {
   if (!runtime?.perform || !runtime?.close) throw new Error("createService requires a browser runtime");
   if (typeof token !== "string" || token.length === 0) throw new Error("createService requires a bearer token");
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("Service port must be from 0 to 65535");
   const activeRequests = /* @__PURE__ */ new Set();
-  const status = createStatusSection({ runtime });
+  const status = createStatusSection({ runtime, config });
   let listening = false;
   let closePromise = null;
   const handle = async (request, response, signal) => {
@@ -12809,6 +12911,22 @@ var createService = ({ runtime, token, port = 0 }) => {
         return json(response, dockErrorStatus(error), { ok: false, error: errorMessage(error) });
       }
     }
+    if (request.method === "POST" && url.pathname === "/browser/allow-blocked") {
+      const generation = generationProperty(await readObjectBody(request));
+      if (generation === null) return text(response, 400, "generation is required\n");
+      const scope = runtime.state(access).scopes?.find((candidate) => candidate.selected);
+      const origin = /^blocked: (\S+) is /.exec(scope?.blocked ?? "")?.[1];
+      if (!origin || !config) return json(response, 409, { ok: false, error: "This tab is not blocked" });
+      try {
+        addAllowedOrigin(config.state().path, origin);
+        config.reload();
+        if (!config.state().allowedOrigins.includes(origin)) throw new Error(config.state().error ?? `${origin} is not in force yet`);
+        await runtime.navigate(scope.blockedUrl ?? scope.url, generation, access);
+        return json(response, 200, runtime.state(access));
+      } catch (error) {
+        return json(response, dockErrorStatus(error), { ok: false, error: errorMessage(error) });
+      }
+    }
     const historyCommands = ["/browser/back", "/browser/forward", "/browser/reload", "/browser/stop"];
     if (request.method === "POST" && historyCommands.includes(url.pathname)) {
       const body = await readObjectBody(request);
@@ -12864,6 +12982,20 @@ var createService = ({ runtime, token, port = 0 }) => {
       try {
         await runtime.setViewport(viewport, generation, access);
         return json(response, 200, runtime.state(access));
+      } catch (error) {
+        return json(response, dockErrorStatus(error), { ok: false, error: errorMessage(error) });
+      }
+    }
+    if (request.method === "POST" && url.pathname === "/browser/paste") {
+      const body = await readObjectBody(request);
+      const pasted = stringProperty(body, "text");
+      const generation = generationProperty(body);
+      if (!pasted || generation === null) return text(response, 400, "generation and text are required\n");
+      if (pasted.length > PASTE_TEXT_MAX) return json(response, 413, { ok: false, error: `Paste at most ${PASTE_TEXT_MAX} characters` });
+      try {
+        await runtime.pasteText(pasted, generation, access);
+        response.writeHead(204);
+        return response.end();
       } catch (error) {
         return json(response, dockErrorStatus(error), { ok: false, error: errorMessage(error) });
       }
@@ -13229,7 +13361,8 @@ var startService = async ({
   const service = createService({
     runtime: browserRuntime,
     token,
-    port: readPort(env.OPENCHAMBER_SERVICE_PORT)
+    port: readPort(env.OPENCHAMBER_SERVICE_PORT),
+    config: { state: () => watcher.state(), reload: () => watcher.reload(), denials: () => shared?.recentDenials() ?? [] }
   });
   watcher.subscribe((next, previous) => {
     live.apply(next);
@@ -13245,7 +13378,6 @@ var startService = async ({
     }
     statusChanged();
   });
-  service.configState = () => watcher.state();
   try {
     await service.listen();
   } catch (error) {

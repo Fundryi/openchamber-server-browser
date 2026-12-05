@@ -134,6 +134,30 @@ const clipboardExpression = `(() => {
   return '';
 })()`;
 
+const editableExpression = `(() => {
+  let root = document;
+  for (let depth = 0; depth < 64; depth += 1) {
+    const active = root.activeElement;
+    if (active?.tagName === 'IFRAME' || active?.tagName === 'FRAME') {
+      if (!active.contentDocument) return true;
+      root = active.contentDocument;
+      continue;
+    }
+    if (active?.shadowRoot) {
+      root = active.shadowRoot;
+      continue;
+    }
+    if (active?.tagName === 'TEXTAREA') return !active.disabled && !active.readOnly;
+    if (active?.tagName === 'INPUT') {
+      return !active.disabled && !active.readOnly && !['button', 'checkbox', 'color', 'file', 'hidden', 'image', 'radio', 'range', 'reset', 'submit'].includes(active.type);
+    }
+    return active?.isContentEditable === true;
+  }
+  return false;
+})()`;
+
+export const PASTE_NEEDS_FIELD = 'Click the field in the page first';
+
 const stopScreencast = (page) => {
   if (page?.cdp.isOpen) void page.cdp.sendSession(page.sessionId, 'Page.stopScreencast').catch(() => {});
 };
@@ -312,6 +336,15 @@ export const createSurface = (runtime) => {
         returnByValue: true,
       });
       return typeof response.result?.value === 'string' ? response.result.value : '';
+    },
+    async paste(text) {
+      const current = await start();
+      const response = await current.cdp.sendSession(current.sessionId, 'Runtime.evaluate', {
+        expression: editableExpression,
+        returnByValue: true,
+      });
+      if (response.result?.value !== true) throw new Error(PASTE_NEEDS_FIELD);
+      await current.cdp.sendSession(current.sessionId, 'Input.insertText', { text });
     },
     // The active tab changed: stop streaming the old one and wake long polls so
     // the next request starts on the new tab.

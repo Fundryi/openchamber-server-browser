@@ -149,14 +149,15 @@ A blocked plain-HTTP address opens a page that:
 HTTPS goes through a tunnel, where the proxy cannot show a page, so Chrome shows its own error. The agent and the panel still get a plain message instead (`blockedMessage` in `src/policy-proxy.js`):
 
 ```text
-blocked: https://app.internal.example is a private address. Add "https://app.internal.example" to allowedOrigins in <path of config.json>.
+blocked: https://app.internal.example is a private address (192.0.2.10). Add "https://app.internal.example" to allowedOrigins in <path of config.json>.
 ```
 
+- **The address** in brackets is where the name resolved to, so you see where it points before you allow it.
 - **For the agent.** A `browser.open` or navigation that fails this way returns that text as its error, starting with `blocked:`. A tab the failed `browser.open` created is closed, and the error ends with "The tab this open created was closed."
 - **In the panel.** For an address typed in the address bar, the same text shows as a row under it and clears on the next successful navigation of that tab. A link clicked or a reload inside the page shows Chrome's own error page.
 - **The reason** reads `private address` or `loopback address`.
 
-To allow the site, add the origin from the message to `allowedOrigins` and save. It applies within about 2 seconds; open the page again.
+To allow the site, press **Allow** on the row in the panel: it adds the origin to `allowedOrigins` in the `config.json` in force (or creates the data-folder file), keeps every other key, and opens the page again. If that file is not valid JSON or fails the checks, Allow refuses and changes nothing. Agents cannot press it. Or add the origin from the message to `allowedOrigins` by hand and save; it applies within about 2 seconds, then open the page again.
 
 ## Downloads
 

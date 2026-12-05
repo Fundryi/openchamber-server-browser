@@ -2489,6 +2489,30 @@ ${GUEST_UI_LOOK_CSS}`;
     addPath(svg, "M4 6h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z");
     addPath(svg, "M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8");
   });
+  var PASTE_HINT = "Press Ctrl+V to paste into the page";
+  var pasteToggle = document.createElement("button");
+  pasteToggle.type = "button";
+  pasteToggle.className = "toolbar-button paste-toggle";
+  pasteToggle.setAttribute("aria-pressed", "false");
+  pasteToggle.title = "Paste into the page";
+  pasteToggle.setAttribute("aria-label", "Paste into the page");
+  setIcon(pasteToggle, (svg) => {
+    addPath(svg, "M9 4h6v3H9z");
+    addPath(svg, "M9 5H6a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1h-3");
+  });
+  var pasteMessage = document.createElement("span");
+  pasteMessage.className = "dialog-message";
+  var pasteInput = document.createElement("input");
+  pasteInput.type = "text";
+  pasteInput.className = "dialog-input";
+  pasteInput.autocomplete = "off";
+  pasteInput.setAttribute("aria-label", "Text to paste into the page");
+  var pasteRow = document.createElement("div");
+  pasteRow.className = "row dialog-row paste-row";
+  pasteRow.hidden = true;
+  pasteRow.setAttribute("role", "group");
+  pasteRow.setAttribute("aria-label", "Paste into the page");
+  pasteRow.append(pasteMessage, pasteInput);
   var typingField = document.createElement("textarea");
   typingField.className = "typing-field";
   typingField.autocomplete = "off";
@@ -2670,7 +2694,8 @@ ${GUEST_UI_LOOK_CSS}`;
   blockedRow.hidden = true;
   blockedRow.setAttribute("role", "status");
   blockedRow.setAttribute("aria-label", "The site is blocked");
-  blockedRow.append(blockedMessage);
+  var blockedAllow = dialogButton("Allow");
+  blockedRow.append(blockedMessage, blockedAllow);
   var consoleSignature = "";
   var renderConsole = () => {
     root.classList.toggle("console-open", consoleOpen || !sheetSlot.hidden);
@@ -2807,13 +2832,13 @@ ${tab.url}`;
   tabStrip.append(scopeSelect, divider(), pageTabs, newTab, status, chatButton);
   var navigationRow = document.createElement("div");
   navigationRow.className = "row navigation-row";
-  navigationRow.append(back, forward, reload, omnibox, customSize, divider(), viewportGroup, divider(), devtoolsToggle, selectCompatibility, keyboardToggle, divider(), downloadsButton);
-  root.append(tabStrip, navigationRow, dialogRow, uploadRow, blockedRow, sheetSlot, consolePanel);
+  navigationRow.append(back, forward, reload, omnibox, customSize, divider(), viewportGroup, divider(), devtoolsToggle, selectCompatibility, keyboardToggle, pasteToggle, divider(), downloadsButton);
+  root.append(tabStrip, navigationRow, pasteRow, dialogRow, uploadRow, blockedRow, sheetSlot, consolePanel);
   document.body.append(typingField);
   var requestedHeight = null;
   var syncHeight = () => {
     if (!root.clientWidth) return;
-    const lastRow = [blockedRow, uploadRow, dialogRow, navigationRow].find((row) => !row.hidden);
+    const lastRow = [blockedRow, uploadRow, dialogRow, pasteRow, navigationRow].find((row) => !row.hidden);
     const height = Math.ceil(lastRow.getBoundingClientRect().bottom) + (consoleOpen ? CONSOLE_HEIGHT : 0) + (sheetSlot.hidden ? 0 : SHEET_HEIGHT);
     if (height === requestedHeight) return;
     requestedHeight = height;
@@ -2931,6 +2956,8 @@ ${tab.url}`;
     blockedRow.hidden = !blocked;
     blockedMessage.textContent = blocked ?? "";
     blockedMessage.title = blocked ?? "";
+    blockedAllow.disabled = requestPending || !usable;
+    blockedAllow.title = blocked ? `Add ${/^blocked: (\S+) is /.exec(blocked)?.[1] ?? "this site"} to allowedOrigins` : "";
     const viewport = selected?.viewport ?? null;
     const choice = viewportChoice(viewport);
     currentCustomOption.textContent = choice === "custom" ? `Custom ${viewport.width} \xD7 ${viewport.height}` : "";
@@ -3298,6 +3325,10 @@ ${tab.url}`;
     void request("/browser/dialog", { accept, ...text, generation: state.generation });
   };
   dialogAccept.addEventListener("click", () => answerDialog(true));
+  blockedAllow.addEventListener("click", () => {
+    if (!state || blockedRow.hidden) return;
+    void request("/browser/allow-blocked", { generation: state.generation });
+  });
   dialogCancel.addEventListener("click", () => answerDialog(false));
   dialogInput.addEventListener("keydown", (event) => {
     if (event.key !== "Enter" && event.key !== "Escape") return;
@@ -3567,6 +3598,38 @@ ${tab.url}`;
     typingField.value = "";
     render();
   });
+  var showPaste = (open) => {
+    pasteRow.hidden = !open;
+    pasteToggle.setAttribute("aria-pressed", String(open));
+    pasteInput.value = "";
+    pasteMessage.textContent = PASTE_HINT;
+    if (open) pasteInput.focus({ preventScroll: true });
+  };
+  var sendPaste = async (pasted) => {
+    if (!state || !pasted) return;
+    pasteInput.value = "";
+    const result = await host.serviceRequest({
+      method: "POST",
+      path: "/browser/paste",
+      body: JSON.stringify({ text: pasted, generation: state.generation })
+    }).catch(() => null);
+    if (result?.status === 204) return showPaste(false);
+    pasteMessage.textContent = errorFromBody(result?.body) ?? "Paste failed";
+  };
+  pasteToggle.addEventListener("click", () => showPaste(pasteRow.hidden));
+  pasteInput.addEventListener("paste", (event) => {
+    event.preventDefault();
+    void sendPaste(event.clipboardData?.getData("text/plain") ?? "");
+  });
+  pasteInput.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      showPaste(false);
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      void sendPaste(pasteInput.value);
+    }
+  });
   keyboardToggle.addEventListener("mousedown", (event) => event.preventDefault());
   keyboardToggle.addEventListener("click", () => {
     if (document.activeElement === typingField) typingField.blur();
@@ -3603,6 +3666,7 @@ ${tab.url}`;
     rows.observe(dialogRow);
     rows.observe(uploadRow);
     rows.observe(blockedRow);
+    rows.observe(pasteRow);
     void refresh();
     window.setInterval(() => {
       void refresh();

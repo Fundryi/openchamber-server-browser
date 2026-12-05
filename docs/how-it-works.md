@@ -129,10 +129,12 @@ await browser.close();
 The policy proxy keeps the last 20 refused requests (`recentDenials` in `src/policy-proxy.js`). When a navigation fails with a tunnel, proxy or connection error (`ERR_TUNNEL_`, `ERR_PROXY_`, `ERR_CONNECTION_`), the service looks for a refusal of the same host and port between the start of that navigation and its failure (`blockedFor` in `src/browser-runtime.js`). Every such refusal must be one a config entry could allow, and a change to the allowlist drops older refusals. If it finds one, the error becomes:
 
 ```text
-blocked: <origin> is a <private address|loopback address>. Add "<origin>" to allowedOrigins in <config path>.
+blocked: <origin> is a <private address|loopback address> (<resolved address>). Add "<origin>" to allowedOrigins in <config path>.
 ```
 
 The agent gets this as the action's error; OpenChamber's answer stays `{ ok: false, error }`, so the `blocked:` prefix is the signal. If the failed `browser.open` created the tab, the tab is closed and the error says so (`src/browser-actions.js`). In the panel, an address typed in the address bar shows the same text in a row under it until the tab's next successful navigation; a link clicked or a reload inside the page gets Chrome's own error page. Addresses that stay blocked whatever the config says, such as link-local or cloud metadata, get Chrome's error as before.
+
+The row has an **Allow** button. It posts `/browser/allow-blocked`, a panel route agents have no tool for. The service takes the origin from the selected tab's `blocked` text, adds it to `allowedOrigins` in the config file in force (`addAllowedOrigin` in `src/config.js`: temp file and rename, other keys kept, an invalid file refused unchanged), reloads the config watcher at once, and opens the blocked address again in that tab (`src/service.js`). The row clears on the successful load.
 
 ### Configuration changes
 
@@ -212,7 +214,7 @@ From OpenChamber 2.7.1 the phone shows the panel, with the picture, as a workspa
   - Pages see the `keyCode` your browser computed for your layout.
   - Dragging selects text and moves sliders.
   - Double and triple clicks select a word and a line; the service counts quick presses itself because hosts send no click count.
-- **Clipboard.** Ctrl/Cmd+C copies the page selection, including inside open shadow roots and same-origin frames, but never a password field. Pasting types the pasted text.
+- **Clipboard.** Ctrl/Cmd+C copies the page selection, including inside open shadow roots and same-origin frames, but never a password field. Pasting types the pasted text. OpenChamber moves focus to its chat box when its window comes back to the front, so the dock's **Paste** button opens a one-line field: Ctrl+V there inserts the text into the page's focused field (`/browser/paste`, `Input.insertText`, at most 64,000 characters, never logged or stored), or says to click the field first when nothing editable has focus.
 - **Context menu.** A right click the page does not handle opens a viewer menu drawn inside the page, with Back, Forward, Reload, and Copy. Copy puts the selection on your clipboard. Where OpenChamber cannot write the clipboard (its window must have focus, and some browsers also want a recent click), a notification offers a Copy button instead.
 
 ## Chrome DevTools
@@ -248,6 +250,8 @@ A chat's **Work Status** panel has a Server Browser section. OpenChamber draws i
   - the page's error or warning count;
   - its memory, when there is more than one browser;
   - a tooltip with the address, tab count, and chat.
+- **Config**: the number of allowed origins, a red dot and "Invalid" when the file in force is broken; the tooltip has its path, load time, the error, and the origins.
+- **Last block**: the newest refused origin, when there is one; the tooltip has the reason, resolved address and time.
 - **Close**: stops that browser after a second, confirming click, even in the middle of an agent action, which then fails. With temporary profiles its tabs, cookies, and sign-ins go with it; with the saved profile the button reads **Close tabs** and closes only that chat's tabs.
 
 How it behaves:

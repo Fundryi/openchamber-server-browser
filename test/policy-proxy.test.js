@@ -303,13 +303,13 @@ test('takes grants swapped into its policy at once and keeps the newest denials 
   assert.equal(await get(), 403);
   assert.equal(await connect('127.0.0.1:443'), 403);
   assert.deepEqual(proxy.recentDenials(), [
-    { at: 1_000, scheme: 'https', host: '127.0.0.1', port: 443, origin: 'https://127.0.0.1', reason: 'loopback address', grantable: true },
-    { at: 1_000, scheme: 'http', host: '127.0.0.1', port: upstreamPort, origin: `http://127.0.0.1:${upstreamPort}`, reason: 'loopback address', grantable: true },
+    { at: 1_000, scheme: 'https', host: '127.0.0.1', port: 443, origin: 'https://127.0.0.1', reason: 'loopback address', address: '127.0.0.1', grantable: true },
+    { at: 1_000, scheme: 'http', host: '127.0.0.1', port: upstreamPort, origin: `http://127.0.0.1:${upstreamPort}`, reason: 'loopback address', address: '127.0.0.1', grantable: true },
   ]);
   assert.deepEqual(seen, [`http://127.0.0.1:${upstreamPort}`, 'https://127.0.0.1']);
   assert.equal(
     blockedMessage(proxy.recentDenials()[0], policy.configPath),
-    'blocked: https://127.0.0.1 is a loopback address. Add "https://127.0.0.1" to allowedOrigins in /data/config.json.',
+    'blocked: https://127.0.0.1 is a loopback address (127.0.0.1). Add "https://127.0.0.1" to allowedOrigins in /data/config.json.',
   );
 
   policy.grants = [{ host: '127.0.0.1', port: upstreamPort, protocol: 'http:' }];

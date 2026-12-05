@@ -1246,13 +1246,13 @@ test('says a blocked https site is blocked, closes the tab that open created, an
 
   const before = runtime.tabs.map((tab) => tab.id);
   const failure = await runtime.perform('browser.open', { url: `${target}/` }).then(() => null, (error) => error);
-  assert.equal(failure?.message, `blocked: ${target} is a loopback address. Add "${target}" to allowedOrigins in /data/config.json. The tab this open created was closed.`);
+  assert.equal(failure?.message, `blocked: ${target} is a loopback address (127.0.0.1). Add "${target}" to allowedOrigins in /data/config.json. The tab this open created was closed.`);
   assert.equal(failure.kind, 'blocked');
   assert.deepEqual(runtime.tabs.map((tab) => tab.id), before);
 
   await runtime.command('navigate', { url: `${target}/` }).catch(() => {});
   await waitFor(() => runtime.blocked !== null);
-  assert.equal(runtime.blocked, `blocked: ${target} is a loopback address. Add "${target}" to allowedOrigins in /data/config.json.`);
+  assert.equal(runtime.blocked, `blocked: ${target} is a loopback address (127.0.0.1). Add "${target}" to allowedOrigins in /data/config.json.`);
   await runtime.command('navigate', { url: `${web.origin}/next` });
   await waitFor(() => runtime.blocked === null);
 

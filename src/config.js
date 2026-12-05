@@ -141,6 +141,28 @@ export const loadConfig = ({ entryUrl = import.meta.url, configPath, dataDir = n
   return Object.freeze({ ...parseConfig(value), configPath: resolvedPath });
 };
 
+export const addAllowedOrigin = (configPath, origin) => {
+  let value = {};
+  try {
+    value = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw new Error(`${configPath} is not valid (${error.message}). Fix it first; nothing was changed.`);
+  }
+  try {
+    parseConfig(value);
+  } catch (error) {
+    throw new Error(`${configPath} is not valid (${error.message}). Fix it first; nothing was changed.`);
+  }
+  const allowedOrigins = value.allowedOrigins ?? [];
+  if (allowedOrigins.includes(origin)) return;
+  const next = { ...value, allowedOrigins: [...allowedOrigins, origin] };
+  parseConfig(next);
+  const temporary = `${configPath}.${process.pid}.tmp`;
+  fs.mkdirSync(path.dirname(configPath), { recursive: true });
+  fs.writeFileSync(temporary, `${JSON.stringify(next, null, 2)}\n`);
+  fs.renameSync(temporary, configPath);
+};
+
 export const originGrants = (allowedOrigins) => allowedOrigins.map((origin) => {
   const url = new URL(origin);
   return {

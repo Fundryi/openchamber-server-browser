@@ -134,7 +134,8 @@ How it runs there:
 | You see | What to do |
 | --- | --- |
 | A page saying the address is blocked | Allow it in `config.json` as above. It applies within about 2 seconds. |
-| An error or a row under the address bar starting with `blocked:` | The site is a private or loopback address. Add the origin the message names to `allowedOrigins` in the `config.json` it names, then open the page again. |
+| An error or a row under the address bar starting with `blocked:` | The site is a private or loopback address; the message shows where the name resolved to. Press **Allow** on the row to add it and open the page again, or add the origin to `allowedOrigins` in the `config.json` it names. |
+| Ctrl+V lands in the chat after switching apps | Click the field in the page again, or use **Paste** in the toolbar. |
 | You want to know whether Chrome runs, which config is in force, or why something failed | Read `status.json` and `service.log` in the extension's data folder ([How it works](docs/how-it-works.md#status-file-and-log)). No login needed. |
 | The agent says the user controls the browser | You took control by clicking in the page. Click **Hand back to agent**. |
 | The agent's `browser.tabs.open` or another `browser.*` tool fails with `browser.disconnected` | Those are OpenCode's own browser tools. Ask the agent to use `openchamber_web`. |
