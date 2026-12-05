@@ -1,6 +1,6 @@
 # Idle tabs: freeze after an hour, close after a day
 
-Status: approved by the owner 2026-12-05 (with settings for the times and no default tab limit). Builds on `2026-12-04-real-browser-design.md`.
+Status: approved by the owner 2026-12-05 (with settings for the times and no default tab limit); shipped in 0.16.0. Waking a frozen page also minimizes and restores its window, because Chrome leaves a thawed page hidden. Known limits are in `docs/releases/0.16.0.md`. Builds on `2026-12-04-real-browser-design.md`.
 
 ## Why
 
