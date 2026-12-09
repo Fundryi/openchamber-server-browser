@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { connectCdp } from './cdp-client.js';
-import { resolveChromePath, userAgentArgs } from './chrome-process.js';
+import { macOsArgs, resolveChromePath, userAgentArgs } from './chrome-process.js';
 
 const MINIMUM_CHROME_MAJOR_VERSION = 109;
 
@@ -245,6 +245,7 @@ export const launchPersistentChrome = async ({ chromePath = null, profileDir, pr
     '--disable-component-update',
     '--disable-sync',
     '--password-store=basic',
+    ...macOsArgs(),
     `--proxy-server=${proxyServer}`,
     '--proxy-bypass-list=<-loopback>',
     '--restore-last-session',

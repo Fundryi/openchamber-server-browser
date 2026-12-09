@@ -1,8 +1,10 @@
 import { SERVICE_STATUS_MESSAGE_MAX } from '@openchamber/sdk';
+import { MAC_OWN_CHROME_NOTE } from './chrome-process.js';
 
 const SHORT_CONFIG = 'the extension\'s config.json';
 
 const describe = (text, where) => {
+  if (text.endsWith(MAC_OWN_CHROME_NOTE)) return MAC_OWN_CHROME_NOTE;
   if (/^Chrome or Chromium was not found/.test(text)) {
     return `Chrome was not found. Install Google Chrome, or set chromePath in ${where}.`;
   }

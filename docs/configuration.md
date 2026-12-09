@@ -24,7 +24,7 @@ When neither exists, the service names the data-folder path wherever it mentions
 | `downloadsMaxBytes` | 2 GiB | Total size of kept downloads |
 | `permissions` | none | Site permissions allowed by default, per origin |
 | `allowedOrigins`, `allowedNetworks`, `discoverDevServers` | none, none, `false` | Private and loopback addresses pages may reach |
-| `chromePath` | found automatically | Which Chrome or Chromium to run |
+| `chromePath` | found automatically | Which Chrome or Chromium to run. On macOS a path inside `Google Chrome.app` is refused, and only Chrome for Testing or Chromium is found automatically |
 
 ## Changing the file
 

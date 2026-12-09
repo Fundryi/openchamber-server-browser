@@ -96,7 +96,7 @@ Or add `"discoverDevServers": true` to allow any development server running on t
 
 ### On a desktop
 
-Chrome always runs headless here, so on macOS or Windows no separate Chrome window opens, even when Chrome's icon shows in the Dock or taskbar. The panel and the Chrome tooltip in Work Status say so. On a desktop, agents can use your own Chrome through browse, the OpenCode team's tool for a real Chrome; this extension is made for a server without a display.
+Chrome always runs headless here, so on macOS or Windows no separate Chrome window opens, even when Chrome's icon shows in the Dock or taskbar. The panel and the Chrome tooltip in Work Status say so. On a desktop, agents can use your own Chrome through browse, the OpenCode team's tool for a real Chrome; this extension is made for a server without a display. On a Mac it never runs your own Google Chrome, since macOS would then send your Chrome to the hidden one; install Chrome for Testing or Chromium, or set `chromePath`.
 
 ## Run it on a server
 

@@ -28,11 +28,26 @@ const executable = (candidate) => {
   }
 };
 
-const systemCandidates = () => {
-  if (process.platform === 'darwin') {
-    return ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'];
+export const MAC_OWN_CHROME_NOTE = 'On a Mac, Server Browser does not use your Google Chrome: macOS would send it to this hidden one. Install Chrome for Testing or Chromium, or set chromePath. Agents can use your Chrome via browse.';
+const MAC_APPS = [
+  'Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
+  'Chromium.app/Contents/MacOS/Chromium',
+];
+
+const insideOwnMacChrome = (candidate) => {
+  let real = candidate;
+  try {
+    real = fs.realpathSync(candidate);
+  } catch {}
+  return [candidate, real].some((entry) => /(^|\/)Google Chrome\.app(\/|$)/.test(entry));
+};
+
+const systemCandidates = (platform, home) => {
+  if (platform === 'darwin') {
+    return ['/Applications', path.posix.join(home, 'Applications')]
+      .flatMap((root) => MAC_APPS.map((app) => path.posix.join(root, app)));
   }
-  if (process.platform === 'win32') {
+  if (platform === 'win32') {
     const roots = [process.env.PROGRAMFILES, process.env['PROGRAMFILES(X86)'], process.env.LOCALAPPDATA].filter(Boolean);
     return roots.map((root) => path.join(root, 'Google', 'Chrome', 'Application', 'chrome.exe'));
   }
@@ -41,15 +56,21 @@ const systemCandidates = () => {
     .flatMap((entry) => SYSTEM_NAMES.map((name) => path.join(entry, name)));
 };
 
-export const resolveChromePath = (configuredPath) => {
+export const resolveChromePath = (configuredPath, { platform = process.platform, home = os.homedir() } = {}) => {
+  const mac = platform === 'darwin';
   if (configuredPath) {
+    if (mac && insideOwnMacChrome(configuredPath)) {
+      throw new Error(`config.chromePath is inside Google Chrome.app: ${configuredPath}. ${MAC_OWN_CHROME_NOTE}`);
+    }
     if (executable(configuredPath)) return configuredPath;
     throw new Error(`config.chromePath is not an executable Chrome or Chromium binary: ${configuredPath}`);
   }
-  const discovered = systemCandidates().find(executable);
+  const discovered = systemCandidates(platform, home).find((candidate) => executable(candidate) && !(mac && insideOwnMacChrome(candidate)));
   if (discovered) return discovered;
-  throw new Error('Chrome or Chromium was not found. Set chromePath in config.json.');
+  throw new Error(`Chrome or Chromium was not found. ${mac ? MAC_OWN_CHROME_NOTE : 'Set chromePath in config.json.'}`);
 };
+
+export const macOsArgs = () => (process.platform === 'darwin' ? ['--use-mock-keychain'] : []);
 
 const parseEndpoint = (contents) => {
   const [portLine, socketPath] = contents.split(/\r?\n/);
@@ -383,6 +404,7 @@ export const createChromeProcess = ({ chromePath = null, startupTimeoutMs = 15_0
       '--disable-component-update',
       '--disable-sync',
       '--password-store=basic',
+      ...macOsArgs(),
       'about:blank',
     ], {
       env: { ...process.env },

@@ -6545,26 +6545,44 @@ var executable = (candidate) => {
     return false;
   }
 };
-var systemCandidates = () => {
-  if (process.platform === "darwin") {
-    return ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"];
+var MAC_OWN_CHROME_NOTE = "On a Mac, Server Browser does not use your Google Chrome: macOS would send it to this hidden one. Install Chrome for Testing or Chromium, or set chromePath. Agents can use your Chrome via browse.";
+var MAC_APPS = [
+  "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+  "Chromium.app/Contents/MacOS/Chromium"
+];
+var insideOwnMacChrome = (candidate) => {
+  let real = candidate;
+  try {
+    real = fs.realpathSync(candidate);
+  } catch {
   }
-  if (process.platform === "win32") {
+  return [candidate, real].some((entry) => /(^|\/)Google Chrome\.app(\/|$)/.test(entry));
+};
+var systemCandidates = (platform, home) => {
+  if (platform === "darwin") {
+    return ["/Applications", path.posix.join(home, "Applications")].flatMap((root) => MAC_APPS.map((app) => path.posix.join(root, app)));
+  }
+  if (platform === "win32") {
     const roots = [process.env.PROGRAMFILES, process.env["PROGRAMFILES(X86)"], process.env.LOCALAPPDATA].filter(Boolean);
     return roots.map((root) => path.join(root, "Google", "Chrome", "Application", "chrome.exe"));
   }
   const entries = String(process.env.PATH || "").split(path.delimiter).filter(Boolean);
   return [...entries, "/usr/bin", "/usr/sbin", "/usr/local/bin", "/snap/bin"].flatMap((entry) => SYSTEM_NAMES.map((name) => path.join(entry, name)));
 };
-var resolveChromePath = (configuredPath) => {
+var resolveChromePath = (configuredPath, { platform = process.platform, home = os.homedir() } = {}) => {
+  const mac = platform === "darwin";
   if (configuredPath) {
+    if (mac && insideOwnMacChrome(configuredPath)) {
+      throw new Error(`config.chromePath is inside Google Chrome.app: ${configuredPath}. ${MAC_OWN_CHROME_NOTE}`);
+    }
     if (executable(configuredPath)) return configuredPath;
     throw new Error(`config.chromePath is not an executable Chrome or Chromium binary: ${configuredPath}`);
   }
-  const discovered = systemCandidates().find(executable);
+  const discovered = systemCandidates(platform, home).find((candidate) => executable(candidate) && !(mac && insideOwnMacChrome(candidate)));
   if (discovered) return discovered;
-  throw new Error("Chrome or Chromium was not found. Set chromePath in config.json.");
+  throw new Error(`Chrome or Chromium was not found. ${mac ? MAC_OWN_CHROME_NOTE : "Set chromePath in config.json."}`);
 };
+var macOsArgs = () => process.platform === "darwin" ? ["--use-mock-keychain"] : [];
 var parseEndpoint = (contents) => {
   const [portLine, socketPath] = contents.split(/\r?\n/);
   const port = Number.parseInt(portLine?.trim() || "", 10);
@@ -6873,6 +6891,7 @@ var createChromeProcess = ({ chromePath = null, startupTimeoutMs = 15e3 } = {}) 
       "--disable-component-update",
       "--disable-sync",
       "--password-store=basic",
+      ...macOsArgs(),
       "about:blank"
     ], {
       env: { ...process.env },
@@ -8957,6 +8976,7 @@ var launchPersistentChrome = async ({ chromePath = null, profileDir, proxyServer
     "--disable-component-update",
     "--disable-sync",
     "--password-store=basic",
+    ...macOsArgs(),
     `--proxy-server=${proxyServer}`,
     "--proxy-bypass-list=<-loopback>",
     "--restore-last-session"
@@ -9233,7 +9253,7 @@ var IDLE_POLL_MS = 1e3;
 var IDLE_SWEEP_MS = 6e4;
 var SLEEPING_KEEP_MS = 30 * 24 * 60 * 6e4;
 var TOUCH_SAVE_MS = 5e3;
-var MISSING_CHROME = /^(Chrome or Chromium was not found|config\.chromePath is not an executable)/;
+var MISSING_CHROME = /^(Chrome or Chromium was not found|config\.chromePath is (not an executable|inside Google Chrome\.app))/;
 var guessBinary = (chromePath) => {
   try {
     return resolveChromePath(chromePath);
@@ -12233,6 +12253,7 @@ var createConfigWatcher = ({
 // src/setup-notice.js
 var SHORT_CONFIG = "the extension's config.json";
 var describe = (text2, where) => {
+  if (text2.endsWith(MAC_OWN_CHROME_NOTE)) return MAC_OWN_CHROME_NOTE;
   if (/^Chrome or Chromium was not found/.test(text2)) {
     return `Chrome was not found. Install Google Chrome, or set chromePath in ${where}.`;
   }

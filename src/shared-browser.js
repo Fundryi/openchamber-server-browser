@@ -31,7 +31,7 @@ const IDLE_POLL_MS = 1_000;
 export const IDLE_SWEEP_MS = 60_000;
 export const SLEEPING_KEEP_MS = 30 * 24 * 60 * 60_000;
 const TOUCH_SAVE_MS = 5_000;
-const MISSING_CHROME = /^(Chrome or Chromium was not found|config\.chromePath is not an executable)/;
+const MISSING_CHROME = /^(Chrome or Chromium was not found|config\.chromePath is (not an executable|inside Google Chrome\.app))/;
 
 const guessBinary = (chromePath) => {
   try {

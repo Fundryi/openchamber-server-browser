@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { resolveChromePath, windowsChromeMajor, windowsChromeVersion } from '../src/chrome-process.js';
+import { MAC_OWN_CHROME_NOTE, resolveChromePath, windowsChromeMajor, windowsChromeVersion } from '../src/chrome-process.js';
 import { createSetupNotice, setupMessage } from '../src/setup-notice.js';
 
 // A VS_VERSIONINFO resource as chrome.exe carries it: lengths and type, the key,
@@ -44,6 +44,14 @@ test('turns Chrome setup failures into one Needs setup sentence, and leaves othe
   assert.equal(setupMessage(new Error('config.profile or config.profileDir changed; restart the extension to use the new profile'), configPath), 'Restart the extension to use the profile settings in ~/data/config.json.');
   assert.match(setupMessage(new Error('Invalid JSON in ~/data/config.json: Unexpected token'), configPath), /^Fix ~\/data\/config\.json: invalid JSON, Unexpected token$/);
   assert.equal(setupMessage(new Error('The browser is shutting down'), configPath), null);
+  const ownMacChrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+  const refused = (() => { try { resolveChromePath(ownMacChrome, { platform: 'darwin', home: '/Users/test' }); } catch (error) { return error; } })();
+  assert.match(refused.message, /^config\.chromePath is inside Google Chrome\.app/);
+  assert.equal(setupMessage(refused, configPath), MAC_OWN_CHROME_NOTE);
+  const notFound = (() => { try { return resolveChromePath(null, { platform: 'darwin', home: '/nonexistent-home' }); } catch (error) { return error; } })();
+  assert.ok(notFound instanceof Error);
+  assert.equal(setupMessage(notFound, configPath), MAC_OWN_CHROME_NOTE);
+  assert.ok(MAC_OWN_CHROME_NOTE.length <= 200);
   const longPath = `~/${'deep/'.repeat(40)}config.json`;
   const short = setupMessage(new Error('Chrome or Chromium was not found.'), longPath);
   assert.ok(short.length <= 200);
