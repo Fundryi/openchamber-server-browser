@@ -24,8 +24,7 @@ test('serves captured rows after a cursor within batch limits and ends idle or r
   const { captureId } = await inspector.start(tab);
   assert.deepEqual(sent, [['s1', 'Network.enable']]);
 
-  // When the page logs 40 messages and makes a request, then polling pages through them in order,
-  // including a message stamped by a Chrome clock that runs behind the service's.
+  // When the page logs 40 messages and makes a request, then polling pages through them in order.
   for (let index = 0; index < 40; index += 1) {
     inspector.event('s1', 'Runtime.consoleAPICalled', { type: 'log', args: [{ type: 'string', value: `line ${index}` }], timestamp: Date.now() + 1 });
   }

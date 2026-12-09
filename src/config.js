@@ -9,8 +9,8 @@ import { DEFAULT_MAX_UPLOAD_BYTES } from './upload-limits.js';
 
 const HTTP_PROTOCOLS = new Set(['http:', 'https:']);
 const PROFILE_MODES = new Set(['persistent', 'temporary']);
-export const DEFAULT_IDLE_FREEZE_MINUTES = 60;
-export const DEFAULT_IDLE_CLOSE_HOURS = 24;
+const DEFAULT_IDLE_FREEZE_MINUTES = 60;
+const DEFAULT_IDLE_CLOSE_HOURS = 24;
 
 const parseIdle = (value, key, max, unit) => {
   if (value[key] === undefined) return null;
@@ -134,7 +134,7 @@ export const parseConfig = (value) => {
   });
 };
 
-export const resolveConfigPath = ({ entryUrl = import.meta.url, dataDir = null } = {}) => {
+const resolveConfigPath = ({ entryUrl = import.meta.url, dataDir = null } = {}) => {
   const extensionPath = path.join(extensionRootFrom(entryUrl), 'config.json');
   if (!dataDir) return extensionPath;
   const dataPath = path.join(dataDir, 'config.json');

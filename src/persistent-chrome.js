@@ -3,20 +3,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { connectCdp } from './cdp-client.js';
-import { macOsArgs, resolveChromePath, userAgentArgs } from './chrome-process.js';
+import { isProcessAlive, macOsArgs, resolveChromePath, userAgentArgs } from './chrome-process.js';
 
 const MINIMUM_CHROME_MAJOR_VERSION = 109;
 
 const wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
-export const isProcessAlive = (pid) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error?.code === 'EPERM';
-  }
-};
+export { isProcessAlive };
 
 const waitUntilGone = async (pid, timeoutMs) => {
   const deadline = Date.now() + timeoutMs;
@@ -71,7 +64,7 @@ const commandLineOf = async (pid) => {
   return stdout.trim() || null;
 };
 
-export const splitCommandLine = (line) => {
+const splitCommandLine = (line) => {
   const parts = [];
   let current = '';
   let started = false;
@@ -109,10 +102,10 @@ export const splitCommandLine = (line) => {
   return parts;
 };
 
-export const processBinary = async (pid, files = fs.promises) => {
+const processBinary = async (pid) => {
   if (process.platform !== 'linux') return null;
   try {
-    return (await files.readlink(`/proc/${pid}/exe`)).replace(/ \(deleted\)$/, '');
+    return (await fs.promises.readlink(`/proc/${pid}/exe`)).replace(/ \(deleted\)$/, '');
   } catch {
     return null;
   }
@@ -162,18 +155,16 @@ export const browserHasSwitches = (commandLine, required) => {
   });
 };
 
-const ownSwitches = ({ profileDir, proxyServer }) => ({ 'user-data-dir': profileDir, 'proxy-server': proxyServer });
-
-export const isOwnChrome = async (pid, identity) => {
+const isOwnChrome = async (pid, { profileDir, proxyServer }) => {
   try {
     const commandLine = await commandLineOf(pid);
-    return commandLine ? browserHasSwitches(commandLine, ownSwitches(identity)) : false;
+    return commandLine ? browserHasSwitches(commandLine, { 'user-data-dir': profileDir, 'proxy-server': proxyServer }) : false;
   } catch {
     return false;
   }
 };
 
-const forceStop = async (pid, { profileDir }, timeoutMs = 5_000) => {
+const forceStop = async (pid, profileDir, timeoutMs) => {
   if (process.platform === 'win32') {
     const processes = await powershellJson(`Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" | Where-Object { $_.CommandLine -like '*--user-data-dir=*' } | Select-Object ProcessId,CommandLine`).catch(() => []);
     const pids = processes
@@ -202,7 +193,7 @@ export const closeChrome = async ({ endpoint, pid, profileDir }, timeoutMs = 10_
     cdp.close();
   } catch {}
   if (await waitUntilGone(pid, Math.max(0, left() - FORCE_STOP_SHARE_MS))) return closed ? 'closed through DevTools' : 'exited after DevTools did not answer';
-  if (!await forceStop(pid, { profileDir }, left())) return false;
+  if (!await forceStop(pid, profileDir, left())) return false;
   return process.platform === 'win32' ? 'stopped with taskkill' : 'stopped with SIGKILL';
 };
 
@@ -226,7 +217,7 @@ export const adoptChrome = async (identity, timeoutMs = 3_000) => {
   return null;
 };
 
-export const launchPersistentChrome = async ({ chromePath = null, profileDir, proxyServer, startupTimeoutMs = 30_000 }) => {
+export const launchPersistentChrome = async ({ chromePath = null, profileDir, proxyServer }) => {
   const binary = resolveChromePath(chromePath);
   await fs.promises.mkdir(profileDir, { recursive: true, mode: 0o700 });
   await fs.promises.rm(path.join(profileDir, 'DevToolsActivePort'), { force: true });
@@ -264,7 +255,7 @@ export const launchPersistentChrome = async ({ chromePath = null, profileDir, pr
     if (process.platform === 'win32' && code === 0) return;
     exitError ??= new Error(`Chrome exited during startup (code ${code ?? 'null'}, signal ${signal ?? 'none'})`);
   });
-  const deadline = Date.now() + startupTimeoutMs;
+  const deadline = Date.now() + 30_000;
   let endpoint = null;
   while (!endpoint && !exitError && Date.now() < deadline) {
     endpoint = await readEndpoint(profileDir);

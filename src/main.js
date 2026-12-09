@@ -27,31 +27,7 @@ const readPort = (value) => {
 
 export { createBrowserManager, createBrowserRuntime, createService };
 
-const createSharedWithDownloads = (options) => {
-  const downloads = createDownloads({
-    dataDir: options.dataDir,
-    maxAgeDays: options.downloadsMaxAgeDays,
-    maxBytes: options.downloadsMaxBytes,
-    deferred: true,
-  });
-  const shared = createSharedBrowser({
-    ...options,
-    downloadPath: options.dataDir ? path.join(options.dataDir, 'downloads') : null,
-    onProxyBound: () => {
-      options.permissionStore?.open();
-      downloads.open();
-      options.onProxyBound?.();
-    },
-    beforeProxyClose: async (finalization) => {
-      await downloads.finalize(finalization);
-      await options.beforeProxyClose?.(finalization);
-    },
-  });
-  connectSharedDownloads(shared, downloads);
-  return { shared, downloads };
-};
-
-export const PROFILE_RESTART_MESSAGE = 'config.profile or config.profileDir changed; restart the extension to use the new profile';
+const PROFILE_RESTART_MESSAGE = 'config.profile or config.profileDir changed; restart the extension to use the new profile';
 
 export const startService = async ({
   env = process.env,
@@ -98,26 +74,34 @@ export const startService = async ({
   const permissionStore = persistent && dataDir
     ? createPermissionStore({ filePath: path.join(dataDir, 'permissions.json'), defaults: config.permissions, deferred: true })
     : null;
-  const { shared, downloads } = persistent
-    ? createSharedWithDownloads({
+  const downloads = persistent
+    ? createDownloads({ dataDir, maxAgeDays: config.downloadsMaxAgeDays, maxBytes: config.downloadsMaxBytes, deferred: true })
+    : null;
+  const shared = persistent
+    ? createSharedBrowser({
       ...config,
       policy: live.policy,
-      dataDir: env.OPENCHAMBER_SERVICE_DATA_DIR,
+      dataDir,
       permissionStore,
       log,
+      downloadPath: dataDir ? path.join(dataDir, 'downloads') : null,
       onProxyBound: () => {
+        permissionStore?.open();
+        downloads.open();
         serviceLog?.open();
         statusFile?.open();
       },
-      beforeProxyClose: async ({ failure }) => {
+      beforeProxyClose: async (finalization) => {
+        await downloads.finalize(finalization);
         denialLog?.flush();
-        log(failure ? `Service stopped: ${failure.message}` : 'Service stopped');
+        log(finalization.failure ? `Service stopped: ${finalization.failure.message}` : 'Service stopped');
         await statusFile?.close();
         serviceLog?.close();
       },
       ...(notice ? { launch: (options) => launchPersistentChrome(options).catch((error) => { chromeProblem = error; syncNotice(); throw error; }) } : {}),
     })
-    : { shared: null, downloads: null };
+    : null;
+  if (shared) connectSharedDownloads(shared, downloads);
   if (notice && shared) {
     shared.subscribe((event) => {
       if (event.type !== 'ready' || !chromeProblem) return;
@@ -156,9 +140,7 @@ export const startService = async ({
   if (dataDir && !runtime && !shared) await sweepUploads(dataDir);
   const uploads = runtime ? null : createUploads({ dataDir, maxBytes: config.maxUploadBytes });
   const browserRuntime = runtime ?? createBrowserManager({
-    createRuntime: shared
-      ? (owner) => createBrowserRuntime({ ...watcher.config, policy: live.policy, uploads, shared, owner, downloads, permissionStore })
-      : (owner) => createBrowserRuntime({ ...watcher.config, policy: live.policy, uploads, owner }),
+    createRuntime: (owner) => createBrowserRuntime({ ...watcher.config, policy: live.policy, uploads, shared, owner, downloads, permissionStore }),
     ...(marks ? { onSessionsChanged: marks.sync } : {}),
     shared,
     permissionStore,
@@ -192,13 +174,7 @@ export const startService = async ({
   }
   void browserRuntime.start?.().catch(() => {});
   const closeService = service.close.bind(service);
-  if (!uploads && !downloads) {
-    service.close = async (...args) => {
-      watcher.close();
-      return closeService(...args);
-    };
-    return service;
-  }
+
   service.close = async () => {
     watcher.close();
     const deadline = Date.now() + SHUTDOWN_DEADLINE_MS;

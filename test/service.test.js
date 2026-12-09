@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { SURFACE_VIEWER_HEADER } from '@openchamber/sdk';
 import { InspectorError } from '../src/inspector.js';
 import { createService } from '../src/service.js';
 
@@ -189,10 +188,9 @@ test('validates site permission routes', async (context) => {
     (await post({ origin: site, name: 'clipboard', setting: 'allow' })).status,
     (await get('https://starting.test')).status,
     (await post({ origin: site, name: 'notifications', setting: 'ask' })).status,
-    (await fetch(`${fixture.origin}/browser/permission-prompt`, { method: 'POST', headers: { ...authorization, [SURFACE_VIEWER_HEADER]: 'viewer-1' }, body: '{}' })).status,
   ];
 
-  assert.deepEqual(statuses, [200, 400, 400, 200, 400, 400, 502, 500, 503, 503, 404]);
+  assert.deepEqual(statuses, [200, 400, 400, 200, 400, 400, 502, 500, 503, 503]);
   assert.deepEqual(fixture.runtime.calls, [
     ['permissions', 'https://example.test'],
     ['set-permission', site, 'geolocation', 'block'],

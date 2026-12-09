@@ -441,7 +441,7 @@ export const createChromeProcess = ({ chromePath = null, startupTimeoutMs = 15_0
     if (closed) throw new Error('Chrome launch was cancelled');
     if (exitError) throw exitError;
     if (browserPid === null) throw new Error('Chrome started, but its browser process could not be identified');
-    if (browserPid !== null && browserPid !== child.pid) {
+    if (browserPid !== child.pid) {
       exitPoll = setInterval(() => {
         if (!isAlive(browserPid)) notifyExit({ code: null, signal: null });
       }, 1_000);
@@ -489,4 +489,4 @@ export const createChromeProcess = ({ chromePath = null, startupTimeoutMs = 15_0
   };
 };
 
-export { userAgentArgs };
+export { userAgentArgs, isAlive as isProcessAlive };

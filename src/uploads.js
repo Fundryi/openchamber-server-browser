@@ -58,7 +58,7 @@ export const sweepUploads = async (dataDir) => {
   }
 };
 
-const validFiles = (files) => Array.isArray(files) && files.length > 0 && files.length <= UPLOAD_MAX_FILES
+export const validFiles = (files) => Array.isArray(files) && files.length > 0 && files.length <= UPLOAD_MAX_FILES
   && files.every((file) => typeof file?.name === 'string' && file.name.length > 0 && file.name.length <= UPLOAD_NAME_MAX
     && Number.isSafeInteger(file.size) && file.size >= 0);
 

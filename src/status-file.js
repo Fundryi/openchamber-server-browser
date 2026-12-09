@@ -2,12 +2,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-export const STATUS_DEBOUNCE_MS = 1_000;
-export const STATUS_INTERVAL_MS = 60_000;
+const STATUS_DEBOUNCE_MS = 1_000;
+const STATUS_INTERVAL_MS = 60_000;
 
 const wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
 export const writeFileAtomic = async (filePath, contents) => {
+  await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
   const temporary = `${filePath}.${process.pid}-${crypto.randomBytes(4).toString('hex')}.tmp`;
   await fs.promises.writeFile(temporary, contents, { mode: 0o600 });
   for (let attempt = 0; ; attempt += 1) {
@@ -87,7 +88,6 @@ export const createStatusFile = ({
   dataDir,
   collect,
   debounceMs = STATUS_DEBOUNCE_MS,
-  intervalMs = STATUS_INTERVAL_MS,
 }) => {
   const filePath = path.join(dataDir, 'status.json');
   let timer = null;
@@ -101,7 +101,6 @@ export const createStatusFile = ({
     timer = null;
     writing = writing.catch(() => {}).then(async () => {
       const contents = `${JSON.stringify(await collect(), null, 2)}\n`;
-      await fs.promises.mkdir(dataDir, { recursive: true });
       await writeFileAtomic(filePath, contents);
     });
     return writing;
@@ -113,7 +112,7 @@ export const createStatusFile = ({
       if (opened || closed) return;
       opened = true;
       void write().catch(() => {});
-      interval = setInterval(() => { void write().catch(() => {}); }, intervalMs);
+      interval = setInterval(() => { void write().catch(() => {}); }, STATUS_INTERVAL_MS);
       interval.unref?.();
     },
     changed() {

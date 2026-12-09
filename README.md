@@ -16,10 +16,10 @@ This is a fork of [JosueGalRe/openchamber-server-browser](https://github.com/Jos
 - **Uploads** from your device into a page's file field.
 - **Site permissions** (location, notifications, camera, microphone, clipboard) set per site from the panel and kept.
 - **Windows hosts** too, including an OpenChamber that runs elevated (checked on Windows 11; see [Development](docs/development.md)).
-- **Live configuration.** Edits to `config.json` apply within about 2 seconds, without restarting Chrome. A broken file is refused and the last good one stays in force.
+- **Live configuration.** Most edits to `config.json` apply within about 2 seconds, without restarting Chrome. A broken file is refused and the last good one stays in force.
 - **Status without a login.** `status.json` and `service.log` in the extension's data folder say whether Chrome runs, which config is in force, and why something failed.
 - **Clear "blocked" messages.** A private address the config does not allow fails with a message naming the entry to add, for the agent and in the panel.
-- **Setup problems shown in OpenChamber.** With the saved profile, when Chrome cannot start or `config.json` is broken, **Settings → Extensions → Server Browser** shows "Needs setup" with what to do (OpenChamber 2.7.0 and newer). With temporary profiles the error shows in the agent's action result, as before.
+- **Setup problems shown in OpenChamber.** **Settings → Extensions → Server Browser** shows "Needs setup" with what to do when `config.json` is broken or when the saved-profile Chrome cannot start. With temporary profiles a Chrome start error shows in the agent's action result, as before.
 - **Instructions for agents.** A short text, matched to the profile mode, tells agents how to use the browser and when to ask you.
 
 Set `"profile": "temporary"` to get upstream's behavior back: one disposable Chrome per chat, closed after five minutes unused.
@@ -27,6 +27,7 @@ Set `"profile": "temporary"` to get upstream's behavior back: one disposable Chr
 | New key | Default | What it does |
 | --- | --- | --- |
 | `profile` | `"persistent"` | Saved shared profile, or `"temporary"` |
+| `profileDir` | `chrome-profile` in the data folder | Folder for the saved profile, for example one that survives an uninstall |
 | `maxTabs` | none | Optional tab limit for the shared Chrome |
 | `idleFreezeMinutes`, `idleCloseHours` | 60 minutes, 24 hours | When an unused tab is frozen, and when it is closed and remembered; `0` turns a step off |
 | `maxUploadBytes` | 52,428,800 (50 MiB) | Largest upload |
@@ -92,7 +93,7 @@ Local and private addresses, such as `localhost:3000` or a machine on your priva
 }
 ```
 
-Or add `"discoverDevServers": true` to allow any development server running on the server. Changes apply within about 2 seconds, without a restart; only switching `profile` needs one. [Configuration](docs/configuration.md) covers the other options and what each one allows.
+Or add `"discoverDevServers": true` to allow development servers listening on the server's loopback address. Changes apply within about 2 seconds, without a restart; only changing `profile` or `profileDir` needs one. [Configuration](docs/configuration.md) covers the other options and what each one allows.
 
 ### On a desktop
 
@@ -120,17 +121,9 @@ How it runs there:
   systemctl restart openchamber.service
   ```
 
-  The drop-in file `killmode.conf` then holds:
-
-  ```ini
-  [Service]
-  KillMode=mixed
-  ```
-
   `systemctl show -p KillMode openchamber.service` should print `KillMode=mixed`. The restart applies it; it is the last stop under the old mode. A user unit uses `~/.config/systemd/user/<unit>.d/` and `systemctl --user` instead.
-- **The profile** is `chrome-profile/` in the extension's data folder, `<OpenChamber data folder>/guest-data/<extension id>/`, next to `downloads/`, `permissions.json` and your `config.json`. **Uninstalling the extension deletes all of it**, logins included, unless `profileDir` puts the profile elsewhere. Updates keep it.
+- **The profile** is `chrome-profile/` in the extension's data folder, `<OpenChamber data folder>/guest-data/<extension id>/`, next to `downloads/`, `permissions.json` and your `config.json`. **Uninstalling the extension deletes all of it**, logins included, unless `profileDir` in `config.json` puts the profile elsewhere ([moving an existing profile](docs/configuration.md#saved-profile-idle-tabs-and-tab-limit)). Updates keep it.
 - **Memory.** About 350 MiB (335 to 366 MiB PSS) with 0 to 1 tabs open and idle, measured on one x86-64 Ubuntu server with Chrome 158; more tabs take more. Work Status and `status.json` show Chrome's memory.
-- **Keeping logins across an uninstall.** Set `profileDir` in `config.json` to a folder outside the data folder; uninstalling then leaves the profile alone. Steps to move an existing profile: [Configuration](docs/configuration.md#saved-profile-idle-tabs-and-tab-limit).
 - **Scripts and cron jobs** can use the same Chrome and its logins: connect Playwright's `chromium.connectOverCDP` to `chrome.cdpUrl` from `status.json`, work in `browser.contexts()[0]`, and close only your own pages. See [How it works](docs/how-it-works.md#scripts-on-the-same-chrome).
 - **Checking on it from a shell.** `status.json` and `service.log` sit in the data folder; see [How it works](docs/how-it-works.md#status-file-and-log).
 
@@ -141,13 +134,12 @@ How it runs there:
 | A page saying the address is blocked | Allow it in `config.json` as above. It applies within about 2 seconds. |
 | An error or a row under the address bar starting with `blocked:` | The site is a private or loopback address; the message shows where the name resolved to. Press **Allow** on the row to add it and open the page again, or add the origin to `allowedOrigins` in the `config.json` it names. |
 | Ctrl+V lands in the chat after switching apps | Click the field in the page again, or use **Paste** in the toolbar. |
-| You want to know whether Chrome runs, which config is in force, or why something failed | Read `status.json` and `service.log` in the extension's data folder ([How it works](docs/how-it-works.md#status-file-and-log)). No login needed. |
 | The agent says the user controls the browser | You took control by clicking in the page. Click **Hand back to agent**. |
 | The agent's `browser.tabs.open` or another `browser.*` tool fails with `browser.disconnected` | Those are OpenCode's own browser tools. Ask the agent to use `openchamber_web`. |
 | The panel asks you to open the chat's browser, and the toolbar is greyed out | This chat has no browser yet. Click **Open for this chat** or ask the agent to open a page. |
 | **Settings → Extensions → Server Browser** shows "Needs setup" about Chrome (saved profile) | Install Google Chrome, or add `"chromePath": "/path/to/chrome"` to the `config.json` the message names. The service tries again every 10 seconds and starts Chrome by itself; no restart needed. |
 | **Settings → Extensions → Server Browser** shows "Needs setup" with "Fix ..." | `config.json` is broken. The service keeps the last good config (or the defaults at startup) until you fix the file; the message and `service.log` say what is wrong. |
-| A dropdown (`<select>`) does not open | Chrome draws those menus outside the page. Turn on the last toolbar button, "Show native select menus". |
+| A dropdown (`<select>`) does not open | Chrome draws those menus outside the page. Turn on the toolbar button "Show native select menus". |
 | Copy shows a notification instead of copying | Click its **Copy** button. Your browser did not let OpenChamber write the clipboard directly. |
 
 ## Good to know

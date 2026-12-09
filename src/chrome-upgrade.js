@@ -3,10 +3,10 @@ import fs from 'node:fs';
 import { promisify } from 'node:util';
 import { windowsChromeVersion } from './chrome-process.js';
 
-export const UPGRADE_CHECK_MS = 60_000;
-export const UPGRADE_POLL_MS = 5_000;
-export const UPGRADE_SETTLE_MS = 30_000;
-export const UPGRADE_MAX_WAIT_MS = 10 * 60_000;
+const UPGRADE_CHECK_MS = 60_000;
+const UPGRADE_POLL_MS = 5_000;
+const UPGRADE_SETTLE_MS = 30_000;
+const UPGRADE_MAX_WAIT_MS = 10 * 60_000;
 const PACKAGE_MANAGERS = new Set(['dpkg', 'apt', 'apt-get', 'unattended-upgr']);
 
 export const versionOf = (text) => /(\d+\.\d+\.\d+\.\d+)/.exec(String(text ?? ''))?.[1] ?? null;
@@ -14,7 +14,6 @@ export const versionOf = (text) => /(\d+\.\d+\.\d+\.\d+)/.exec(String(text ?? ''
 export const createUpgradeProbes = ({
   platform = process.platform,
   files = fs.promises,
-  run = promisify(execFile),
 } = {}) => ({
   async exeDeleted(pid) {
     if (platform !== 'linux') return false;
@@ -35,7 +34,7 @@ export const createUpgradeProbes = ({
   async diskVersion(binary) {
     try {
       if (platform === 'win32') return windowsChromeVersion(await files.readFile(binary));
-      const { stdout } = await run(binary, ['--version'], { timeout: 5_000, windowsHide: true });
+      const { stdout } = await promisify(execFile)(binary, ['--version'], { timeout: 5_000, windowsHide: true });
       return versionOf(stdout);
     } catch {
       return null;
@@ -89,7 +88,7 @@ export const createUpgradeWatcher = ({
     if (!fresh && (stamp === null || stamp === baseline.stamp)) return null;
     const onDisk = await probes.diskVersion(info.binary);
     if (onDisk && info.version && onDisk !== info.version) return { stamp, to: onDisk };
-    if (onDisk || fresh) baseline.stamp = stamp;
+    if (onDisk) baseline.stamp = stamp;
     return null;
   };
 
@@ -131,7 +130,6 @@ export const createUpgradeWatcher = ({
     onChange();
     pending.retryAt = now() + checkMs;
     const restartedPid = await restart({ from: state.from, to: state.to });
-    if (!pending) return;
     if (!restartedPid || restartedPid === pending.pid) {
       log('Chrome did not restart after the update; trying again later');
       return;
@@ -164,9 +162,6 @@ export const createUpgradeWatcher = ({
   return {
     get state() {
       return state;
-    },
-    get pending() {
-      return pending !== null;
     },
     start() {
       if (!stopped) return;

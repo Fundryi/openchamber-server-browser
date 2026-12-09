@@ -65,12 +65,13 @@ Each [release](https://github.com/Fundryi/openchamber-server-browser/releases) r
 **Runs so far** (each a manual run on one setup, not a guarantee):
 - Upstream, with temporary profiles: Linux and macOS web hosts, and the macOS desktop app.
 - This fork, Windows 11 host running elevated, as the OpenChamber desktop app can: the full suite, after which no test Chrome was left running, and an isolated OpenChamber web host with the saved profile (keepRunning install, adoption after the host killed the service, downloads with **Save to project**, uploads from the panel, permission choices kept across a host restart).
-- This fork, Linux under systemd units in WSL: the `KillMode` comparison below, and a Chrome reinstall under a running browser that the service detected and restarted with the tabs back. Not yet on a server.
+- This fork, Linux under systemd units in WSL: the `KillMode` comparison below, and a Chrome reinstall under a running browser that the service detected and restarted with the tabs back.
+- This fork on an x86-64 Ubuntu server with Google Chrome (the memory figure in the README; the release notes from 0.14.0 on list the checks).
 - Upstream: the OpenChamber Android app on a Pixel 9 Pro XL, and the mobile web UI with touch emulation.
 
 **Never run:**
 - The Windows desktop app as host, Safari and Firefox as hosts, private relay, iOS, and tablets.
-- This fork on a phone, in the desktop app, or on a Linux server with Google Chrome; the file picker in the desktop and phone apps; downloading a saved file from the Files view.
+- This fork on a phone or in the desktop app; the file picker in the desktop and phone apps; downloading a saved file from the Files view.
 
 No cross-platform or long-running stability claim is made.
 

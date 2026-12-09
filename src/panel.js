@@ -1,6 +1,6 @@
 import { connectHost } from '@openchamber/sdk';
 import { applyHostReady } from '@openchamber/sdk/ui';
-import { ICONS, createDownloadsSheet, createSiteSheet, hasDecision, icon, mountPopover, siteHost } from './panel-sheets.js';
+import { ICONS, call, createDownloadsSheet, createSiteSheet, hasDecision, icon, mountPopover, siteHost } from './panel-sheets.js';
 import { scopeLabel } from './scope-label.js';
 import { UPLOAD_CHUNK_BYTES } from './upload-limits.js';
 
@@ -680,7 +680,7 @@ const render = () => {
   let statusMessage = '';
   let statusTitle = 'Click or type in the page to take control. Enter an address and press Enter to navigate.';
   const notice = state?.notice ? `${scopeLabel(state.notice)}: ${state.notice.message}` : null;
-  const shownCommandError = commandError === blocked || commandError?.startsWith('blocked: ') ? null : commandError;
+  const shownCommandError = commandError?.startsWith('blocked: ') ? null : commandError;
   if (shownCommandError || serviceError || notice || selected?.nativeSelectCompatibilityError) {
     statusState = 'error';
     statusMessage = shownCommandError ?? serviceError ?? notice ?? selected.nativeSelectCompatibilityError;
@@ -723,32 +723,17 @@ const sheetId = (kind) => `${kind}-${Date.now().toString(36)}-${Math.random().to
 
 const shownScope = () => state?.scopes.find((scope) => scope.id === state.selectedScopeId) ?? null;
 
-const shownOrigin = (selected) => {
-  if (!selected) return null;
-  if (selected.siteOrigin !== undefined) return selected.siteOrigin;
-  try {
-    const url = new URL(selected.url);
-    return url.protocol === 'http:' || url.protocol === 'https:' ? url.origin : null;
-  } catch {
-    return null;
-  }
-};
-
-const permissionsOf = async (origin) => {
-  const result = await host.serviceRequest({ method: 'GET', path: '/browser/permissions', query: { origin } });
-  if (result.status !== 200) return [];
-  const items = JSON.parse(result.body)?.items;
-  return Array.isArray(items) ? items : [];
-};
+const shownOrigin = (selected) => selected?.siteOrigin ?? null;
 
 const checkSiteDecision = (origin, force = false) => {
   if (!origin || (!force && (siteDecision.origin === origin || siteDecision.pending))) return;
   siteDecision = { origin, decided: false, pending: true };
-  void permissionsOf(origin).then((items) => {
+  void host.serviceRequest({ method: 'GET', path: '/browser/permissions', query: { origin } }).then((result) => {
     if (siteDecision.origin !== origin) return;
+    const items = result.status === 200 ? JSON.parse(result.body)?.items : null;
     siteDecision = { origin, decided: hasDecision(items), pending: false };
     render();
-  }, () => {
+  }).catch(() => {
     if (siteDecision.origin === origin) siteDecision.pending = false;
   });
 };
@@ -798,11 +783,11 @@ const renderDownloadsButton = (selected) => {
   }
 };
 
-const closeSheet = (reason = 'closed') => {
+const closeSheet = () => {
   const current = openSheet;
   if (!current) return;
   openSheet = null;
-  if (current.mode === 'popover') void host.closePopover(current.id, reason).catch(() => {});
+  if (current.mode === 'popover') void host.closePopover(current.id, 'closed').catch(() => {});
   else {
     sheetSlot.hidden = true;
     sheetSlot.replaceChildren();
@@ -825,8 +810,8 @@ const openSlot = (kind, button, data) => {
   consoleOpen = false;
   const sheet = kind === 'downloads'
     ? createDownloadsSheet({ host, scopeId: data.scopeId, keptFor: data.keptFor })
-    : createSiteSheet({ host, origin: data.origin, items: data.items, canChange: data.canChange, generation: data.generation, onReload: () => closeSheet() });
-  openSheet = { kind, id: sheetId(kind), button, mode: 'slot', sheet, origin: data.origin, scopeId: data.scopeId, generation: data.generation };
+    : createSiteSheet({ host, origin: data.origin, canChange: data.canChange, generation: data.generation, onReload: closeSheet });
+  openSheet = { kind, button, mode: 'slot', sheet, origin: data.origin, scopeId: data.scopeId, generation: data.generation };
   if (kind === 'downloads') sheet.update(data);
   else void sheet.refresh();
   sheetSlot.replaceChildren(sheet.element);
@@ -867,7 +852,7 @@ const openSheetFor = async (kind, button, data, width, height) => {
   openSlot(kind, button, data);
 };
 
-host.onPopoverClosed?.(({ id, reason }) => {
+host.onPopoverClosed(({ id, reason }) => {
   if (openSheet?.mode !== 'popover' || openSheet.id !== id) return;
   const { button, kind, origin } = openSheet;
   openSheet = null;
@@ -884,7 +869,7 @@ sheetSlot.addEventListener('keydown', (event) => {
   button.focus();
 });
 
-const toggleSheet = (kind, button, open) => {
+const toggleSheet = (kind, open) => {
   const wasOpen = pressedWhileOpen[kind] || openSheet?.kind === kind;
   pressedWhileOpen[kind] = false;
   if (wasOpen) {
@@ -898,7 +883,7 @@ for (const [kind, button] of [['downloads', downloadsButton], ['site', siteInfo]
   button.addEventListener('pointerdown', () => { pressedWhileOpen[kind] = openSheet?.kind === kind; });
 }
 
-downloadsButton.addEventListener('click', () => toggleSheet('downloads', downloadsButton, () => {
+downloadsButton.addEventListener('click', () => toggleSheet('downloads', () => {
   const selected = shownScope();
   if (!selected) return;
   const items = (state.downloads?.items ?? []).map(({ url, ...item }) => item);
@@ -912,7 +897,7 @@ downloadsButton.addEventListener('click', () => toggleSheet('downloads', downloa
   }, 340, 44 + Math.max(1, items.length) * 58);
 }));
 
-siteInfo.addEventListener('click', () => toggleSheet('site', siteInfo, () => {
+siteInfo.addEventListener('click', () => toggleSheet('site', () => {
   const selected = shownScope();
   const origin = shownOrigin(selected);
   if (!origin) return;
@@ -921,8 +906,6 @@ siteInfo.addEventListener('click', () => toggleSheet('site', siteInfo, () => {
     scopeId: selected.id,
     generation: state.generation,
     origin,
-    host: siteHost(origin),
-    items: null,
     canChange: !(state.controller === 'user' && state.viewerInControl !== true),
   }, 300, 44 + 5 * 34 + 8);
 }));
@@ -1088,18 +1071,13 @@ const base64 = (bytes) => {
   for (let index = 0; index < bytes.length; index += 0x8000) binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000));
   return btoa(binary);
 };
-const uploadCall = async (path, payload) => {
-  const result = await host.serviceRequest({ method: 'POST', path, body: JSON.stringify(payload) });
-  if (result.status < 200 || result.status >= 300) throw new Error(errorFromBody(result.body) ?? `Service returned ${result.status}`);
-  return JSON.parse(result.body);
-};
 const sendFiles = async (chooserId, generation, files) => {
   const job = { chooserId, uploadId: null, stopped: false, sent: 0, total: files.reduce((sum, file) => sum + file.size, 0) };
   uploading = job;
   commandError = null;
   render();
   try {
-    const { uploadId } = await uploadCall('/browser/upload/start', {
+    const { uploadId } = await call(host, 'POST', '/browser/upload/start', {
       chooserId, generation, files: files.map(({ name, size }) => ({ name, size })),
     });
     job.uploadId = uploadId;
@@ -1112,7 +1090,7 @@ const sendFiles = async (chooserId, generation, files) => {
       while (next < chunks.length && !job.stopped) {
         const { file, index, offset } = chunks[next++];
         const bytes = new Uint8Array(await file.slice(offset, offset + UPLOAD_CHUNK_BYTES).arrayBuffer());
-        await uploadCall('/browser/upload/chunk', { uploadId, file: index, offset, data: base64(bytes) });
+        await call(host, 'POST', '/browser/upload/chunk', { uploadId, file: index, offset, data: base64(bytes) });
         job.sent += bytes.length;
         render();
       }
@@ -1125,7 +1103,7 @@ const sendFiles = async (chooserId, generation, files) => {
     uploading = null;
     await request('/browser/upload/finish', { uploadId });
   } catch (error) {
-    if (job.uploadId) void uploadCall('/browser/upload/cancel', { uploadId: job.uploadId }).catch(() => {});
+    if (job.uploadId) void call(host, 'POST', '/browser/upload/cancel', { uploadId: job.uploadId }).catch(() => {});
     if (uploading === job) commandError = error instanceof Error ? error.message : 'The upload failed';
   } finally {
     if (uploading === job) uploading = null;

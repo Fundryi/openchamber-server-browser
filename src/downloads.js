@@ -1,10 +1,10 @@
-import crypto from 'node:crypto';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { DEFAULT_DOWNLOADS_MAX_AGE_DAYS, DEFAULT_DOWNLOADS_MAX_BYTES } from './config.js';
+import { writeFileAtomic } from './status-file.js';
 import { safeFileName } from './uploads.js';
 
 const INDEX_VERSION = 1;
@@ -13,7 +13,7 @@ const LIST_MAX = 20;
 const DAY_MS = 24 * 60 * 60_000;
 const GUID = /^[A-Za-z0-9-]{1,128}$/;
 const INTERRUPTED = 'interrupted';
-export const FINAL_FLUSH_RESERVE_MS = 500;
+const FINAL_FLUSH_RESERVE_MS = 500;
 
 export const downloadOwnerKey = (owner) => JSON.stringify([owner?.directory ?? '', owner?.sessionId ?? '']);
 
@@ -22,8 +22,6 @@ const validOwner = (owner) => Boolean(owner)
   && typeof owner.sessionId === 'string' && owner.sessionId.length > 0 && owner.sessionId.length <= 256;
 
 const ownerOf = (owner) => (validOwner(owner) ? { directory: owner.directory, sessionId: owner.sessionId } : null);
-
-const wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
 const count = (value) => Number.isSafeInteger(value) && value >= 0;
 
@@ -101,23 +99,7 @@ export const createDownloads = ({
   const save = () => {
     if (!indexPath || closed || sealed || !opened) return saving;
     const contents = JSON.stringify({ version: INDEX_VERSION, items: [...items.values()] });
-    saving = saving.catch(() => {}).then(async () => {
-      await fs.mkdir(fixedRoot, { recursive: true });
-      const temporary = `${indexPath}.${process.pid}-${crypto.randomBytes(4).toString('hex')}.tmp`;
-      await fs.writeFile(temporary, contents, { mode: 0o600 });
-      for (let attempt = 0; ; attempt += 1) {
-        try {
-          await fs.rename(temporary, indexPath);
-          return;
-        } catch (error) {
-          if (attempt >= 20 || !['EPERM', 'EACCES', 'EBUSY'].includes(error?.code)) {
-            await fs.rm(temporary, { force: true });
-            throw error;
-          }
-          await wait(50);
-        }
-      }
-    });
+    saving = saving.catch(() => {}).then(() => writeFileAtomic(indexPath, contents));
     return saving;
   };
 
@@ -402,10 +384,6 @@ export const createDownloads = ({
       } finally {
         await source.close().catch(() => {});
       }
-    },
-    subscribe(listener) {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
     },
     sweep,
     startSweeps() {

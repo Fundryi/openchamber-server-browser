@@ -4,13 +4,13 @@ The details behind the [README](../README.md): what agents can do, how browsers 
 
 ## One browser, shared
 
-The extension provides OpenChamber's browser provider and a shared surface. Its service starts with OpenChamber and keeps running (`keepRunning` in `package.json`); with the saved profile it starts Chrome at once, and with temporary profiles a chat's Chrome starts on that chat's first browser action or **Open for this chat**. Each browser belongs to a project/chat pair: the dock offers **Open for this chat** for the chat you are viewing, and otherwise the chat's first agent action starts it.
+The extension provides OpenChamber's browser provider and a shared surface. Its service starts with OpenChamber and keeps running (`keepRunning` in `package.json`): with the saved profile it starts Chrome at once, and with temporary profiles each project/chat pair starts its own Chrome on its first agent action or when you click **Open for this chat** in the dock.
 
 OpenChamber owns the control handoff. Your first click, key, wheel, or paste in the picture takes control and also reaches the page. While you hold control, OpenChamber refuses the agent's browser actions; **Hand back to agent** releases it. The "Click or type to take control" line and that button belong to OpenChamber's panel, not to this extension.
 
 **Waiting for you.** From OpenChamber 2.7.1, an agent that needs you for a step only you can do, like a sign-in or a captcha, can start the `server-browser/handback` wait with the `openchamber` tool's `wait.start`, ask you, and end its turn. OpenChamber wakes the chat with one message once you hand its browser back, or once that browser closes or the service restarts. Agents find the wait through `wait.list`.
 
-**Instructions for agents.** At start the service gives OpenChamber a short text that agents read in every session (`setInstructions`, `src/agent-instructions.js`). It depends on the profile mode: with the saved profile, one browser shared by all chats that keeps logins, so agents must not log out or clear site data; with temporary profiles, a private browser per chat that keeps nothing. In both, agents ask the person to take over for sign-ins, captchas and uploads and wait for the hand-back (with the `server-browser/handback` wait when their tools offer it, otherwise by asking the person to say when done), and point the person to the site button in the address bar for site permissions. With the saved profile, the text also says that tabs the agent opens use the shared logins, whatever the browser tool's own description says about a separate profile. In both modes it says that private addresses are blocked unless `config.json` allows them, and that a failed open starting with `blocked:` names the entry to ask the person to add. The call is best effort: OpenChamber 2.7.0 and newer accept it, and a refusal is ignored.
+**Instructions for agents.** At start the service gives OpenChamber a short text that agents read in every session (`setInstructions`, `src/agent-instructions.js`; best effort, a refusal is ignored). It says whether the browser is shared and keeps logins (so never log out, clear site data or change browser settings; tabs unused for a day reopen from their address) or is private to the chat and keeps nothing. It tells agents to hand sign-ins, captchas and uploads to the person and wait for the hand-back (with the `server-browser/handback` wait when offered), where site permissions and downloads are, and that a failed open starting with `blocked:` names the `allowedOrigins` entry to ask for.
 
 OpenCode 2 also gives agents its own `browser.*` tools, such as `browser.tabs.open`, for its desktop app. Those calls never reach this extension and fail with `browser.disconnected` on a web host.
 
@@ -44,7 +44,7 @@ With `"profile": "persistent"`, the default, every chat works in one Chrome with
 - **Not kept.** Session storage and back/forward history of a tab the service had to reopen by address; a person's control of the browser, which belongs to OpenChamber and starts with nobody after a restart; downloads past their age or size limit.
 - **Tabs per chat.** Each `{ directory, sessionId }` pair sees and acts on only its own tabs; a popup belongs to the chat of its opener. Calls missing either field fail closed. The panel can show any tab, including tabs no chat owns, listed under **Browser**. Who owns which tab is saved in `browser-state.json` beside the profile.
 - **Restore.** Chrome restores its own tabs (`--restore-last-session`). After a fresh launch the service polls Chrome's tab list every 400 ms until it stops changing, for at most 5 seconds (`RESTORE_POLL_MS`, `RESTORE_WAIT_MS` in `src/shared-browser.js`).
-- **Ownership after a restart.** When the service reconnects to the same Chrome, tabs go back to their chats by target id. After a fresh launch they are matched by address in saved order; two tabs on the same address can swap chats. A saved tab that matches nothing waits 10 seconds for Chrome to restore it (`RESTORE_WINDOW_MS`), then the service reopens it by address; when Chrome shows only blank tabs or none, it reopens them at once.
+- **Ownership after a restart.** When the service reconnects to the same Chrome, tabs go back to their chats by target id. After a fresh launch they are matched by address, and popups follow their opener's chat; when chats saved tabs on the same address, those tabs stay unassigned under **Browser** rather than swap chats. A saved tab that matches nothing waits 10 seconds for Chrome to restore it (`RESTORE_WINDOW_MS`), then the service reopens it by address; when Chrome shows only blank tabs or none, it reopens them at once.
 - **Adoption.** When the service process dies without stopping Chrome, the next start takes over the running Chrome only after verifying that it is alive and runs this profile with this service's proxy port. Anything else is left alone.
 - **One service per profile.** OpenChamber runs one service per extension and starts the next only after the old one exited. The service listens on the proxy port saved in the data folder; if that port is still taken after 5 seconds (`PORT_RETRY_MS` in `src/shared-browser.js`), it stops with an error naming the port and leaves Chrome, the profile and its state alone. Chrome itself refuses a second browser on the same profile.
 - **Graceful stop.** On `SIGTERM` the service has 4 seconds (`SHUTDOWN_DEADLINE_MS`) of OpenChamber's 5. It closes Chrome with `Browser.close`, waits for it to exit, and only then releases the proxy. If it cannot confirm that Chrome exited, it still stops and reports the failure. The next start opens Chrome again with its tabs. Under systemd, the unit's `KillMode` decides whether Chrome gets that clean close; see [Development](development.md#chrome-shutdown-under-systemd).
@@ -59,31 +59,30 @@ Paused chats keep their tabs, and busy pages (dashboards that refresh, apps that
 - **Used** means an agent acted on it, the panel showed it, or someone typed or clicked in it (`touch` in `src/shared-browser.js`, called from `useTab` and `ensurePage` in `src/browser-runtime.js`). Opening a tab, and Chrome or the service bringing it back after a restart, count as use. A tab that comes forward only because another tab of the chat closed does not.
 - **Frozen after `idleFreezeMinutes`** (60). The tab gets `Page.setWebLifecycleState` `frozen`: its page keeps its document, typed input, scroll and cookies, and runs no timers or network polling. Measured on Linux with Chrome 158: three busy tabs went from 21.7% to 8.5% of a core for the whole Chrome; memory barely changes (`docs/superpowers/specs/2026-12-05-idle-tabs-design.md`).
 - **Woken before use.** Before an agent action on a frozen tab, and before the panel streams it, the service sets it `active` again and minimizes and restores its window: Chrome marks a frozen page hidden and does not make it visible again on `active` alone, and a hidden page sends the live view one frame only (checked on Windows with Chrome 158). The page then continues where it stopped. A Chrome restart brings every tab back awake.
-- **Closed after `idleCloseHours`** (24). The tab closes and its chat, address, title and place are saved under `sleeping` in `browser-state.json`; a tab on a non-web address (blank, `data:`) closes without being remembered. Chrome restarts do not bring these back. When the chat next uses the browser (any browser action, rowser.close included) or a panel opens on that chat or switches to it, they open again (not on the panel's ongoing frame requests, so a panel left open does not bring back the tabs that just closed) from their addresses in their old order, as new tabs with new ids. With `maxTabs` set, each reopen first makes room as a new tab does (closing that chat's own least recently used hidden tab) and otherwise fails with the tab-limit error. Logins and site data stay; unsaved input, in-page state and back/forward history are gone. Agents are told to take fresh tab ids from `browser.snapshot` (`src/agent-instructions.js`).
+- **Closed after `idleCloseHours`** (24). The tab closes and its chat, address, title and place are saved under `sleeping` in `browser-state.json`; a tab on a non-web address (blank, `data:`) closes without being remembered. Chrome restarts do not bring these back. They reopen from their addresses in their old order, as new tabs with new ids, when the chat next runs any browser action (`browser.close` included) or a panel opens on that chat or switches to it; a panel already open does not reopen them by asking for frames. With `maxTabs` set, each reopen first closes that chat's own least recently used hidden tab, or fails with the tab-limit error. Logins and site data stay; unsaved input, in-page state and back/forward history are gone. Agents are told to take fresh tab ids from `browser.snapshot` (`src/agent-instructions.js`).
 - **Never idle.** The tab an attached panel shows, a tab an agent action runs in, the tab the person controls, and a tab with an open dialog or file chooser (`protect` in `src/browser-manager.js` and `src/browser-runtime.js`). Tabs no chat owns (scripts) are left alone.
 - **Bounded.** Remembered tabs are dropped when their chat is archived or deleted, on **Close tabs** in Work Status, and after 30 days without use (`SLEEPING_KEEP_MS`).
 - **Visible.** `status.json` counts each chat's `frozen` and `sleeping` tabs; `service.log` gets one line per freeze and per idle close, with the site's origin only, and one per reopen.
-- **Setup problems.** When this Chrome cannot start, the extension's page in **Settings → Extensions** shows "Needs setup" with what to do, until the problem is gone (`src/setup-notice.js`). It covers a Chrome that cannot start and a broken `config.json`; a problem with the file shows first (`syncNotice` in `src/main.js`). OpenChamber 2.7.0 and newer show it; the call is best effort.
 
 ### Starting Chrome in the background
 
 The service does not wait for a request to start Chrome. When a start fails, it tries again by itself once its proxy port is bound, and stops trying when the service stops (`scheduleRetry` in `src/shared-browser.js`):
 
-- **Chrome missing.** Every 10 seconds (`RETRY_MISSING_MS`), so a Chrome installed later starts within about 10 seconds, without a request or a restart. In a Windows test, Chrome ran 7.3 to 8.4 seconds after its file appeared.
+- **Chrome missing.** Every 10 seconds (`RETRY_MISSING_MS`), so a Chrome installed later starts within about 10 seconds, without a request or a restart.
 - **Chrome there but failing.** After 10 seconds, then doubling each time up to 5 minutes (`RETRY_FIRST_MS`, `RETRY_MAX_MS`).
 
-Once Chrome runs, "Needs setup" clears.
+While the saved-profile Chrome cannot start, or while `config.json` is broken or `profile`/`profileDir` changed (either mode), **Settings → Extensions** shows "Needs setup" with what to do (`src/setup-notice.js`, best effort; a config problem shows first, `syncNotice` in `src/main.js`). It clears once the problem is gone.
 
 ### Chrome upgrades
 
 A package manager can replace Chrome's files under the running Chrome, after which Chrome often fails to start new page processes. The service notices this and restarts Chrome itself (`src/chrome-upgrade.js`):
 
 1. **Detect.** Every 60 seconds it checks the running Chrome. On Linux, the process's `/proc/<pid>/exe` link ends in `(deleted)` once its file was replaced. On other systems, when the file on disk changed, it compares the version on disk with the running one (the Windows version resource, `--version` on macOS). `service.log` gets a line saying Chrome changed on disk and restarts once the update has finished.
-2. **Wait for the update to finish.** Every 5 seconds it checks that the file has not changed for 30 seconds and, on Linux, that no `dpkg`, `apt`, `apt-get` or running `unattended-upgrade` process is left. The idle `unattended-upgrade-shutdown` waiter does not count. It waits at most 10 minutes.
+2. **Wait for the update to finish.** Every 5 seconds it checks that the file exists and has not changed for 30 seconds and, on Linux, that no `dpkg`, `apt`, `apt-get` or running `unattended-upgrade` process is left. The idle `unattended-upgrade-shutdown` waiter does not count. After 10 minutes it skips the 30-second wait, but still waits for the file and the package manager.
 3. **Wait for a quiet moment.** It then waits until no agent action runs and nobody clicked, typed or pasted in the panel for 60 seconds, at most another 10 minutes (`VIEWER_INPUT_QUIET_MS` in `src/browser-manager.js`, `RESTART_IDLE_WAIT_MS` in `src/shared-browser.js`). Merely holding control does not delay it.
 4. **Restart.** It closes Chrome with `Browser.close`, starts it again with `--restore-last-session`, and the tabs go back to their chats as after any restart.
 
-`status.json` shows it under `upgrade` (`detectedAt`, `restartedAt`, `from`, `to`) and the Chrome state as `restarting`. In a Linux test (WSL), a reinstall of Chrome under a running browser was detected at the next 60-second check and Chrome was back 30 seconds later, about 86 seconds in all, with the tabs back in their chats.
+`status.json` shows it under `upgrade` (`detectedAt`, `restartedAt`, `from`, `to`) and the Chrome state as `restarting`.
 
 A changed `chromePath` uses the same controlled restart, without the waits for the update.
 
@@ -192,11 +191,12 @@ The dock above the picture holds:
 - a session picker and **Open for this chat**;
 - page tabs;
 - the address field, back, forward, and reload or stop;
-- the console problem count;
+- the site permissions button and the console problem count in the address field;
 - the DevTools button;
 - a viewport picker with rotation and mobile emulation;
 - the native-select mode;
-- on touch screens, a keyboard button for typing into the page.
+- on touch screens, a keyboard button for typing into the page;
+- the paste button and the downloads button.
 
 **Narrow panels and phones.** In a panel narrower than 560 px, the address gets a line of its own and the viewport, DevTools, and native-select controls move under it. Under a touch pointer the controls grow to touch size, and the address keeps 16 px text so iOS does not zoom in. The dock asks OpenChamber for the height its rows take, plus the error list while it is open.
 
@@ -257,15 +257,15 @@ The dock's error and warning count opens a list of the visible tab's latest 50 e
 ## Work Status
 
 A chat's **Work Status** panel has a Server Browser section. OpenChamber draws it from what the service reports every five seconds:
-- **Chrome**: the memory of every server browser, across all projects, with a chart of the last half hour.
-- **One line per browser in the project**:
-  - the visible tab's title;
+- **Chrome**: Chrome's memory with a chart of the last half hour, across all projects; with the saved profile and no memory figure, the total tab count instead.
+- **One line per chat browser in the project**:
+  - the chat's name (`<project> · <chat>`, or **Browser**) with the saved profile, the visible tab's title with temporary profiles;
   - a dot: amber while the agent works, the accent color while you hold control, green when idle;
   - the page's error or warning count;
-  - its memory, when there is more than one browser;
+  - the chat's tab count with the saved profile; with temporary profiles its memory, when there is more than one browser;
   - a tooltip with the address, tab count, and chat.
 - **Config**: the number of allowed origins, a red dot and "Invalid" when the file in force is broken; the tooltip has its path, load time, the error, and the origins.
-- **Last block**: the newest refused origin, when there is one; the tooltip has the reason, resolved address and time.
+- **Last block** (saved profile): the newest refused origin, when there is one; the tooltip has the reason, resolved address and time.
 - **Close**: stops that browser after a second, confirming click, even in the middle of an agent action, which then fails. With temporary profiles its tabs, cookies, and sign-ins go with it; with the saved profile the button reads **Close tabs** and closes only that chat's tabs.
 
 How it behaves:
@@ -273,7 +273,7 @@ How it behaves:
 - **Memory.** Resident sizes would count the Chromium code that all of Chrome's processes share once per process, about three times the real figure.
   - On macOS the service reads the physical footprint Activity Monitor shows, with `top`. That costs about half a second of CPU, so it samples every 30 seconds, and again when a browser opens or closes.
   - On Linux it reads each process's proportional size from `/proc`, which needs kernel 4.14 or newer.
-  - Elsewhere the Chrome line is left out.
+  - Elsewhere there is no memory figure, and with temporary profiles the Chrome line is left out.
 - **Lifetimes.** The service runs all the time (`keepRunning`), so reading the section starts nothing. Reading it never keeps a temporary browser alive: those still close after five minutes unused.
 
 ## Sidebar marks
@@ -286,7 +286,7 @@ From OpenChamber 2.7.1, every chat with a server browser shows a computer icon o
 
 ## Native select menus
 
-Chrome draws a native `<select>` popup outside the page, where the panel cannot show it. After handing control back, the last toolbar button, "Show native select menus in the shared browser", applies Chromium's `appearance: base-select` for the selected scope, so single-choice selects open inside the page.
+Chrome draws a native `<select>` popup outside the page, where the panel cannot show it. After handing control back, the toolbar button "Show native select menus in the shared browser" applies Chromium's `appearance: base-select` for the selected scope, so single-choice selects open inside the page.
 
 - **Lifetime.** It is off by default and does not persist across a service restart.
 - **Turning it off** removes only the extension's inspector styles, without reloading the page or clearing form state. Using inspector styles also means page CSP does not need to be bypassed.

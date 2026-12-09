@@ -1,14 +1,13 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs';
-import net from 'node:net';
 import path from 'node:path';
 import { connectCdp } from './cdp-client.js';
 import { resolveChromePath } from './chrome-process.js';
 import { createUpgradeWatcher, versionOf } from './chrome-upgrade.js';
 import { adoptChrome, closeChrome, isProcessAlive, launchPersistentChrome } from './persistent-chrome.js';
-import { networkGrants, originGrants } from './config.js';
+import { originGrants } from './config.js';
 import { applyPermission, applyStoredPermissions } from './permissions.js';
 import { createPolicyProxy } from './policy-proxy.js';
+import { writeFileAtomic } from './status-file.js';
 import { sweepUploads } from './uploads.js';
 
 const STATE_VERSION = 1;
@@ -21,15 +20,15 @@ const SHUTDOWN_DROP_MS = 3_000;
 const PORT_RETRY_MS = 5_000;
 const CLOSE_CONFIRM_MS = 5_000;
 export const SHUTDOWN_DEADLINE_MS = 4_000;
-export const CLOSE_RESERVE_MS = 1_000;
+const CLOSE_RESERVE_MS = 1_000;
 const PROFILE_SIZE_TTL_MS = 5 * 60_000;
-export const RETRY_MISSING_MS = 10_000;
-export const RETRY_FIRST_MS = 10_000;
-export const RETRY_MAX_MS = 5 * 60_000;
-export const RESTART_IDLE_WAIT_MS = 10 * 60_000;
+const RETRY_MISSING_MS = 10_000;
+const RETRY_FIRST_MS = 10_000;
+const RETRY_MAX_MS = 5 * 60_000;
+const RESTART_IDLE_WAIT_MS = 10 * 60_000;
 const IDLE_POLL_MS = 1_000;
-export const IDLE_SWEEP_MS = 60_000;
-export const SLEEPING_KEEP_MS = 30 * 24 * 60 * 60_000;
+const IDLE_SWEEP_MS = 60_000;
+const SLEEPING_KEEP_MS = 30 * 24 * 60 * 60_000;
 const TOUCH_SAVE_MS = 5_000;
 const MISSING_CHROME = /^(Chrome or Chromium was not found|config\.chromePath is (not an executable|inside Google Chrome\.app))/;
 
@@ -41,7 +40,7 @@ const guessBinary = (chromePath) => {
   }
 };
 
-export const readPreviousExitType = (profileDir) => {
+const readPreviousExitType = (profileDir) => {
   try {
     const value = JSON.parse(fs.readFileSync(path.join(profileDir, 'Default', 'Preferences'), 'utf8'))?.profile?.exit_type;
     return typeof value === 'string' ? value : null;
@@ -70,7 +69,7 @@ const parseSleeping = (value) => (Array.isArray(value) ? value : [])
     lastUsed: Number.isFinite(tab.lastUsed) ? tab.lastUsed : 0,
   }));
 
-export const originOf = (url) => {
+const originOf = (url) => {
   try {
     const parsed = new URL(url);
     return parsed.origin === 'null' ? `${parsed.protocol}` : parsed.origin;
@@ -172,23 +171,19 @@ const directoryBytes = async (directory) => {
 
 const wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
-export const tabLimitMessage = (maxTabs) => `The browser's tab limit (${maxTabs}) is reached; close tabs in this chat or ask the person.`;
-export const portInUseMessage = (port) => `The browser's proxy port ${port} is still in use, so this service leaves Chrome and its profile alone. Another copy of this service or another program holds it; stop it and retry.`;
+const tabLimitMessage = (maxTabs) => `The browser's tab limit (${maxTabs}) is reached; close tabs in this chat or ask the person.`;
+const portInUseMessage = (port) => `The browser's proxy port ${port} is still in use, so this service leaves Chrome and its profile alone. Another copy of this service or another program holds it; stop it and retry.`;
 
 export const createSharedBrowser = ({
   chromePath = null,
   dataDir,
   profileDir: configuredProfileDir = null,
   allowedOrigins = [],
-  allowedNetworks = [],
-  configPath = null,
-  devServers = null,
   maxTabs = null,
   idleFreezeMinutes = 60,
   idleCloseHours = 24,
   idleSweepMs = IDLE_SWEEP_MS,
   launch = launchPersistentChrome,
-  stopChrome = closeChrome,
   now = Date.now,
   portRetryMs = PORT_RETRY_MS,
   restoreWindowMs = RESTORE_WINDOW_MS,
@@ -201,7 +196,6 @@ export const createSharedBrowser = ({
   retryMissingMs = RETRY_MISSING_MS,
   retryFirstMs = RETRY_FIRST_MS,
   retryMaxMs = RETRY_MAX_MS,
-  restartIdleWaitMs = RESTART_IDLE_WAIT_MS,
   upgrade = {},
 } = {}) => {
   if (typeof dataDir !== 'string' || dataDir.length === 0) {
@@ -209,12 +203,7 @@ export const createSharedBrowser = ({
   }
   const profileDir = configuredProfileDir ?? path.join(dataDir, 'chrome-profile');
   const statePath = path.join(dataDir, 'browser-state.json');
-  const proxyPolicy = policy ?? {
-    grants: [...originGrants(allowedOrigins), ...networkGrants(allowedNetworks)],
-    configPath,
-    devServerGrants: devServers ? () => devServers.grants() : null,
-  };
-  const proxy = createPolicyProxy(proxyPolicy);
+  const proxy = createPolicyProxy(policy ?? { grants: originGrants(allowedOrigins) });
   const loaded = readState(statePath);
   const saved = loaded.state;
   let stateProblem = loaded.problem;
@@ -302,23 +291,7 @@ export const createSharedBrowser = ({
     saveTimer = null;
     if (!bound() || finished) return Promise.resolve();
     const contents = JSON.stringify(snapshot());
-    saving = saving.catch(() => {}).then(async () => {
-      await fs.promises.mkdir(dataDir, { recursive: true });
-      const temporary = `${statePath}.${process.pid}-${crypto.randomBytes(4).toString('hex')}.tmp`;
-      await fs.promises.writeFile(temporary, contents, { mode: 0o600 });
-      for (let attempt = 0; ; attempt += 1) {
-        try {
-          await fs.promises.rename(temporary, statePath);
-          return;
-        } catch (error) {
-          if (attempt >= 20 || !['EPERM', 'EACCES', 'EBUSY'].includes(error?.code)) {
-            await fs.promises.rm(temporary, { force: true });
-            throw error;
-          }
-          await wait(50);
-        }
-      }
-    });
+    saving = saving.catch(() => {}).then(() => writeFileAtomic(statePath, contents));
     return saving;
   };
 
@@ -421,7 +394,7 @@ export const createSharedBrowser = ({
   const created = (info) => {
     if (records.has(info.targetId) || closing.has(info.targetId)) return;
     const opener = info.openerId ? records.get(info.openerId) ?? null : null;
-    const restored = opener || info.openerId ? null : takeRestored(info.url);
+    const restored = info.openerId ? null : takeRestored(info.url);
     const owner = opener?.owner ?? restored?.owner ?? null;
     register(info, owner, restored && { agentOpened: restored.agentOpened });
     if (owner) void flush().catch(() => {});
@@ -602,18 +575,9 @@ export const createSharedBrowser = ({
     reopenDelay = null;
   };
 
-  const freePort = () => new Promise((resolve, reject) => {
-    const probe = net.createServer();
-    probe.once('error', reject);
-    probe.listen(0, '127.0.0.1', () => {
-      const { port } = probe.address();
-      probe.close(() => resolve(port));
-    });
-  });
-
   const bindProxy = async () => {
     if (bound()) return;
-    if (!saved.proxyPort) saved.proxyPort = await freePort();
+    if (!saved.proxyPort) saved.proxyPort = Number((await proxy.listen()).split(':').pop());
     const deadline = Date.now() + portRetryMs;
     for (;;) {
       try {
@@ -683,7 +647,6 @@ export const createSharedBrowser = ({
       version: versionOf(live.version?.product),
       binary: live.binary ?? guessBinary(chromePath),
       startedAt: new Date(now()).toISOString(),
-      adopted: Boolean(adopted),
     };
     log(`Chrome ${chromeInfo.version ?? 'of unknown version'} (PID ${live.pid}) ${adopted ? 'adopted from an earlier service run' : `launched from ${chromeInfo.binary ?? 'an unknown path'}`}`);
     starting = { ...live, profileDir };
@@ -693,7 +656,7 @@ export const createSharedBrowser = ({
       const { defaultBrowserContextId } = await cdp.send('Target.getBrowserContexts');
       if (typeof defaultBrowserContextId !== 'string') throw new Error('This Chrome does not report its default browser context; update Chrome');
       const wsPath = new URL(live.endpoint).pathname;
-      const current = { endpoint: live.endpoint, pid: live.pid, exit: live.exit, wsPath, defaultContextId: defaultBrowserContextId, cdp, profileDir, stopping: false };
+      const current = { endpoint: live.endpoint, pid: live.pid, exit: live.exit, defaultContextId: defaultBrowserContextId, cdp, profileDir, stopping: false };
       hold();
       try {
         browser = current;
@@ -775,7 +738,7 @@ export const createSharedBrowser = ({
       current.stopping = true;
       stopping = true;
       await flush().catch(() => {});
-      const how = await stopChrome(current, timeoutMs);
+      const how = await closeChrome(current, timeoutMs);
       if (!how) {
         current.stopping = false;
         stopping = false;
@@ -805,7 +768,7 @@ export const createSharedBrowser = ({
 
   const controlledRestart = (reason) => {
     restartPromise ??= (async () => {
-      const deadline = Date.now() + restartIdleWaitMs;
+      const deadline = Date.now() + RESTART_IDLE_WAIT_MS;
       while (!closed && !idleNow() && Date.now() < deadline) await wait(IDLE_POLL_MS);
       if (closed) return;
       log(`Restarting Chrome: ${reason}${idleNow() ? '' : ' (still busy after the longest wait)'}`);
@@ -939,14 +902,10 @@ export const createSharedBrowser = ({
   const ownSleeping = (key) => saved.sleeping.filter((tab) => ownerKey(tab.owner) === key);
 
   return {
-    profileDir,
-    statePath,
     get pid() {
       return browser?.pid ?? null;
     },
-    get identity() {
-      return profileDir;
-    },
+    identity: profileDir,
     recentDenials: () => proxy.recentDenials(),
     policyChanged: () => proxy.policyChanged(),
     onDenial: (listener) => proxy.onDenial(listener),
@@ -973,9 +932,6 @@ export const createSharedBrowser = ({
     whenIdle(check) {
       idleChecks.add(check);
       return () => idleChecks.delete(check);
-    },
-    restart(reason = 'requested') {
-      return controlledRestart(reason);
     },
     setChromePath(next) {
       const value = next || null;
@@ -1191,7 +1147,7 @@ export const createSharedBrowser = ({
           current.stopping = true;
           stopping = true;
           await flush().catch(() => {});
-          const how = await stopChrome(current, left());
+          const how = await closeChrome(current, left());
           if (!how) {
             failure = new Error(`Chrome (PID ${current.pid}) did not confirm that it stopped within ${Math.round((deadline - CLOSE_RESERVE_MS - closeStarted) / 100) / 10} s`);
           } else logStopped(current, how);

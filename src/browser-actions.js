@@ -137,11 +137,11 @@ export const createBrowserActions = (runtime) => async (action, parameters, sign
       if (parameters.viewport) await runtime.applyAgentViewport(parameters.viewport);
       runtime.clearConsoleProblems(page.targetId);
       load = startLoadWait(page, OPEN_SETTLE_MS, signal);
-      const startedAt = runtime.markNavigation?.(page.targetId) ?? Date.now();
+      const startedAt = Date.now();
       const navigation = await withAbort(signal, page.cdp.sendSession(page.sessionId, 'Page.navigate', { url: url.href }));
       if (navigation.errorText) {
-        const blocked = runtime.navigationBlocked?.(page.targetId, url.href, navigation.errorText, startedAt) ?? null;
-        throw Object.assign(new Error(blocked ?? `Navigation failed: ${navigation.errorText}`), blocked ? { kind: 'blocked' } : {});
+        const blocked = runtime.navigationBlocked(page.targetId, url.href, navigation.errorText, startedAt);
+        throw new Error(blocked ?? `Navigation failed: ${navigation.errorText}`);
       }
       const settled = await load.promise && await waitForQuiet(page, OPEN_QUIET_MAX_MS, signal);
       load = null;
@@ -152,9 +152,9 @@ export const createBrowserActions = (runtime) => async (action, parameters, sign
       if (!page.created) throw error;
       const tabClosed = await runtime.agentCloseTab(page.targetId).then(() => true, () => false);
       if (!tabClosed || !(error instanceof Error) || error instanceof DOMException) throw error;
-      throw Object.assign(new Error(`${error.message} The tab this open created was closed.`), error.kind ? { kind: error.kind } : {});
+      throw new Error(`${error.message} The tab this open created was closed.`);
     }
-    if (page.created) await runtime.settleTabLimit?.(page.targetId).catch(() => {});
+    if (page.created) await runtime.settleTabLimit(page.targetId).catch(() => {});
     return result;
   }
   if (action === 'browser.close') return { closed: true, tabId: await runtime.agentCloseTab(parameters.tabId) };

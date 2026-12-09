@@ -20,7 +20,7 @@ export const ICONS = Object.freeze({
   download: ['M12 4v11', 'm7 10 5 5 5-5', 'M5 20h14'],
 });
 
-export const formatBytes = (bytes) => {
+const formatBytes = (bytes) => {
   const value = Number(bytes) || 0;
   if (value < 1024) return `${value} B`;
   if (value < 1024 ** 2) return `${Math.round(value / 1024)} KB`;
@@ -66,7 +66,7 @@ const responseError = (result) => {
   return `Service returned ${result.status}`;
 };
 
-const call = async (host, method, path, payload, query) => {
+export const call = async (host, method, path, payload, query) => {
   const result = await host.serviceRequest({
     method,
     path,
@@ -251,16 +251,16 @@ const PERMISSION_LABELS = Object.freeze({
 });
 const SETTINGS = [['ask', 'Ask'], ['allow', 'Allow'], ['block', 'Block']];
 
-export const permissionItems = (items) => {
+const permissionItems = (items) => {
   const byName = new Map((Array.isArray(items) ? items : []).map((item) => [item.name, item]));
-  const known = PERMISSION_ORDER.map((name) => byName.get(name) ?? { name, label: PERMISSION_LABELS[name], setting: 'ask' });
-  const extra = [...byName.values()].filter((item) => !PERMISSION_ORDER.includes(item.name) && item.setting !== 'ask');
-  return [...known, ...extra].map((item) => ({ ...item, label: item.label || PERMISSION_LABELS[item.name] || item.name }));
+  return PERMISSION_ORDER
+    .map((name) => byName.get(name) ?? { name, label: PERMISSION_LABELS[name], setting: 'ask' })
+    .map((item) => ({ ...item, label: item.label || PERMISSION_LABELS[item.name] || item.name }));
 };
 
 export const hasDecision = (items) => (Array.isArray(items) ? items : []).some((item) => item.setting === 'allow' || item.setting === 'block');
 
-export const createSiteSheet = ({ host, origin, items: initial, canChange, generation, onReload, onChange = () => {} }) => {
+export const createSiteSheet = ({ host, origin, canChange, generation, onReload, onChange = () => {} }) => {
   const container = element('div', 'sheet site-sheet');
   container.setAttribute('role', 'dialog');
   container.setAttribute('aria-label', `Site permissions for ${siteHost(origin)}`);
@@ -274,8 +274,8 @@ export const createSiteSheet = ({ host, origin, items: initial, canChange, gener
   const reload = pill('Reload');
   footer.append(element('span', '', 'Reload the page to apply the change'), reload);
   container.append(header, list, footer);
-  let items = permissionItems(initial ?? []);
-  let loaded = Array.isArray(initial);
+  let items = permissionItems([]);
+  let loaded = false;
   let busy = false;
   let requested = 0;
 
@@ -385,7 +385,6 @@ export const mountPopover = (host, root, context) => {
     const sheet = createSiteSheet({
       host,
       origin: data.origin,
-      items: data.items,
       canChange: data.canChange !== false,
       generation: data.generation,
       onReload: () => { void host.closePopover(id).catch(() => {}); },

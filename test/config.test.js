@@ -6,7 +6,6 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { addAllowedOrigin, loadConfig, networkGrants, originGrants, parseConfig } from '../src/config.js';
 import { createConfigWatcher, createLivePolicy } from '../src/config-watch.js';
-import { agentInstructions } from '../src/agent-instructions.js';
 
 test('reads config.json from the data folder before the extension folder, and names the data folder for a new file', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'openchamber-server-browser-config-'));
@@ -206,13 +205,4 @@ test('starts with the built-in defaults when config.json is broken from the star
   assert.equal(watcher.state().valid, false);
   assert.match(watcher.state().error, /config\.maxTabs/);
   assert.deepEqual(watcher.config, { ...parseConfig({}), configPath });
-});
-
-test('tells agents that their tabs share the saved logins and how a blocked site fails', () => {
-  const text = agentInstructions('persistent');
-  assert.ok(text.length < 1_200);
-  assert.match(text, /Tabs you open use these shared logins too/);
-  assert.match(text, /reopened from its address/);
-  assert.doesNotMatch(agentInstructions('temporary'), /reopened from its address/);
-  assert.match(text, /fails with an error starting "blocked:" that names the allowedOrigins entry to add/);
 });

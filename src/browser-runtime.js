@@ -54,11 +54,9 @@ export const createBrowserRuntime = ({
   allowedOrigins = [],
   allowedNetworks = [],
   configPath = null,
-  devServers = null,
   shared = null,
   owner = null,
   uploads: sharedUploads = null,
-  maxUploadBytes,
   downloads: sharedDownloads = null,
   downloadsMaxAgeDays,
   downloadsMaxBytes,
@@ -66,7 +64,7 @@ export const createBrowserRuntime = ({
   permissionStore: sharedPermissionStore = null,
   policy = null,
 } = {}) => {
-  const uploads = sharedUploads ?? createUploads({ maxBytes: maxUploadBytes });
+  const uploads = sharedUploads ?? createUploads();
   const downloads = sharedDownloads ?? createDownloads({ maxAgeDays: downloadsMaxAgeDays, maxBytes: downloadsMaxBytes });
   const downloadKey = downloadOwnerKey(owner);
   const permissionStore = sharedPermissionStore ?? createPermissionStore({ defaults: permissionDefaults });
@@ -75,7 +73,6 @@ export const createBrowserRuntime = ({
   const proxyPolicy = policy ?? {
     grants: [...originGrants(allowedOrigins), ...networkGrants(allowedNetworks)],
     configPath,
-    devServerGrants: devServers ? () => devServers.grants() : null,
   };
   const proxy = shared ? null : createPolicyProxy(proxyPolicy);
   const key = ownerKey(owner);
@@ -198,7 +195,6 @@ export const createBrowserRuntime = ({
     get devtoolsOpen() {
       return activeTargetId !== null && devtools?.targetId === activeTargetId;
     },
-    // Frame pixels per CSS pixel.
     get scale() {
       return scale;
     },
@@ -450,8 +446,6 @@ export const createBrowserRuntime = ({
       void refreshNavigation(current);
     }
     if (event.method === 'Page.frameStartedLoading' && event.params.frameId === current.mainFrameId) {
-      if (!current.isLoading) current.navigationStartedAt = Math.min(current.navigationRequestedAt ?? Infinity, Date.now());
-      current.navigationRequestedAt = null;
       current.isLoading = true;
     }
     if (event.method === 'Page.frameStoppedLoading' && event.params.frameId === current.mainFrameId) {
@@ -636,8 +630,10 @@ export const createBrowserRuntime = ({
     }
   };
 
-  const reopenSleeping = async (waitForPages) => {
-    const opened = await (shared.reopenSleeping?.(owner) ?? []);
+  runtime.reopenSleeping = async ({ waitForPages = false } = {}) => {
+    if (!shared) return;
+    await ensureStarted();
+    const opened = await shared.reopenSleeping(owner);
     const deadline = Date.now() + REOPEN_WAIT_MS;
     const waits = [];
     const remembered = [];
@@ -663,18 +659,12 @@ export const createBrowserRuntime = ({
     }
   };
 
-  runtime.reopenSleeping = async ({ waitForPages = false } = {}) => {
-    if (!shared) return;
-    await ensureStarted();
-    await reopenSleeping(waitForPages);
-  };
-
   runtime.ensurePage = async () => {
     if (dead) throw dead;
     if (shared && !activeTab()) {
       await ensureStarted();
       if (!latestTab()) {
-        await shared.whenRestored?.(key);
+        await shared.whenRestored(key);
         for (const { targetId } of shared.targetsOf(key)) await attachTab(targetId).catch(() => null);
       }
       const latest = latestTab();
@@ -719,16 +709,6 @@ export const createBrowserRuntime = ({
     return devtools?.targetId === page.targetId ? devtools.page : page;
   };
 
-  runtime.markNavigation = (target) => {
-    const current = typeof target === 'string' ? tabs.get(target) : target;
-    const at = Date.now();
-    if (current) {
-      current.navigationRequestedAt = at;
-      current.navigationStartedAt = at;
-    }
-    return at;
-  };
-
   runtime.navigationBlocked = (targetId, target, errorText, since) => {
     const message = runtime.blockedFor(target, errorText, since);
     const current = tabs.get(targetId);
@@ -749,7 +729,7 @@ export const createBrowserRuntime = ({
     }
     const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
     const port = Number(url.port || (url.protocol === 'https:' ? 443 : 80));
-    const denials = shared ? shared.recentDenials?.() ?? [] : proxy.recentDenials();
+    const denials = (shared ?? proxy).recentDenials();
     const at = Date.now();
     const matches = denials.filter((entry) => entry.host === host && entry.port === port && entry.at >= since && entry.at <= at);
     if (matches.length === 0 || matches.some((entry) => !entry.grantable)) return null;
@@ -776,8 +756,6 @@ export const createBrowserRuntime = ({
     await shared?.enforceTabLimit(owner, targetId);
   };
 
-  // Without a tab, browser.close closes the agent's most recent one. A tab the
-  // viewer or a page opened is refused, never closed.
   const closeTarget = async (targetId) => {
     shared?.expectClose(targetId);
     try {
@@ -788,6 +766,8 @@ export const createBrowserRuntime = ({
     }
   };
 
+  // Without a tab, browser.close closes the agent's most recent one. A tab the
+  // viewer or a page opened is refused, never closed.
   runtime.agentCloseTab = async (tabId) => {
     await runtime.reopenSleeping();
     const targetId = tabId ?? [...agentTargets].at(-1);
@@ -946,7 +926,7 @@ export const createBrowserRuntime = ({
       const url = new URL(parameters.url);
       if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('Open an absolute http(s) URL');
       runtime.clearConsoleProblems();
-      const startedAt = runtime.markNavigation(current);
+      const startedAt = Date.now();
       const result = await send('Page.navigate', { url: url.href });
       if (result.errorText) {
         const blocked = runtime.navigationBlocked(page.targetId, url.href, result.errorText, startedAt);
@@ -1172,9 +1152,6 @@ export const createBrowserRuntime = ({
       cdp?.close();
       if (closeTabs) closeTabsError = await shared.closeOwnerTabs(key).then(() => null, (error) => error);
     } else {
-      // This Chrome serves this runtime alone, so nothing in it needs undoing.
-      // Stopping it first keeps it from outliving a service the host is about to
-      // kill, and fails the CDP calls that the work below may still wait on.
       await chrome.close();
       cdp?.close();
     }

@@ -35,7 +35,6 @@ export const createConfigWatcher = ({
   log = () => {},
   pollMs = POLL_MS,
   debounceMs = DEBOUNCE_MS,
-  now = Date.now,
 } = {}) => {
   const extensionPath = configPath ?? path.join(extensionRootFrom(entryUrl), 'config.json');
   const dataPath = !configPath && dataDir ? path.join(dataDir, 'config.json') : null;
@@ -90,7 +89,7 @@ export const createConfigWatcher = ({
     current = next;
     startupProfile ??= next.profile;
     if (startupProfileDir === undefined) startupProfileDir = next.profileDir;
-    state = { path: filePath, loadedAt: now(), valid: true, error: null };
+    state = { path: filePath, loadedAt: Date.now(), valid: true, error: null };
     if (!previous) {
       log(`config: loaded ${filePath} (${describeConfig(next)})`);
       return;
@@ -126,9 +125,6 @@ export const createConfigWatcher = ({
         allowedNetworks: current.allowedNetworks.map(({ cidr, ports }) => ({ cidr, ports: ports.map((range) => [...range]) })),
         discoverDevServers: current.discoverDevServers,
       };
-    },
-    get startupProfile() {
-      return startupProfile;
     },
     restartNeeded,
     reload: load,

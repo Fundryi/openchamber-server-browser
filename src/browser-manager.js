@@ -7,8 +7,8 @@ const DEFAULT_IDLE_MS = 5 * 60_000;
 const IDLE_SWEEP_INTERVAL_MS = 60_000;
 // A scope can make room for a new one after this long without activity.
 const EVICTABLE_AFTER_MS = 60_000;
-export const VIEWER_GONE_MS = 15_000;
-export const VIEWER_INPUT_QUIET_MS = 60_000;
+const VIEWER_GONE_MS = 15_000;
+const VIEWER_INPUT_QUIET_MS = 60_000;
 export const DESKTOP_NOTE = 'No separate Chrome window: this Chrome lives only in this panel. On this computer, agents can use your own Chrome through browse.';
 
 const scopeId = ({ directory, sessionId }) => JSON.stringify([directory, sessionId]);
@@ -487,7 +487,6 @@ export const createBrowserManager = ({
       if (operation === 'save') return entry.runtime.downloads.save(downloadId);
       if (operation === 'remove') await entry.runtime.downloads.remove(downloadId);
       else await entry.runtime.downloads.cancel(downloadId);
-      return { ok: true };
     },
     async upload(operation, parameters, access) {
       const requireUploader = () => {
@@ -502,13 +501,13 @@ export const createBrowserManager = ({
       if (parameters.uploadId === undefined) {
         requireGeneration(parameters.generation);
         if (operation === 'cancel') return entry.runtime.uploadCancel({ chooserId: parameters.chooserId });
-        const binding = { viewer: access.viewer, generation: viewGeneration, scopeId: entry.id };
+        const binding = { viewer: access.viewer, generation: viewGeneration };
         return entry.runtime.uploadStart(parameters.chooserId, parameters.files, binding);
       }
       const binding = entry.runtime.uploadBinding(parameters.uploadId);
       if (!binding) throw new Error('That upload is no longer open');
       const stillBound = () => {
-        if (requireUploader() !== entry || binding.viewer !== access.viewer || binding.scopeId !== selectedScopeId) {
+        if (requireUploader() !== entry || binding.viewer !== access.viewer) {
           throw new Error('Only the viewer in control of the page can upload files to it');
         }
         requireGeneration(binding.generation);

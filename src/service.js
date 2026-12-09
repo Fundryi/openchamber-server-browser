@@ -37,7 +37,8 @@ import { checkHandbackWait, startHandbackWait } from './handback-wait.js';
 import { InspectorError } from './inspector.js';
 import { isPermissionName, isPermissionSetting, normalizeOrigin } from './permissions.js';
 import { createStatusSection } from './status-section.js';
-import { UPLOAD_CHUNK_BASE64_MAX, UPLOAD_MAX_FILES, UPLOAD_NAME_MAX } from './upload-limits.js';
+import { UPLOAD_CHUNK_BASE64_MAX, UPLOAD_MAX_FILES } from './upload-limits.js';
+import { validFiles } from './uploads.js';
 import { MAX_VIEWPORT_DIMENSION } from './viewports.js';
 
 const BODY_MAX_BYTES = 17 * 1024 * 1024;
@@ -136,7 +137,7 @@ const readViewportRequest = (value) => {
 
 const dockErrorStatus = (error) => {
   const message = errorMessage(error);
-  if (/surface is idle|browser view changed|answer to its dialog|another viewer/i.test(message)) return 409;
+  if (/surface is idle|browser view changed|answer to its dialog/i.test(message)) return 409;
   if (/no browser scope|no longer exists|no longer open/i.test(message)) return 404;
   return 400;
 };
@@ -168,11 +169,7 @@ const readUploadRequest = (operation, body) => {
     const generation = generationProperty(body);
     if (!chooserId || generation === null) return null;
     if (operation === 'cancel') return { chooserId, generation };
-    const files = Array.isArray(body.files) && body.files.length > 0 && body.files.length <= UPLOAD_MAX_FILES
-      && body.files.every((file) => typeof file?.name === 'string' && file.name.length > 0 && file.name.length <= UPLOAD_NAME_MAX
-        && Number.isSafeInteger(file.size) && file.size >= 0)
-      ? body.files.map(({ name, size }) => ({ name, size }))
-      : null;
+    const files = validFiles(body.files) ? body.files.map(({ name, size }) => ({ name, size })) : null;
     return files ? { chooserId, generation, files } : null;
   }
   if (!uploadId) return null;
@@ -255,7 +252,7 @@ const handleDownloads = async (runtime, request, response, url) => {
 
 const handlePermissions = async (runtime, request, response, url) => {
   try {
-    if (url.pathname === '/browser/permissions' && request.method === 'GET') {
+    if (request.method === 'GET') {
       const origin = normalizeOrigin(url.searchParams.get('origin'));
       if (!origin) return text(response, 400, 'origin must be an http(s) origin\n');
       return json(response, 200, runtime.permissions(origin));

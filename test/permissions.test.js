@@ -91,10 +91,7 @@ test('a deferred store reads its file only once opened', async (context) => {
   fs.writeFileSync(filePath, JSON.stringify({ version: 1, origins: { [origin]: { camera: 'block' } } }));
   const store = createPermissionStore({ filePath, deferred: true });
   const cdp = chromeStub();
-  store.onApply(async (decision) => {
-    await applyPermission(cdp, decision);
-    return true;
-  });
+  connect(store, cdp);
 
   assert.throws(() => store.view(origin), (error) => error.code === 'NOT_READY');
   assert.throws(() => store.set(origin, 'camera', 'allow'), (error) => error.code === 'NOT_READY');

@@ -1,10 +1,9 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs';
-import path from 'node:path';
+import { writeFileAtomic } from './status-file.js';
 
 const STORE_VERSION = 1;
 
-export const PERMISSIONS = Object.freeze([
+const PERMISSIONS = Object.freeze([
   { name: 'notifications', label: 'Notifications', grants: [{ descriptor: { name: 'notifications' } }] },
   { name: 'geolocation', label: 'Location', grants: [{ descriptor: { name: 'geolocation' } }] },
   { name: 'camera', label: 'Camera', grants: [{ descriptor: { name: 'camera' } }] },
@@ -24,7 +23,6 @@ const SETTINGS = new Set(['ask', 'allow', 'block']);
 
 export const isPermissionName = (value) => typeof value === 'string' && byName.has(value);
 export const isPermissionSetting = (value) => typeof value === 'string' && SETTINGS.has(value);
-export const permissionLabel = (name) => byName.get(name)?.label ?? name;
 
 export const normalizeOrigin = (value) => {
   if (typeof value !== 'string' || value.length === 0 || value.length > 2_048) return null;
@@ -99,26 +97,6 @@ const readStore = (filePath) => {
   }
 };
 
-const writeAtomically = async (filePath, contents) => {
-  await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
-  const temporary = `${filePath}.${process.pid}-${crypto.randomBytes(4).toString('hex')}.tmp`;
-  await fs.promises.writeFile(temporary, contents, { mode: 0o600 });
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      await fs.promises.rename(temporary, filePath);
-      return;
-    } catch (error) {
-      if (attempt >= 20 || !['EPERM', 'EACCES', 'EBUSY'].includes(error?.code)) {
-        await fs.promises.rm(temporary, { force: true });
-        throw error;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
-  }
-};
-
-export const PERMISSIONS_NOT_READY = 'The browser is starting';
-
 export const createPermissionStore = ({ filePath = null, defaults = {}, deferred = false } = {}) => {
   let decisions = new Map();
   let opened = false;
@@ -129,15 +107,14 @@ export const createPermissionStore = ({ filePath = null, defaults = {}, deferred
   };
   if (!deferred) open();
   const requireOpen = () => {
-    if (!opened) throw Object.assign(new Error(PERMISSIONS_NOT_READY), { code: 'NOT_READY' });
+    if (!opened) throw Object.assign(new Error('The browser is starting'), { code: 'NOT_READY' });
   };
   const unapplied = new Set();
   const appliers = new Set();
   let queue = Promise.resolve();
   const keyOf = (origin, name) => `${origin} ${name}`;
   const hasDefault = (origin, name) => defaults[origin]?.includes(name) === true;
-  const settingIn = (map, origin, name) => map.get(origin)?.get(name) ?? (hasDefault(origin, name) ? 'allow' : 'ask');
-  const setting = (origin, name) => settingIn(decisions, origin, name);
+  const setting = (origin, name) => decisions.get(origin)?.get(name) ?? (hasDefault(origin, name) ? 'allow' : 'ask');
   const changed = (origin, name, value) => {
     const next = new Map(Array.from(decisions, ([key, own]) => [key, new Map(own)]));
     const own = next.get(origin) ?? new Map();
@@ -148,7 +125,7 @@ export const createPermissionStore = ({ filePath = null, defaults = {}, deferred
     return next;
   };
   const write = (map) => (filePath
-    ? writeAtomically(filePath, JSON.stringify({
+    ? writeFileAtomic(filePath, JSON.stringify({
       version: STORE_VERSION,
       origins: Object.fromEntries(Array.from(map, ([origin, own]) => [origin, Object.fromEntries(own)])),
     }))
@@ -188,9 +165,6 @@ export const createPermissionStore = ({ filePath = null, defaults = {}, deferred
     return applied;
   };
   return {
-    get opened() {
-      return opened;
-    },
     open,
     setting,
     view(origin) {
