@@ -9,6 +9,7 @@ const IDLE_SWEEP_INTERVAL_MS = 60_000;
 const EVICTABLE_AFTER_MS = 60_000;
 export const VIEWER_GONE_MS = 15_000;
 export const VIEWER_INPUT_QUIET_MS = 60_000;
+export const DESKTOP_NOTE = 'No separate Chrome window: this Chrome lives only in this panel. On this computer, agents can use your own Chrome through browse.';
 
 const scopeId = ({ directory, sessionId }) => JSON.stringify([directory, sessionId]);
 const UNASSIGNED_ID = scopeId({ directory: '', sessionId: '' });
@@ -32,7 +33,9 @@ export const createBrowserManager = ({
   onSessionsChanged = () => {},
   shared = null,
   permissionStore = null,
+  platform = process.platform,
 }) => {
+  const desktopNote = platform === 'darwin' || platform === 'win32' ? DESKTOP_NOTE : null;
   if (typeof createRuntime !== 'function') throw new Error('createBrowserManager requires a runtime factory');
   if (!Number.isInteger(maxScopes) || maxScopes < 1) throw new Error('maxScopes must be a positive integer');
 
@@ -339,6 +342,7 @@ export const createBrowserManager = ({
         generation: viewGeneration,
         notice: notice ? { ...notice } : null,
         ...(shared ? { browser: shared.status() } : {}),
+        ...(desktopNote ? { desktopNote } : {}),
         copy: selected()?.runtime.copyRequest ?? null,
         downloads: downloadsOf(selected()),
         // The visible tab's errors and warnings, only for a dock whose console is open.

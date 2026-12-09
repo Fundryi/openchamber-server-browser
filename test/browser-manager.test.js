@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createBrowserManager } from '../src/browser-manager.js';
+import { createBrowserManager, DESKTOP_NOTE } from '../src/browser-manager.js';
 
 const context = (directory, sessionId) => ({ directory, sessionId });
 
@@ -823,6 +823,7 @@ test('with a saved browser, brings back every chat that owns tabs, keeps unassig
   const manager = createBrowserManager({
     maxScopes: 1,
     shared,
+    platform: 'darwin',
     createRuntime: (owner) => {
       const runtime = factory(owner ?? context('', ''));
       runtime.close = async (options) => { closes.push([owner?.sessionId ?? '', options?.closeTabs === true]); };
@@ -835,6 +836,10 @@ test('with a saved browser, brings back every chat that owns tabs, keeps unassig
   const state = manager.state();
   assert.deepEqual(state.scopes.map((scope) => [scope.sessionId, scope.label ?? null]), [['ses_a', null], ['ses_b', null], ['', 'Browser']]);
   assert.equal(state.browser.tabs, 4);
+
+  // When it runs on a desktop OS, then the state says there is no separate Chrome window; on Linux it says nothing.
+  assert.equal(state.desktopNote, DESKTOP_NOTE);
+  assert.equal(createBrowserManager({ createRuntime: factory, platform: 'linux' }).state().desktopNote, undefined);
 
   // When providers name a third chat, then it opens beyond maxScopes, and the unassigned entry stays out of reach.
   await manager.perform('browser.open', { url: 'https://example.com/' }, undefined, context('/c', 'ses_c'));

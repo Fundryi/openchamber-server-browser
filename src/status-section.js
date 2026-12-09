@@ -125,6 +125,7 @@ export const statusView = (state, { directory = null, memory = null, history = [
         browser.maxTabs ? `${browser.tabs} of ${browser.maxTabs} tabs, all chats` : `${browser.tabs} ${browser.tabs === 1 ? 'tab' : 'tabs'}, all chats`,
         browser.profileBytes === null ? null : `profile ${formatBytes(browser.profileBytes)}`,
         browser.error,
+        state.desktopNote,
       ].filter(Boolean).join(' · '), TEXT_MAX),
     });
   } else if (memory) {

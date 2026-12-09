@@ -350,6 +350,10 @@ blockedRow.setAttribute('aria-label', 'The site is blocked');
 const blockedAllow = dialogButton('Allow');
 blockedRow.append(blockedMessage, blockedAllow);
 
+const desktopRow = document.createElement('p');
+desktopRow.className = 'row desktop-note';
+desktopRow.hidden = true;
+
 let consoleSignature = '';
 const renderConsole = () => {
   root.classList.toggle('console-open', consoleOpen || !sheetSlot.hidden);
@@ -506,7 +510,7 @@ tabStrip.append(scopeSelect, divider(), pageTabs, newTab, status, chatButton);
 const navigationRow = document.createElement('div');
 navigationRow.className = 'row navigation-row';
 navigationRow.append(back, forward, reload, omnibox, customSize, divider(), viewportGroup, divider(), devtoolsToggle, selectCompatibility, keyboardToggle, pasteToggle, divider(), downloadsButton);
-root.append(tabStrip, navigationRow, pasteRow, dialogRow, uploadRow, blockedRow, sheetSlot, consolePanel);
+root.append(tabStrip, navigationRow, pasteRow, dialogRow, uploadRow, blockedRow, desktopRow, sheetSlot, consolePanel);
 document.body.append(typingField);
 
 // The dock asks for the height its rows take, which grows when a narrow panel
@@ -515,7 +519,7 @@ let requestedHeight = null;
 const syncHeight = () => {
   // A hidden frame has no layout to measure.
   if (!root.clientWidth) return;
-  const lastRow = [blockedRow, uploadRow, dialogRow, pasteRow, navigationRow].find((row) => !row.hidden);
+  const lastRow = [desktopRow, blockedRow, uploadRow, dialogRow, pasteRow, navigationRow].find((row) => !row.hidden);
   const height = Math.ceil(lastRow.getBoundingClientRect().bottom) + (consoleOpen ? CONSOLE_HEIGHT : 0) + (sheetSlot.hidden ? 0 : SHEET_HEIGHT);
   if (height === requestedHeight) return;
   requestedHeight = height;
@@ -655,6 +659,8 @@ const render = () => {
   blockedMessage.textContent = blocked ?? '';
   blockedMessage.title = blocked ?? '';
   blockedAllow.disabled = requestPending || !usable;
+  desktopRow.hidden = !state?.desktopNote;
+  desktopRow.textContent = state?.desktopNote ?? '';
   blockedAllow.title = blocked ? `Add ${/^blocked: (\S+) is /.exec(blocked)?.[1] ?? 'this site'} to allowedOrigins` : '';
 
   const viewport = selected?.viewport ?? null;
@@ -1449,6 +1455,7 @@ host.onReady((context) => {
   rows.observe(uploadRow);
   rows.observe(blockedRow);
   rows.observe(pasteRow);
+  rows.observe(desktopRow);
   void refresh();
   window.setInterval(() => { void refresh(); }, 1_000);
 });

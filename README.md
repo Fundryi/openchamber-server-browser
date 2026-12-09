@@ -94,6 +94,10 @@ Local and private addresses, such as `localhost:3000` or a machine on your priva
 
 Or add `"discoverDevServers": true` to allow any development server running on the server. Changes apply within about 2 seconds, without a restart; only switching `profile` needs one. [Configuration](docs/configuration.md) covers the other options and what each one allows.
 
+### On a desktop
+
+Chrome always runs headless here, so on macOS or Windows no separate Chrome window opens, even when Chrome's icon shows in the Dock or taskbar. The panel and the Chrome tooltip in Work Status say so. On a desktop, agents can use your own Chrome through browse, the OpenCode team's tool for a real Chrome; this extension is made for a server without a display.
+
 ## Run it on a server
 
 1. **Chrome.** Install Google Chrome stable from Google's package (on Debian or Ubuntu, `google-chrome-stable_current_amd64.deb` from https://www.google.com/chrome/), not a snap or a test build. Google ships Chrome for x86-64 Linux only; on other machines use Chromium and set `chromePath`. The package adds Google's apt source, so your regular `apt upgrade` keeps Chrome current; the extension notices the upgrade, waits until apt is done, no agent is working and nobody used the panel for a minute, and restarts Chrome with its tabs ([How it works](docs/how-it-works.md#chrome-upgrades)).

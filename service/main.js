@@ -5080,6 +5080,7 @@ var IDLE_SWEEP_INTERVAL_MS = 6e4;
 var EVICTABLE_AFTER_MS = 6e4;
 var VIEWER_GONE_MS = 15e3;
 var VIEWER_INPUT_QUIET_MS = 6e4;
+var DESKTOP_NOTE = "No separate Chrome window: this Chrome lives only in this panel. On this computer, agents can use your own Chrome through browse.";
 var scopeId = ({ directory, sessionId }) => JSON.stringify([directory, sessionId]);
 var UNASSIGNED_ID = scopeId({ directory: "", sessionId: "" });
 var knownScope = (context) => context && typeof context.directory === "string" && context.directory.length > 0 && typeof context.sessionId === "string" && context.sessionId.length > 0;
@@ -5094,8 +5095,10 @@ var createBrowserManager = ({
   onSessionsChanged = () => {
   },
   shared = null,
-  permissionStore = null
+  permissionStore = null,
+  platform = process.platform
 }) => {
+  const desktopNote = platform === "darwin" || platform === "win32" ? DESKTOP_NOTE : null;
   if (typeof createRuntime !== "function") throw new Error("createBrowserManager requires a runtime factory");
   if (!Number.isInteger(maxScopes) || maxScopes < 1) throw new Error("maxScopes must be a positive integer");
   const scopes = /* @__PURE__ */ new Map();
@@ -5353,6 +5356,7 @@ var createBrowserManager = ({
         generation: viewGeneration,
         notice: notice ? { ...notice } : null,
         ...shared ? { browser: shared.status() } : {},
+        ...desktopNote ? { desktopNote } : {},
         copy: selected()?.runtime.copyRequest ?? null,
         downloads: downloadsOf(selected()),
         // The visible tab's errors and warnings, only for a dock whose console is open.
@@ -12600,7 +12604,8 @@ var statusView = (state, { directory = null, memory = null, history = [], config
         browser.pid ? `PID ${browser.pid}` : "Not running",
         browser.maxTabs ? `${browser.tabs} of ${browser.maxTabs} tabs, all chats` : `${browser.tabs} ${browser.tabs === 1 ? "tab" : "tabs"}, all chats`,
         browser.profileBytes === null ? null : `profile ${formatBytes(browser.profileBytes)}`,
-        browser.error
+        browser.error,
+        state.desktopNote
       ].filter(Boolean).join(" \xB7 "), TEXT_MAX)
     });
   } else if (memory) {

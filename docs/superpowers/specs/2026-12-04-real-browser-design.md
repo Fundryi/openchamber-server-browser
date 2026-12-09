@@ -221,3 +221,8 @@ The first install on an always-on Linux server produced a backlog (kept outside 
 
 - 0.16.1 is the last planned release. Everything in sections 1 to 12 is built and passed on the always-on server: saved profile and logins, downloads, uploads, site permissions, live config, status and log, clean restarts and Chrome upgrades, scripts over `chrome.cdpUrl`, the lighter live view, and idle tabs.
 - From here on only bugs that hurt real use are fixed, when they are reported. Small findings such as extra logging are not built.
+
+## 14. One browser per machine (0.16.2)
+
+- A person on a Mac saw headless Chrome's Dock icon and expected a Chrome window; the browser only exists in the panel. Decision: machines with a person's own Chrome (desktops) let agents use that Chrome through browse; this extension is for servers without a display. On macOS and Windows the panel and Work Status say "No separate Chrome window".
+- Rejected: a visible-window mode. It would need tabs in one window instead of a window per tab, page size following the window, no minimize-based wake, native pickers and dialogs outside the panel, and it would still be a second Chrome profile next to the person's own; OpenChamber also strips `DISPLAY` and `WAYLAND_DISPLAY` from extension services, so a display cannot be detected reliably.

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import test from 'node:test';
 import { guestStatusViewSchema } from '@openchamber/sdk/schemas';
+import { DESKTOP_NOTE } from '../src/browser-manager.js';
 import { createMemoryReader, createStatusSection, statusView } from '../src/status-section.js';
 
 const MIB = 1024 * 1024;
@@ -210,4 +211,7 @@ test('shows the one saved Chrome once, and each chat by its picker label with it
 
   // When there is no memory figure, as on Windows, then the Chrome line shows the tab count instead.
   assert.equal(statusView(state, { directory: '/repo' }).rows[0].value, '3 tabs');
+
+  // When the service runs on a desktop OS, then the Chrome tooltip ends with the no-window note.
+  assert.equal(statusView({ ...state, desktopNote: DESKTOP_NOTE }, { directory: '/repo' }).rows[0].tooltip, `PID 10 · 3 of 20 tabs, all chats · profile 300 MB · ${DESKTOP_NOTE}`);
 });
